@@ -1,0 +1,14 @@
+{
+  "name": "the-100-love-experience",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Stage 01 interactive emerald birthday website entry page",
+  "scripts": {
+    "dev": "node scripts/serve.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  }
+}

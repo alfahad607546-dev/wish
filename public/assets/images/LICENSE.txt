@@ -1,0 +1,5 @@
+Asset: emerald-heart.png
+Source: Microsoft Fluent UI Emoji (3D Green Heart - green_heart_3d.png)
+Repository: https://github.com/microsoft/fluentui-emoji
+License: MIT License (https://github.com/microsoft/fluentui-emoji/blob/main/LICENSE)
+

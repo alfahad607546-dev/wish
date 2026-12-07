@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#04261a" />
+  <title>Our Little World — Stage 02</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet" />
+  <link rel="stylesheet" href="./src/css/world.css" />
+  <script type="importmap">
+      {
+        "imports": {
+          "three": "./node_modules/three/build/three.module.js",
+          "three/addons/": "./node_modules/three/examples/jsm/"
+        }
+      }
+    </script>
+</head>
+
+<body>
+  <!-- SECTION 01: THREE INTERACTIVE 3D GREETING LETTERS -->
+  <section class="letters-stage" id="letters-stage" aria-labelledby="letters-heading">
+    <div class="letters-backdrop" aria-hidden="true"></div>
+    <div class="butterfly-overlay" id="butterfly-overlay" aria-hidden="true"></div>
+
+    <header class="letters-header">
+      <a href="./index.html" class="back-entry-link" aria-label="Back to Stage 01 Entry Page">
+        ← Stage 01
+      </a>
+      <div class="letters-title-group">
+        <p class="stage-eyebrow">Our Little World</p>
+        <h1 id="letters-heading" class="stage-heading">Three Letters For You</h1>
+        <p class="stage-subtitle">Tap each card to open what is written inside</p>
+      </div>
+      <button type="button" class="sound-toggle-btn" id="letters-sound-btn" aria-label="Toggle ambient music">
+        🔊
+      </button>
+    </header>
+
+    <div class="letters-grid">
+      <!-- LETTER 1: WISH -->
+      <article class="letter-card" data-letter-card="wish" tabindex="0" role="button" aria-expanded="false"
+        aria-label="Open Letter 1: WISH">
+        <div class="letter-card__inner">
+          <div class="letter-card__face letter-card__front">
+            <span class="letter-seal" aria-hidden="true">01</span>
+            <div class="letter-front-copy">
+              <span class="letter-kicker">Letter I</span>
+              <h2 class="letter-title">WISH</h2>
+            </div>
+            <span class="letter-tap-hint">Tap to open</span>
+          </div>
+          <div class="letter-card__face letter-card__back">
+            <div class="card-sparkles-layer" data-sparkles aria-hidden="true"></div>
+            <h3 class="letter-inside-heading">Happy Birthday, My Special Person!</h3>
+            <label class="sr-only" for="wish-message-input">Personalized birthday wish</label>
+            <textarea id="wish-message-input" class="letter-editable-text" rows="5" spellcheck="false"></textarea>
+            <span class="letter-signature">With all my warmth</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- LETTER 2: YOU -->
+      <article class="letter-card" data-letter-card="you" tabindex="0" role="button" aria-expanded="false"
+        aria-label="Open Letter 2: YOU">
+        <div class="letter-card__inner">
+          <div class="letter-card__face letter-card__front">
+            <span class="letter-seal" aria-hidden="true">02</span>
+            <div class="letter-front-copy">
+              <span class="letter-kicker">Letter II</span>
+              <h2 class="letter-title">YOU</h2>
+            </div>
+            <span class="letter-tap-hint">Tap to open</span>
+          </div>
+          <div class="letter-card__face letter-card__back letter-card__back--floral">
+            <svg class="floral-corner floral-corner--tl" viewBox="0 0 80 80" aria-hidden="true">
+              <path d="M8 70 C18 44, 38 24, 68 12" stroke="#10b981" stroke-width="1.6" fill="none" opacity="0.55" />
+              <ellipse cx="28" cy="36" rx="10" ry="5" transform="rotate(-35 28 36)" fill="#a7f3d0" opacity="0.7" />
+              <ellipse cx="46" cy="24" rx="9" ry="4.5" transform="rotate(-18 46 24)" fill="#34d399" opacity="0.55" />
+              <circle cx="19" cy="52" r="5" fill="#ffffff" stroke="#10b981" stroke-width="1.2" />
+            </svg>
+            <svg class="floral-corner floral-corner--br" viewBox="0 0 80 80" aria-hidden="true">
+              <path d="M8 70 C18 44, 38 24, 68 12" stroke="#10b981" stroke-width="1.6" fill="none" opacity="0.55" />
+              <ellipse cx="28" cy="36" rx="10" ry="5" transform="rotate(-35 28 36)" fill="#a7f3d0" opacity="0.7" />
+              <ellipse cx="46" cy="24" rx="9" ry="4.5" transform="rotate(-18 46 24)" fill="#34d399" opacity="0.55" />
+              <circle cx="19" cy="52" r="5" fill="#ffffff" stroke="#10b981" stroke-width="1.2" />
+            </svg>
+            <h3 class="letter-inside-heading">For Your Beautiful Heart</h3>
+            <label class="sr-only" for="you-message-input">Appreciation message</label>
+            <textarea id="you-message-input" class="letter-editable-text" rows="5" spellcheck="false"></textarea>
+            <span class="letter-signature">Always admired</span>
+          </div>
+        </div>
+      </article>
+
+      <!-- LETTER 3: OUR WORLD -->
+      <article class="letter-card" data-letter-card="our-world" tabindex="0" role="button" aria-expanded="false"
+        aria-label="Open Letter 3: OUR WORLD">
+        <div class="letter-card__inner">
+          <div class="letter-card__face letter-card__front">
+            <span class="letter-seal" aria-hidden="true">03</span>
+            <div class="letter-front-copy">
+              <span class="letter-kicker">Letter III</span>
+              <h2 class="letter-title">OUR WORLD</h2>
+            </div>
+            <span class="letter-tap-hint">Tap to open</span>
+          </div>
+          <div class="letter-card__face letter-card__back letter-card__back--world">
+            <p class="world-ready-text">Ready to enter our little world?</p>
+            <button type="button" id="enter-our-world-btn" class="enter-our-world-btn">
+              <span>ENTER OUR WORLD →</span>
+            </button>
+          </div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- LOADING OVERLAY FOR 3D ASSETS -->
+  <div class="loading-overlay" id="loading-overlay" hidden>
+    <div class="loading-card">
+      <p class="loading-eyebrow">Our Little World</p>
+      <p class="loading-status-text" id="loading-status-text">Preparing our little world…</p>
+      <div class="loading-bar-track" aria-hidden="true">
+        <div class="loading-bar-fill" id="loading-progress-bar"></div>
+      </div>
+      <p class="loading-error-box" id="loading-error-box" hidden></p>
+    </div>
+  </div>
+
+  <!-- SECTIONS 02–06: 3D MEMORY HALL -->
+  <main class="hall-stage" id="hall-stage" hidden>
+    <canvas id="hall-canvas" class="hall-canvas"></canvas>
+
+    <!-- Grand Entrance Prompt Overlay (shown before opening the 3D double doors) -->
+    <div class="entrance-prompt-panel" id="entrance-prompt-panel" hidden>
+      <p class="entrance-prompt-text">A beautiful little world is waiting for you...</p>
+      <button type="button" class="open-door-btn" id="open-door-btn">OPEN THE DOOR</button>
+    </div>
+
+    <!-- Floating Character Badges projected from 3D positions -->
+    <div class="character-badge character-badge--you" id="badge-you" aria-hidden="true">YOU</div>
+    <div class="character-badge character-badge--me" id="badge-me" aria-hidden="true">ME</div>
+
+    <!-- Minimalist HUD -->
+    <header class="hall-hud-top">
+      <button type="button" class="hud-pill-btn" id="back-to-letters-btn">← Letters</button>
+
+      <div class="zone-progress-pill" id="zone-progress-pill" role="status" aria-live="polite">
+        <span class="zone-progress-title" id="current-zone-label">OUR FIRST MEMORIES</span>
+        <span class="zone-progress-count" id="zone-progress-count">0 / 5 explored</span>
+      </div>
+
+      <button type="button" class="hud-icon-btn" id="hall-sound-btn" aria-label="Toggle ambient music">
+        🔊
+      </button>
+    </header>
+
+    <!-- Surprise Status Hint -->
+    <div class="surprise-status-banner" id="surprise-status-banner" hidden></div>
+
+    <!-- Proximity Photo Frame Prompt -->
+    <button type="button" class="frame-prompt-btn" id="frame-prompt-btn" hidden>
+      <span>✨ View Memory</span>
+      <small id="frame-prompt-title"></small>
+    </button>
+
+    <!-- Bottom Controls Bar: Virtual Joystick (mobile/touch) + Hints -->
+    <div class="hall-hud-bottom">
+      <div class="virtual-joystick" id="virtual-joystick" role="application" aria-label="Virtual movement joystick">
+        <div class="joystick-ring"></div>
+        <div class="joystick-knob" id="joystick-knob"></div>
+      </div>
+
+      <p class="controls-hint" id="controls-hint">
+        WASD / Arrows to walk • Drag 360° view • Scroll / Pinch to zoom
+      </p>
+
+      <div class="zoom-controls" aria-label="Camera zoom controls">
+        <button type="button" class="zoom-pill-btn" id="zoom-in-btn" aria-label="Zoom in">+</button>
+        <button type="button" class="zoom-pill-btn" id="zoom-out-btn" aria-label="Zoom out">−</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- SECTION 05: FULLSCREEN PHOTO VIEWER -->
+  <div class="photo-viewer-modal" id="photo-viewer-modal" role="dialog" aria-modal="true" aria-labelledby="viewer-title"
+    hidden>
+    <div class="viewer-shell">
+      <button type="button" class="viewer-close-btn" id="viewer-close-btn" aria-label="Close photo viewer">
+        ×
+      </button>
+      <div class="viewer-media-frame">
+        <img id="viewer-image" class="viewer-image" alt="" />
+        <div id="viewer-error" class="viewer-error" hidden>
+          Photo placeholder could not be loaded. Add your image file to restore this memory.
+        </div>
+      </div>
+      <div class="viewer-meta">
+        <span class="viewer-zone" id="viewer-zone"></span>
+        <h2 class="viewer-title" id="viewer-title"></h2>
+        <p class="viewer-caption" id="viewer-caption"></p>
+        <div class="viewer-nav">
+          <button type="button" class="viewer-nav-btn" id="viewer-prev-btn">← Prev</button>
+          <span class="viewer-counter" id="viewer-counter">1 / 10</span>
+          <button type="button" class="viewer-nav-btn" id="viewer-next-btn">Next →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SECTION 04–05: FLOATING PROPOSAL OVER OPENED GIFT BOX -->
+  <aside
+    class="proposal-panel"
+    id="proposal-panel"
+    role="dialog"
+    aria-labelledby="proposal-question-heading"
+    hidden
+  >
+    <div class="proposal-glow-badge" aria-hidden="true">✨</div>
+    <h2 id="proposal-question-heading" class="proposal-question">WILL YOU MARRY ME?</h2>
+    <div class="proposal-actions">
+      <button type="button" class="proposal-yes-btn" id="proposal-yes-btn">YES ❤️</button>
+      <button type="button" class="proposal-no-btn" id="proposal-no-btn">NO</button>
+    </div>
+  </aside>
+
+  <!-- GENTLE RESPONSE IF NO IS SELECTED -->
+  <aside
+    class="gentle-decline-modal"
+    id="gentle-decline-modal"
+    role="dialog"
+    aria-labelledby="gentle-decline-text"
+    hidden
+  >
+    <p id="gentle-decline-text" class="gentle-decline-text">
+      That's okay. You can explore our little world.
+    </p>
+    <div class="gentle-decline-actions">
+      <button type="button" class="return-proposal-btn" id="return-proposal-btn">
+        Return to Proposal
+      </button>
+      <button type="button" class="explore-more-btn" id="explore-more-btn">
+        Keep Exploring
+      </button>
+    </div>
+  </aside>
+
+  <!-- SECTION 06: GRAND HALL CELEBRATION OVERLAY -->
+  <section class="celebration-overlay" id="celebration-overlay" aria-labelledby="celebration-heading" hidden>
+    <canvas id="celebration-canvas" class="celebration-canvas" aria-hidden="true"></canvas>
+    <div id="celebration-butterflies" class="celebration-butterflies" aria-hidden="true"></div>
+
+    <div class="celebration-stage-stack">
+      <h2 class="celebration-grand-headline" id="celebration-grand-headline">
+        YOU MADE OUR WORLD MORE BEAUTIFUL!
+      </h2>
+
+      <div class="celebration-card" id="celebration-card">
+        <p class="celebration-eyebrow">Forever & Always</p>
+        <h3 id="celebration-heading" class="celebration-heading">HAPPY BIRTHDAY ❤️</h3>
+        <p class="celebration-subtitle">You make our little world beautiful.</p>
+
+        <div class="final-message-wrap">
+          <label for="final-birthday-input" class="final-message-label">
+            Personal Birthday Note (editable)
+          </label>
+          <textarea id="final-birthday-input" class="final-birthday-input" rows="3" spellcheck="false"></textarea>
+        </div>
+
+        <div class="celebration-actions">
+          <button type="button" class="revisit-hall-btn" id="revisit-hall-btn">
+            Walk Around Hall Again
+          </button>
+          <a href="./index.html" class="back-start-link">Replay From Start</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <script type="module" src="./src/js/worldMain.js"></script>
+</body>
+
+</html>
