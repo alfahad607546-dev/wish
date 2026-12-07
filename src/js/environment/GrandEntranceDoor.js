@@ -177,43 +177,44 @@ function createDoorLeaf({ isRight, ivoryMat, emeraldMat, goldMat, glassMat }) {
     }
   }
 
-  // Upper Bay: Beveled Translucent Glass Panel + 3D Golden Ornamental Filigree Lattice
+  // Upper Bay: Recessed Cathedral Glass Panel + 3D Golden Ornamental Filigree Lattice
   const upperY = 3.12;
-  const glassPane = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.78, 0.06), glassMat);
+  const glassPane = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.78, 0.14), glassMat);
   glassPane.position.set(cx, upperY, 0);
   leaf.add(glassPane);
 
   for (const face of [1, -1]) {
-    const fz = face * 0.072;
-    const gFrameTop = new THREE.Mesh(new THREE.BoxGeometry(1.54, 0.06, 0.04), goldMat);
+    const fz = face * 0.078;
+    const gFrameTop = new THREE.Mesh(new THREE.BoxGeometry(1.54, 0.06, 0.042), goldMat);
     gFrameTop.position.set(cx, upperY + 0.91, fz);
     const gFrameBot = gFrameTop.clone();
     gFrameBot.position.y = upperY - 0.91;
-    const gFrameSide = new THREE.Mesh(new THREE.BoxGeometry(0.06, 1.88, 0.04), goldMat);
+    const gFrameSide = new THREE.Mesh(new THREE.BoxGeometry(0.06, 1.88, 0.042), goldMat);
     const gFrameL = gFrameSide.clone();
     gFrameL.position.set(cx - 0.74, upperY, fz);
     const gFrameR = gFrameSide.clone();
     gFrameR.position.set(cx + 0.74, upperY, fz);
     leaf.add(gFrameTop, gFrameBot, gFrameL, gFrameR);
 
-    // 3D Golden Arch & Diamond Filigree inside the glass bay
+    // 3D Golden Arch & Diamond Filigree proud on the glass face
+    const filigreeZ = face * 0.079;
     const archLattice = new THREE.Mesh(
       new THREE.TorusGeometry(0.56, 0.016, 8, 24, Math.PI),
       goldMat
     );
-    archLattice.position.set(cx, upperY + 0.22, face * 0.042);
+    archLattice.position.set(cx, upperY + 0.22, filigreeZ);
     leaf.add(archLattice);
 
     const diamondRing = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.015, 8, 20), goldMat);
-    diamondRing.position.set(cx, upperY - 0.16, face * 0.042);
+    diamondRing.position.set(cx, upperY - 0.16, filigreeZ);
     leaf.add(diamondRing);
 
     const verticalMullion = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 1.72, 8), goldMat);
-    verticalMullion.position.set(cx, upperY, face * 0.042);
+    verticalMullion.position.set(cx, upperY, filigreeZ);
     leaf.add(verticalMullion);
 
     const glassMedallion = createCarvedFloralMedallion(goldMat, emeraldMat, 0.62);
-    glassMedallion.position.set(cx, upperY - 0.16, face * 0.048);
+    glassMedallion.position.set(cx, upperY - 0.16, face * 0.084);
     if (face === -1) glassMedallion.rotation.y = Math.PI;
     leaf.add(glassMedallion);
   }
@@ -347,6 +348,23 @@ export class GrandEntranceDoor {
     goldCornice.position.set(0, 5.04, 0);
     this.group.add(goldCornice);
 
+    // Polished black granite & gold entrance threshold sill + lintel floral crest
+    const thresholdGranite = new THREE.Mesh(
+      new THREE.BoxGeometry(4.56, 0.022, 0.68),
+      new THREE.MeshStandardMaterial({ color: 0x0d1015, roughness: 0.1, metalness: 0.28 })
+    );
+    thresholdGranite.position.set(0, 0.011, 0);
+    thresholdGranite.receiveShadow = true;
+    this.group.add(thresholdGranite);
+
+    const thresholdBrass = new THREE.Mesh(new THREE.BoxGeometry(4.42, 0.028, 0.08), goldMat);
+    thresholdBrass.position.set(0, 0.014, 0);
+    this.group.add(thresholdBrass);
+
+    const keystoneCrest = createCarvedFloralMedallion(goldMat, emeraldMat, 0.85);
+    keystoneCrest.position.set(0, 4.74, 0.315);
+    this.group.add(keystoneCrest);
+
     // Floral Archway & Side Cascades around the Grand Door Frame
     const flowerColors = [0xf48fb1, 0xc82841, 0xfaf8f3, 0xa78bfa, 0xf7a8c4, 0xffe49e];
     for (let i = 0; i <= 18; i += 1) {
@@ -442,8 +460,25 @@ export class GrandEntranceDoor {
     this.group.add(spill);
 
     // Soft Volumetric Light Rays emerging outward through the widening gap
+    let softRayTex = null;
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const rayCanvas = document.createElement("canvas");
+      rayCanvas.width = 64;
+      rayCanvas.height = 64;
+      const rctx = rayCanvas.getContext("2d");
+      if (rctx && typeof rctx.createRadialGradient === "function") {
+        const rg = rctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+        rg.addColorStop(0, "rgba(255, 240, 200, 1.0)");
+        rg.addColorStop(0.55, "rgba(255, 232, 180, 0.35)");
+        rg.addColorStop(1, "rgba(255, 232, 180, 0.0)");
+        rctx.fillStyle = rg;
+        rctx.fillRect(0, 0, 64, 64);
+        softRayTex = new THREE.CanvasTexture(rayCanvas);
+      }
+    }
     this.volumetricRayMat = new THREE.MeshBasicMaterial({
       color: 0xffebc2,
+      map: softRayTex,
       transparent: true,
       opacity: 0,
       depthWrite: false,

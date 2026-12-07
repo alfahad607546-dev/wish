@@ -306,57 +306,88 @@ export class FloralDecor {
     urnGroup.position.set(x, 0, z);
     urnGroup.scale.setScalar(scale);
 
-    const creamMat = new THREE.MeshStandardMaterial({ color: 0xfaf8f3, roughness: 0.35 });
+    const creamMat = new THREE.MeshStandardMaterial({ color: 0xfaf8f3, roughness: 0.3 });
+    const emeraldMat = new THREE.MeshStandardMaterial({ color: 0x0b7a53, roughness: 0.36 });
+    const blackGraniteMat = new THREE.MeshStandardMaterial({
+      color: 0x11151b,
+      roughness: 0.14,
+      metalness: 0.32,
+    });
     const goldMat = new THREE.MeshStandardMaterial({
-      color: 0xd4af37,
-      metalness: 0.72,
-      roughness: 0.24,
+      color: 0xd9b54a,
+      metalness: 0.82,
+      roughness: 0.18,
     });
 
-    const pedestal = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.58, 0.56), creamMat);
-    pedestal.position.y = 0.29;
+    const graniteBase = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.1, 0.64), blackGraniteMat);
+    graniteBase.position.y = 0.05;
+    urnGroup.add(graniteBase);
+
+    const pedestal = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.5, 0.56), creamMat);
+    pedestal.position.y = 0.35;
     pedestal.castShadow = true;
     pedestal.receiveShadow = true;
     urnGroup.add(pedestal);
 
     const goldTrim = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.06, 0.6), goldMat);
-    goldTrim.position.y = 0.59;
+    goldTrim.position.y = 0.61;
     urnGroup.add(goldTrim);
 
     const vase = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.16, 0.42, 16), creamMat);
-    vase.position.y = 0.82;
+    vase.position.y = 0.84;
     vase.castShadow = true;
     urnGroup.add(vase);
 
+    const emeraldBand = new THREE.Mesh(new THREE.CylinderGeometry(0.245, 0.215, 0.1, 16), emeraldMat);
+    emeraldBand.position.y = 0.86;
+    urnGroup.add(emeraldBand);
+
+    // Sculpted golden twin urn handles
+    for (const hs of [-1, 1]) {
+      const handle = new THREE.Mesh(new THREE.TorusGeometry(0.11, 0.018, 6, 14, Math.PI), goldMat);
+      handle.position.set(hs * 0.25, 0.86, 0);
+      handle.rotation.z = hs === -1 ? Math.PI * 0.5 : -Math.PI * 0.5;
+      urnGroup.add(handle);
+    }
+
     const vaseLip = new THREE.Mesh(new THREE.TorusGeometry(0.28, 0.025, 8, 20), goldMat);
     vaseLip.rotation.x = Math.PI * 0.5;
-    vaseLip.position.y = 1.03;
+    vaseLip.position.y = 1.05;
     urnGroup.add(vaseLip);
 
     this.group.add(urnGroup);
-    this.addBouquet(x, 1.08 * scale, z, { radius: 0.34 * scale, density: 15 });
+    this.addBouquet(x, 1.1 * scale, z, { radius: 0.34 * scale, density: 15 });
   }
 
   /**
-   * Builds a hanging floral chandelier with golden hoops, swaying green vines, and blooms.
+   * Builds a hanging floral chandelier with golden hoops, crystal prisms, swaying green vines, and blooms.
    */
   addFloralChandelier(x, y, z) {
     const root = new THREE.Group();
     root.position.set(x, y, z);
 
     const goldMat = new THREE.MeshStandardMaterial({
-      color: 0xd4af37,
-      metalness: 0.75,
-      roughness: 0.22,
+      color: 0xd9b54a,
+      metalness: 0.84,
+      roughness: 0.18,
+    });
+    const crystalMat = new THREE.MeshStandardMaterial({
+      color: 0xf7fcff,
+      emissive: 0xffeacc,
+      emissiveIntensity: 0.35,
+      transparent: true,
+      opacity: 0.84,
+      roughness: 0.08,
+      metalness: 0.22,
     });
     const globeMat = new THREE.MeshStandardMaterial({
       color: 0xfffef7,
       emissive: 0xffe4b5,
-      emissiveIntensity: 0.8,
-      roughness: 0.18,
+      emissiveIntensity: 0.88,
+      roughness: 0.16,
     });
 
-    const chain = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 8.0 - y, 8), goldMat);
+    const chain = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 8.0 - y, 8), goldMat);
     chain.position.y = (8.0 - y) * 0.5;
     root.add(chain);
 
@@ -373,6 +404,12 @@ export class FloralDecor {
     centerGlobe.position.y = -0.25;
     root.add(centerGlobe);
 
+    // Cut crystal teardrop below center globe
+    const centerCrystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.095, 0), crystalMat);
+    centerCrystal.scale.set(0.65, 1.55, 0.65);
+    centerCrystal.position.y = -0.52;
+    root.add(centerCrystal);
+
     for (let i = 0; i < 6; i += 1) {
       const a = (i / 6) * Math.PI * 2;
       const bx = Math.cos(a) * 0.95;
@@ -380,6 +417,11 @@ export class FloralDecor {
       const smallGlobe = new THREE.Mesh(new THREE.SphereGeometry(0.075, 10, 10), globeMat);
       smallGlobe.position.set(bx, 0.08, bz);
       root.add(smallGlobe);
+
+      const dropCrystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.055, 0), crystalMat);
+      dropCrystal.scale.set(0.6, 1.45, 0.6);
+      dropCrystal.position.set(bx * 0.92, -0.14, bz * 0.92);
+      root.add(dropCrystal);
 
       // Hanging floral cluster around the chandelier ring
       const colors = [PALETTE.pinkRose, PALETTE.whiteRose, PALETTE.lavender, PALETTE.peachPastel];

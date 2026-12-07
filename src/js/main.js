@@ -1,5 +1,6 @@
 import { createLoveEngine } from "./loveEngine.js";
 import { createParticleSystem } from "./particles.js";
+import { getSharedAmbientAudio } from "./audio/AmbientAudio.js";
 
 const RING_RADIUS = 134;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
@@ -27,6 +28,12 @@ export function initLoveEntry() {
   const particles = createParticleSystem(particleCanvas, {
     reducedMotion: prefersReducedMotion,
   });
+  const soundBtn = document.getElementById("entry-sound-btn");
+  const bgAudio = soundBtn || typeof Audio !== "undefined" ? getSharedAmbientAudio() : null;
+  if (bgAudio) {
+    bgAudio.bindToggleButtons([soundBtn]);
+    bgAudio.initAutoplay();
+  }
 
   progressRingFill.style.strokeDasharray = `${RING_CIRCUMFERENCE}`;
   progressRingFill.style.strokeDashoffset = `${RING_CIRCUMFERENCE}`;
@@ -168,6 +175,7 @@ export function initLoveEntry() {
     heartButton.removeEventListener("pointerdown", onPointerDown);
     heartButton.removeEventListener("click", onClick);
     window.removeEventListener("resize", onResize);
+    bgAudio?.persistState(true);
     particles.destroy();
   }
 

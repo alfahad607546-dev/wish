@@ -1,7 +1,8 @@
 import * as THREE from "three";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { AUDIO_CONFIG, MEMORY_ZONES } from "./config/worldConfig.js";
 import { detectQualityProfile, stepDownQualityTier } from "./config/qualityProfile.js";
-import { AmbientAudio } from "./audio/AmbientAudio.js";
+import { getSharedAmbientAudio } from "./audio/AmbientAudio.js";
 import { LettersStage } from "./ui/LettersStage.js";
 import { LoadingOverlay } from "./ui/LoadingOverlay.js";
 import { VirtualJoystick } from "./ui/VirtualJoystick.js";
@@ -14,10 +15,28 @@ import { HallButterflies } from "./environment/Butterflies.js";
 import { GalleryFrames } from "./photos/GalleryFrames.js";
 import { CharacterController } from "./characters/CharacterController.js";
 import { HallCelebration3D } from "./animations/HallCelebration3D.js";
+import { FireflySystem } from "./animations/FireflySystem.js";
+
+export const NEXT_STAGE_TARGET = Object.freeze({ x: 0, z: -36.5 });
+
+export function computeNextStageArrowAngleDeg(girlPos, destPos, cameraYaw = 0) {
+  const dx = destPos.x - girlPos.x;
+  const dz = destPos.z - girlPos.z;
+  if (Math.hypot(dx, dz) < 1e-4) return 0;
+
+  const camFwdX = -Math.sin(cameraYaw);
+  const camFwdZ = -Math.cos(cameraYaw);
+  const camRightX = Math.cos(cameraYaw);
+  const camRightZ = -Math.sin(cameraYaw);
+
+  const localRight = dx * camRightX + dz * camRightZ;
+  const localFwd = dx * camFwdX + dz * camFwdZ;
+  return (Math.atan2(localRight, localFwd) * 180) / Math.PI;
+}
 
 class MemoryWorldExperience {
   constructor() {
-    this.audio = new AmbientAudio(AUDIO_CONFIG.customTrackUrl);
+    this.audio = getSharedAmbientAudio(AUDIO_CONFIG.customTrackUrl);
     this.lettersEl = document.getElementById("letters-stage");
     this.hallStageEl = document.getElementById("hall-stage");
     this.canvasEl = document.getElementById("hall-canvas");
@@ -25,9 +44,14 @@ class MemoryWorldExperience {
     this.loadingOverlay = new LoadingOverlay(document.getElementById("loading-overlay"));
     this.badgeYouEl = document.getElementById("badge-you");
     this.badgeMeEl = document.getElementById("badge-me");
-    this.zoneLabelEl = document.getElementById("current-zone-label");
-    this.zoneCountEl = document.getElementById("zone-progress-count");
     this.surpriseBannerEl = document.getElementById("surprise-status-banner");
+    this.surpriseMainEl = document.getElementById("surprise-main-line");
+    this.surpriseSubEl = document.getElementById("surprise-sub-line");
+    this.nextStageCompassEl = document.getElementById("next-stage-compass");
+    this.nextStageArrowEl = document.getElementById("next-stage-arrow-icon");
+    this.compassAngleDeg = 0;
+    this.compassHideTimer = 0;
+    this.arrivalHideTimer = 0;
     this.framePromptBtn = document.getElementById("frame-prompt-btn");
     this.framePromptTitleEl = document.getElementById("frame-prompt-title");
     this.entrancePromptEl = document.getElementById("entrance-prompt-panel");
@@ -64,9 +88,24 @@ class MemoryWorldExperience {
         this.celebrationModal.showProposalPanel();
       },
       onReplayHall: () => {
+        window.clearTimeout(this.fireflyDelayTimer);
+        window.clearTimeout(this.compassHideTimer);
+        window.clearTimeout(this.arrivalHideTimer);
         this.stopGrandCelebration();
+        this.hall?.setProposalNightMode(false);
+        this.fireflies?.setActive(false);
         this.characters?.resetExploration();
         this.joystick.setEnabled(true);
+        if (this.sanctuaryUnlocked) {
+          this.showGuidanceBanner(
+            "✨ All memories explored! A little surprise awaits you ahead...",
+            "Follow the arrow to continue your journey →"
+          );
+          if (this.nextStageCompassEl) {
+            this.nextStageCompassEl.hidden = false;
+            this.nextStageCompassEl.classList.remove("is-fading-out");
+          }
+        }
       },
     });
 
@@ -105,26 +144,9 @@ class MemoryWorldExperience {
   bindGlobalControls() {
     const lettersSoundBtn = document.getElementById("letters-sound-btn");
     const hallSoundBtn = document.getElementById("hall-sound-btn");
-    const syncMuteIcons = () => {
-      const icon = this.audio.muted ? "🔇" : "🔊";
-      if (lettersSoundBtn) lettersSoundBtn.textContent = icon;
-      if (hallSoundBtn) hallSoundBtn.textContent = icon;
-    };
-
-    const toggleAudio = () => {
-      this.audio.startAmbient();
-      this.audio.toggleMute();
-      syncMuteIcons();
-    };
-    lettersSoundBtn?.addEventListener("click", toggleAudio);
-    hallSoundBtn?.addEventListener("click", toggleAudio);
-
-    const startOnce = () => {
-      this.audio.startAmbient();
-      syncMuteIcons();
-      window.removeEventListener("pointerdown", startOnce);
-    };
-    window.addEventListener("pointerdown", startOnce);
+    const celebrationSoundBtn = document.getElementById("celebration-sound-btn");
+    this.audio.bindToggleButtons([lettersSoundBtn, hallSoundBtn, celebrationSoundBtn]);
+    this.audio.initAutoplay();
 
     document.getElementById("back-to-letters-btn")?.addEventListener("click", () => {
       this.running = false;
@@ -221,6 +243,17 @@ class MemoryWorldExperience {
       this.renderer.toneMappingExposure = 1.06;
     }
 
+    if (this.quality.tier !== "low") {
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      pmrem.compileEquirectangularShader();
+      this.envRenderTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
+      this.scene.environment = this.envRenderTarget.texture;
+      if ("environmentIntensity" in this.scene) {
+        this.scene.environmentIntensity = 0.58;
+      }
+      pmrem.dispose();
+    }
+
     this.loadingOverlay.setProgress(0.12, "Building sunlit floral palace…");
     this.hall = new MemoryHall(this.scene, this.quality);
     this.entranceDoor = new GrandEntranceDoor(this.scene);
@@ -228,6 +261,7 @@ class MemoryWorldExperience {
     this.butterflies = new HallButterflies(this.scene);
     this.frames = new GalleryFrames(this.scene, this.quality);
     this.celebration3D = new HallCelebration3D(this.scene, this.quality);
+    this.fireflies = new FireflySystem(this.scene, this.quality);
     this.photoViewer.setCatalog(this.frames.getCatalog());
 
     this.characters = new CharacterController(this.scene, this.hall);
@@ -359,20 +393,47 @@ class MemoryWorldExperience {
     }
   }
 
+  showGuidanceBanner(mainText, subText = "") {
+    if (!this.surpriseBannerEl) return;
+    window.clearTimeout(this.arrivalHideTimer);
+    this.surpriseBannerEl.hidden = false;
+    this.surpriseBannerEl.style.opacity = "1";
+    if (this.surpriseMainEl) {
+      this.surpriseMainEl.textContent = mainText;
+    } else {
+      this.surpriseBannerEl.textContent = subText ? `${mainText} ${subText}` : mainText;
+    }
+    if (this.surpriseSubEl) {
+      this.surpriseSubEl.textContent = subText;
+      this.surpriseSubEl.hidden = !subText;
+    }
+  }
+
   markZoneExplored(zoneId) {
     if (this.exploredZones.has(zoneId)) return;
     this.exploredZones.add(zoneId);
-    if (this.zoneCountEl) {
-      this.zoneCountEl.textContent = `${this.exploredZones.size} / ${MEMORY_ZONES.length} explored`;
-    }
 
     if (this.exploredZones.size === MEMORY_ZONES.length && !this.sanctuaryUnlocked) {
       this.sanctuaryUnlocked = true;
       this.hall.unlockSanctuary();
-      if (this.surpriseBannerEl) {
-        this.surpriseBannerEl.hidden = false;
-        this.surpriseBannerEl.textContent =
-          "✨ All memories explored — walk into the Final Proposal Area ahead!";
+      this.showGuidanceBanner(
+        "✨ All memories explored! A little surprise awaits you ahead...",
+        "Follow the arrow to continue your journey →"
+      );
+      if (this.nextStageCompassEl) {
+        window.clearTimeout(this.compassHideTimer);
+        this.nextStageCompassEl.hidden = false;
+        this.nextStageCompassEl.classList.remove("is-fading-out");
+        if (this.characters) {
+          this.compassAngleDeg = computeNextStageArrowAngleDeg(
+            this.characters.girlPos,
+            NEXT_STAGE_TARGET,
+            this.cameraYaw
+          );
+          if (this.nextStageArrowEl) {
+            this.nextStageArrowEl.style.transform = `rotate(${this.compassAngleDeg.toFixed(1)}deg)`;
+          }
+        }
       }
     }
   }
@@ -397,26 +458,17 @@ class MemoryWorldExperience {
   updateZoneProgress() {
     if (this.characters.surprisePhase !== "exploring") return;
     const pz = this.characters.girlPos.z;
-    let activeZone = MEMORY_ZONES[0];
-    let bestDist = Infinity;
     for (const z of MEMORY_ZONES) {
       const d = Math.abs(pz - z.zCenter);
-      if (d < bestDist) {
-        bestDist = d;
-        activeZone = z;
-      }
       if (d < 3.6) {
         this.markZoneExplored(z.id);
       }
     }
 
-    if (this.zoneLabelEl && activeZone) {
-      this.zoneLabelEl.textContent = pz < -30.5 ? "FINAL PROPOSAL AREA" : activeZone.title;
-    }
-
     if (!this.sanctuaryUnlocked && pz < -27.5 && this.surpriseBannerEl) {
-      this.surpriseBannerEl.hidden = false;
-      this.surpriseBannerEl.textContent = `Explore all 5 memory areas to unlock the Proposal Area (${this.exploredZones.size}/5)`;
+      this.showGuidanceBanner(
+        `Explore all 5 memory areas to unlock what awaits ahead (${this.exploredZones.size}/5)`
+      );
     } else if (!this.sanctuaryUnlocked && this.surpriseBannerEl && pz > -26) {
       this.surpriseBannerEl.hidden = true;
     }
@@ -427,18 +479,81 @@ class MemoryWorldExperience {
       pz < -34.6
     ) {
       this.joystick.setEnabled(false);
-      if (this.surpriseBannerEl) this.surpriseBannerEl.hidden = true;
       if (this.framePromptBtn) this.framePromptBtn.hidden = true;
+
+      // Smoothly fade out the direction arrow on arrival and display "You made it! ✨"
+      if (this.nextStageCompassEl && !this.nextStageCompassEl.hidden) {
+        this.nextStageCompassEl.classList.add("is-fading-out");
+        window.clearTimeout(this.compassHideTimer);
+        this.compassHideTimer = window.setTimeout(() => {
+          if (this.nextStageCompassEl) this.nextStageCompassEl.hidden = true;
+        }, 560);
+      }
+      this.showGuidanceBanner("You made it! ✨");
+      this.arrivalHideTimer = window.setTimeout(() => {
+        if (this.surpriseBannerEl) {
+          this.surpriseBannerEl.style.opacity = "0";
+          window.setTimeout(() => {
+            if (this.surpriseBannerEl && this.characters?.surprisePhase !== "exploring") {
+              this.surpriseBannerEl.hidden = true;
+            }
+          }, 460);
+        }
+      }, 2400);
 
       // Gently align 360 camera toward romantic 3/4 view when proposal starts
       this.targetCameraYaw = 0.65;
       this.targetCameraPitch = 0.24;
       this.targetCameraDistance = window.innerWidth / Math.max(1, window.innerHeight) < 0.85 ? 4.8 : 3.7;
 
-      this.characters.startProposalSequence(() => {
-        this.celebrationModal.showProposalPanel();
-      });
+      this.characters.startProposalSequence(
+        () => {
+          this.celebrationModal.showProposalPanel();
+        },
+        () => {
+          // Step 1: Smoothly turn OFF normal hall lights first
+          this.hall?.setProposalNightMode(true);
+          // Step 2: Activate fireflies as proposal stage lights bloom ON
+          window.clearTimeout(this.fireflyDelayTimer);
+          this.fireflyDelayTimer = window.setTimeout(() => {
+            if (this.fireflies && this.characters && this.characters.surprisePhase !== "exploring") {
+              const mid = this.characters.girlPos
+                .clone()
+                .add(this.characters.boyPos)
+                .multiplyScalar(0.5);
+              mid.y = 0.85;
+              this.fireflies.setCenter(new THREE.Vector3(0, 0, -36.5), mid);
+              this.fireflies.setActive(true);
+            }
+          }, 420);
+          this.audio.playCelebrationChime();
+        }
+      );
     }
+  }
+
+  updateNextStageCompass(dt) {
+    if (
+      !this.nextStageCompassEl ||
+      !this.nextStageArrowEl ||
+      this.nextStageCompassEl.hidden ||
+      this.nextStageCompassEl.classList.contains("is-fading-out") ||
+      !this.characters ||
+      this.characters.surprisePhase !== "exploring"
+    ) {
+      return;
+    }
+
+    const targetDeg = computeNextStageArrowAngleDeg(
+      this.characters.girlPos,
+      NEXT_STAGE_TARGET,
+      this.cameraYaw
+    );
+    let diff = ((targetDeg - this.compassAngleDeg + 180) % 360 + 360) % 360 - 180;
+    if (diff < -180) diff += 360;
+    const smooth = 1 - Math.exp(-12 * dt);
+    this.compassAngleDeg += diff * smooth;
+    this.nextStageArrowEl.style.transform = `rotate(${this.compassAngleDeg.toFixed(1)}deg)`;
   }
 
   updateCamera(dt) {
@@ -579,7 +694,21 @@ class MemoryWorldExperience {
           this.entranceDoor.isOpening || this.characters.girlPos.z > 5;
       }
       this.entranceDoor.update(dt, timeSec);
-      this.hall.update(timeSec, this.camera.position.z);
+      this.hall.update(timeSec, this.camera.position.z, dt);
+      if ("environmentIntensity" in this.scene && this.hall) {
+        const d = this.hall.proposalDimFactor || 0;
+        const dimEase = d * d * (3 - 2 * d);
+        this.scene.environmentIntensity = 0.58 * (1 - dimEase * 0.88);
+      }
+      if (this.fireflies && this.characters) {
+        const coupleMid = this.characters.girlPos
+          .clone()
+          .add(this.characters.boyPos)
+          .multiplyScalar(0.5);
+        coupleMid.y = 0.85;
+        this.fireflies.setCenter(null, coupleMid);
+        this.fireflies.update(dt, timeSec);
+      }
       this.floralDecor.update(dt, timeSec, this.camera.position);
       this.butterflies.update(timeSec, this.camera.position.z);
       this.celebration3D.update(dt, timeSec);
@@ -590,8 +719,13 @@ class MemoryWorldExperience {
         this.nearestFrame = this.frames.findNearestInRange(this.characters.girlPos);
         if (this.nearestFrame && this.framePromptBtn) {
           this.framePromptBtn.hidden = false;
+          const promptLabel = this.framePromptBtn.querySelector("span");
+          if (promptLabel) {
+            promptLabel.textContent =
+              this.nearestFrame.mediaType === "video" ? "▶ Watch Memory Video" : "✨ View Memory";
+          }
           if (this.framePromptTitleEl) {
-            this.framePromptTitleEl.textContent = this.nearestFrame.title;
+            this.framePromptTitleEl.textContent = this.nearestFrame.src ? this.nearestFrame.title : "";
           }
         } else if (this.framePromptBtn) {
           this.framePromptBtn.hidden = true;
@@ -599,6 +733,7 @@ class MemoryWorldExperience {
       }
 
       this.updateZoneProgress();
+      this.updateNextStageCompass(dt);
       this.updateCamera(dt);
 
       this.renderer.render(this.scene, this.camera);

@@ -19,7 +19,10 @@ test("world.html contains Stage 03 proposal question, YES/NO buttons, gentle dec
   assert.match(html, />NO</);
   assert.match(html, /That's okay\. You can explore our little world\./);
   assert.match(html, /YOU MADE OUR WORLD MORE BEAUTIFUL!/);
-  assert.match(html, /HAPPY BIRTHDAY ❤️/);
+  assert.match(html, /HAPPY BIRTHDAY KAYALU/);
+  assert.match(html, /A Little Promise From Me\.\.\./);
+  assert.match(html, /naan kadaisi varaikkum un kooda iruppen, Kayalu\./);
+  assert.match(html, /I'll keep choosing you\. ❤️/);
   assert.match(html, /zoom-in-btn/);
   assert.match(html, /zoom-out-btn/);
 });
@@ -115,28 +118,50 @@ test("CharacterController opens hinged gift box lid and emits inner glow during 
   assert.ok(ctrl.boxLight.intensity > preCelebrationIntensity);
 });
 
-test("computeSafeEvasiveOffset keeps NO button inside viewport bounds and avoids YES overlap", () => {
-  const yesRect = { left: 100, right: 200, top: 680, bottom: 728, width: 100, height: 48 };
-  const noRect = { left: 215, right: 295, top: 680, bottom: 728, width: 80, height: 48 };
+test("computeSafeEvasiveOffset keeps NO button inside proposal card & viewport across continuous escape attempts", () => {
+  const boundsRect = { left: 16, right: 374, top: 210, bottom: 430 };
+  const yesRect = { left: 82, right: 186, top: 325, bottom: 373, width: 104, height: 48 };
+  const baseNoRect = { left: 204, right: 282, top: 325, bottom: 373, width: 78, height: 48 };
 
-  for (const seed of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+  let currentOffset = { x: 0, y: 0 };
+  for (let i = 0; i < 12; i += 1) {
+    const curNoRect = {
+      left: baseNoRect.left + currentOffset.x,
+      right: baseNoRect.right + currentOffset.x,
+      top: baseNoRect.top + currentOffset.y,
+      bottom: baseNoRect.bottom + currentOffset.y,
+      width: baseNoRect.width,
+      height: baseNoRect.height,
+    };
+    const pointerX = curNoRect.left + curNoRect.width * 0.5;
+    const pointerY = curNoRect.top + curNoRect.height * 0.5;
+
     const offset = computeSafeEvasiveOffset({
-      noRect,
+      noRect: curNoRect,
       yesRect,
+      boundsRect,
       viewportWidth: 390,
       viewportHeight: 844,
-      currentOffset: { x: 0, y: 0 },
-      attemptSeed: seed,
+      currentOffset,
+      pointerX,
+      pointerY,
+      attemptSeed: ((i * 37) % 100) / 100,
     });
-    const nextLeft = noRect.left + offset.x;
-    const nextRight = nextLeft + noRect.width;
-    const nextTop = noRect.top + offset.y;
-    const nextBottom = nextTop + noRect.height;
 
-    assert.ok(nextLeft >= 16, `left out of bounds: ${nextLeft}`);
-    assert.ok(nextRight <= 390 - 16, `right out of bounds: ${nextRight}`);
-    assert.ok(nextTop >= 16, `top out of bounds: ${nextTop}`);
-    assert.ok(nextBottom <= 844 - 16, `bottom out of bounds: ${nextBottom}`);
+    const nextLeft = baseNoRect.left + offset.x;
+    const nextRight = nextLeft + baseNoRect.width;
+    const nextTop = baseNoRect.top + offset.y;
+    const nextBottom = nextTop + baseNoRect.height;
+
+    assert.ok(nextLeft >= boundsRect.left + 12, `left out of card: ${nextLeft}`);
+    assert.ok(nextRight <= boundsRect.right - 12, `right out of card: ${nextRight}`);
+    assert.ok(nextTop >= boundsRect.top + 12, `top out of card: ${nextTop}`);
+    assert.ok(nextBottom <= boundsRect.bottom - 12, `bottom out of card: ${nextBottom}`);
+
+    const moved = Math.hypot(offset.x - currentOffset.x, offset.y - currentOffset.y);
+    assert.ok(moved >= 20, `NO button should continuously escape on attempt ${i + 1}, moved=${moved}`);
+
+    currentOffset = offset;
   }
 });
 

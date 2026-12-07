@@ -62,9 +62,11 @@ export class CharacterController {
     this.boyYaw = Math.PI;
     this.boyVel = new THREE.Vector3();
 
-    this.surprisePhase = "exploring"; // outside_waiting | entering_hall | exploring | approaching | kneeling | completed
+    this.surprisePhase = "exploring"; // outside_waiting | entering_hall | exploring | approaching | lighting_transition | kneeling | completed
     this.kneelElapsed = 0;
+    this.cueElapsed = 0;
     this.onProposalReady = null;
+    this.onFaceToFaceLighting = null;
     this.onEnteredHall = null;
   }
 
@@ -210,11 +212,14 @@ export class CharacterController {
     this.scene.add(this.giftBox);
   }
 
-  startProposalSequence(onProposalReady) {
+  startProposalSequence(onProposalReady, onFaceToFaceLighting = null) {
     if (this.surprisePhase !== "exploring") return;
     this.surprisePhase = "approaching";
+    this.cueElapsed = 0;
+    this.kneelElapsed = 0;
     this.celebrationGlow = false;
     this.onProposalReady = onProposalReady;
+    this.onFaceToFaceLighting = onFaceToFaceLighting;
   }
 
   setGiftCelebrationGlow(active) {
@@ -228,6 +233,7 @@ export class CharacterController {
 
   resetExploration() {
     this.surprisePhase = "exploring";
+    this.cueElapsed = 0;
     this.kneelElapsed = 0;
     this.celebrationGlow = false;
     if (this.giftBox) {
@@ -261,6 +267,8 @@ export class CharacterController {
       this.updateBoyFollower(safeDt);
     } else if (this.surprisePhase === "approaching") {
       this.updateSurpriseApproach(safeDt);
+    } else if (this.surprisePhase === "lighting_transition") {
+      this.updateLightingTransition(safeDt);
     } else if (this.surprisePhase === "kneeling" || this.surprisePhase === "completed") {
       this.updateSurpriseKneel(safeDt);
     }
@@ -416,13 +424,35 @@ export class CharacterController {
     const dist = Math.hypot(dx, dz);
 
     if (dist > 0.14) {
-      const speed = Math.min(3.0, Math.max(1.1, dist * 2.2));
+      const speed = Math.min(3.5, Math.max(1.65, dist * 2.5));
       this.boyPos.x += (dx / dist) * speed * dt;
       this.boyPos.z += (dz / dist) * speed * dt;
       const moveYaw = Math.atan2(dx, dz);
       this.boyYaw += shortestAngleDiff(this.boyYaw, moveYaw) * Math.min(1, 9 * dt);
       this.boy.animator.play("walk", { loop: true, fade: 0.18 });
     } else {
+      // Stop face-to-face and hold eye contact, automatically triggering the lighting sequence
+      this.surprisePhase = "lighting_transition";
+      this.cueElapsed = 0;
+      this.boy.animator.play("idle", { loop: true, fade: 0.22 });
+      const boyToGirlYaw = Math.atan2(this.girlPos.x - this.boyPos.x, this.girlPos.z - this.boyPos.z);
+      this.boyYaw += shortestAngleDiff(this.boyYaw, boyToGirlYaw) * 0.5;
+      this.onFaceToFaceLighting?.();
+    }
+  }
+
+  updateLightingTransition(dt) {
+    this.cueElapsed += dt;
+    this.girl.animator.play("idle", { loop: true, fade: 0.2 });
+    this.boy.animator.play("idle", { loop: true, fade: 0.2 });
+
+    const boyToGirlYaw = Math.atan2(this.girlPos.x - this.boyPos.x, this.girlPos.z - this.boyPos.z);
+    this.boyYaw += shortestAngleDiff(this.boyYaw, boyToGirlYaw) * Math.min(1, 10 * dt);
+
+    const girlToBoyYaw = Math.atan2(this.boyPos.x - this.girlPos.x, this.boyPos.z - this.girlPos.z);
+    this.girlYaw += shortestAngleDiff(this.girlYaw, girlToBoyYaw) * Math.min(1, 10 * dt);
+
+    if (this.cueElapsed >= 0.85) {
       this.surprisePhase = "kneeling";
       this.kneelElapsed = 0;
       this.boy.animator.play("kneel", { loop: false, fade: 0.35 });
@@ -445,7 +475,7 @@ export class CharacterController {
     this.girlYaw += shortestAngleDiff(this.girlYaw, girlToBoyYaw) * Math.min(1, 8 * dt);
 
     if (this.giftBox) {
-      const grow = Math.min(1, this.kneelElapsed / 0.7);
+      const grow = Math.min(1, this.kneelElapsed / 0.6);
       this.giftBox.scale.setScalar(0.01 + 0.99 * grow);
       const forwardX = Math.sin(this.boyYaw);
       const forwardZ = Math.cos(this.boyYaw);
@@ -456,8 +486,8 @@ export class CharacterController {
       );
       this.giftBox.rotation.y = this.boyYaw;
 
-      // Slowly open the hinged lid after kneel settles (0.65s -> 1.85s)
-      const openProgress = Math.max(0, Math.min(1, (this.kneelElapsed - 0.65) / 1.15));
+      // Slowly open the hinged lid after kneel settles (0.35s -> 1.45s)
+      const openProgress = Math.max(0, Math.min(1, (this.kneelElapsed - 0.35) / 1.1));
       const easedOpen = 1 - Math.pow(1 - openProgress, 3);
       if (this.giftLidPivot) {
         this.giftLidPivot.rotation.x = -easedOpen * 1.9;
@@ -467,18 +497,18 @@ export class CharacterController {
         this.giftGlowCore.rotation.y += dt * 1.8;
       }
       if (this.boxLight) {
-        const targetIntensity = this.celebrationGlow ? 8.0 : easedOpen * 3.2;
+        const targetIntensity = this.celebrationGlow ? 8.0 : easedOpen * 3.4;
         this.boxLight.intensity += (targetIntensity - this.boxLight.intensity) * Math.min(1, 6 * dt);
       }
       if (this.boxHalo) {
-        const targetOpacity = this.celebrationGlow ? 0.62 : easedOpen * 0.36;
+        const targetOpacity = this.celebrationGlow ? 0.62 : easedOpen * 0.38;
         this.boxHalo.material.opacity += (targetOpacity - this.boxHalo.material.opacity) * Math.min(1, 6 * dt);
         const haloScale = this.celebrationGlow ? 2.6 + Math.sin(this.kneelElapsed * 5) * 0.35 : 0.8 + easedOpen * 0.7;
         this.boxHalo.scale.setScalar(haloScale);
       }
     }
 
-    if (this.surprisePhase === "kneeling" && this.kneelElapsed >= 1.75) {
+    if (this.surprisePhase === "kneeling" && this.kneelElapsed >= 1.5) {
       this.surprisePhase = "completed";
       this.onProposalReady?.();
     }

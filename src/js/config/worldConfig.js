@@ -10,24 +10,30 @@ export const MODEL_ASSETS = Object.freeze({
 });
 
 export const AUDIO_CONFIG = Object.freeze({
-  // Optional: set to "./public/assets/audio/theme.mp3" to play a custom track instead of the gentle music-box synth.
-  customTrackUrl: null,
+  customTrackUrl: "./public/assets/audio/background-music.mp3",
 });
 
 export const LETTERS_CONTENT = Object.freeze({
   wish: {
     title: "WISH",
-    heading: "Happy Birthday, My Special Person!",
-    storageKey: "our-little-world-wish-message",
-    defaultMessage:
-      "May this year bring you calm mornings, bright laughter, and every quiet dream your heart holds. You deserve a world as warm and wonderful as you are.",
+    heading: "Happy Birthday, Kayalu!",
+    paragraphs: [
+      "Kayalu, inniku unakku romba special day. But enakku nee irukkura ovvoru naalume special dhaan.",
+      "May your life be filled with endless happiness, beautiful memories and countless reasons to smile.",
+      "Un dreams ellame nijam aaganum. Nee eppovume ippadiye happy-ah iru.",
+      "Once again, Happy Birthday, my special person! ❤️",
+    ],
   },
   you: {
     title: "YOU",
-    heading: "Everything You Are",
-    storageKey: "our-little-world-you-message",
-    defaultMessage:
-      "Your kindness softens every room, your smile turns ordinary minutes into treasures, and your gentle spirit brings so much happiness into my life every single day.",
+    heading: "There's Something Special About You",
+    paragraphs: [
+      "Kayalu, unakku un mela evlo special qualities irukku nu unakke theriyama irukkalam.",
+      "Your kindness, your cute little smile and your way of talking make you truly special.",
+      "Un sirippu paatha automatically enakkum sirippu varum.",
+      "Un azhagu un face-la mattum illa, un heart-la irukura kindness-layum irukku.",
+      "Never change the beautiful person you are, Kayalu. ❤️",
+    ],
   },
   ourWorld: {
     title: "OUR WORLD",
@@ -44,17 +50,23 @@ export const MEMORY_ZONES = [
     photos: [
       {
         id: "fm-1",
-        title: "The Very First Hello",
-        caption: "Where our story quietly began — replace with your favorite early photo.",
-        src: "./public/assets/photos/first-memories/photo-01.png",
+        title: "Memory 01",
+        caption: "",
+        mediaType: "image",
+        src: "./public/assets/personal-photos/memory-01.jpg",
+        futurePath: "./public/assets/personal-photos/memory-01.jpg",
+        isPersonalSlot: true,
         side: "left",
         z: 8.8,
       },
       {
         id: "fm-2",
-        title: "First Walk Together",
-        caption: "Still smiling when thinking about how easy everything felt from day one.",
-        src: "./public/assets/photos/first-memories/photo-02.png",
+        title: "Memory 02",
+        caption: "",
+        mediaType: "image",
+        src: "./public/assets/personal-photos/memory-02.jpg",
+        futurePath: "./public/assets/personal-photos/memory-02.jpg",
+        isPersonalSlot: true,
         side: "right",
         z: 5.2,
       },
@@ -67,17 +79,23 @@ export const MEMORY_ZONES = [
     photos: [
       {
         id: "lm-1",
-        title: "Warm Coffee & Laughter",
-        caption: "Tiny everyday moments that somehow mean the absolute world.",
-        src: "./public/assets/photos/little-moments/photo-01.png",
+        title: "Memory 03",
+        caption: "",
+        mediaType: "image",
+        src: "./public/assets/personal-photos/memory-03.jpg",
+        futurePath: "./public/assets/personal-photos/memory-03.jpg",
+        isPersonalSlot: true,
         side: "left",
         z: 0.8,
       },
       {
         id: "lm-2",
-        title: "Golden Hour Glow",
-        caption: "Peaceful evenings and conversations that never seem to end.",
-        src: "./public/assets/photos/little-moments/photo-02.png",
+        title: "Empty Frame",
+        caption: "",
+        mediaType: "image",
+        src: null,
+        futurePath: "./public/assets/personal-photos/memory-09.jpg",
+        isPersonalSlot: true,
         side: "right",
         z: -2.8,
       },
@@ -90,17 +108,23 @@ export const MEMORY_ZONES = [
     photos: [
       {
         id: "fp-1",
-        title: "My Favorite Smile",
-        caption: "A frame that always brings instant warmth whenever I look at it.",
-        src: "./public/assets/photos/favourite-photos/photo-01.png",
+        title: "Empty Frame",
+        caption: "",
+        mediaType: "image",
+        src: null,
+        futurePath: "./public/assets/personal-photos/memory-10.jpg",
+        isPersonalSlot: true,
         side: "left",
         z: -7.2,
       },
       {
         id: "fp-2",
-        title: "Pure Joy",
-        caption: "Candid happiness captured in a single timeless frame.",
-        src: "./public/assets/photos/favourite-photos/photo-02.png",
+        title: "Memory 04",
+        caption: "",
+        mediaType: "image",
+        src: "./public/assets/personal-photos/memory-04.jpg",
+        futurePath: "./public/assets/personal-photos/memory-04.jpg",
+        isPersonalSlot: true,
         side: "right",
         z: -10.8,
       },
@@ -113,17 +137,23 @@ export const MEMORY_ZONES = [
     photos: [
       {
         id: "sd-1",
-        title: "A Day To Remember",
-        caption: "Milestones and celebrations that stay close to the heart.",
-        src: "./public/assets/photos/special-days/photo-01.png",
+        title: "Memory 05",
+        caption: "",
+        mediaType: "image",
+        src: "./public/assets/personal-photos/memory-05.jpg",
+        futurePath: "./public/assets/personal-photos/memory-05.jpg",
+        isPersonalSlot: true,
         side: "left",
         z: -15.2,
       },
       {
         id: "sd-2",
-        title: "Under Bright Skies",
-        caption: "Adventures made sweeter simply because we shared them together.",
-        src: "./public/assets/photos/special-days/photo-02.png",
+        title: "Memory 06",
+        caption: "",
+        mediaType: "image",
+        src: "./public/assets/personal-photos/memory-06.jpg",
+        futurePath: "./public/assets/personal-photos/memory-06.jpg",
+        isPersonalSlot: true,
         side: "right",
         z: -18.8,
       },
@@ -136,17 +166,23 @@ export const MEMORY_ZONES = [
     photos: [
       {
         id: "fv-1",
-        title: "Always & Forever",
-        caption: "Looking ahead to all the memories still waiting for us.",
-        src: "./public/assets/photos/forever-memories/photo-01.png",
+        title: "Memory 07",
+        caption: "",
+        mediaType: "image",
+        src: null,
+        futurePath: "./public/assets/personal-photos/memory-07.jpg",
+        isPersonalSlot: true,
         side: "left",
         z: -23.2,
       },
       {
         id: "fv-2",
-        title: "Our Little Sanctuary",
-        caption: "No matter where life takes us, this little world is always ours.",
-        src: "./public/assets/photos/forever-memories/photo-02.png",
+        title: "Memory 08",
+        caption: "",
+        mediaType: "video",
+        src: "./public/assets/personal-photos/memory-08.mp4",
+        futurePath: "./public/assets/personal-photos/memory-08.mp4",
+        isPersonalSlot: true,
         side: "right",
         z: -26.8,
       },
@@ -157,10 +193,8 @@ export const MEMORY_ZONES = [
 export const CELEBRATION_CONTENT = Object.freeze({
   proposalMessage:
     "Every memory in this hall leads right here — wishing you the happiest, brightest birthday.",
-  heading: "HAPPY BIRTHDAY ❤️",
+  heading: "HAPPY BIRTHDAY KAYALU",
   subtitle: "You make our little world beautiful.",
-  storageKey: "our-little-world-final-message",
-  defaultFinalMessage:
-    "Thank you for being the most gentle, radiant part of every single day. Here is to another year of laughter, peace, and memories made together.",
+  promiseTitle: "A Little Promise From Me...",
 });
 

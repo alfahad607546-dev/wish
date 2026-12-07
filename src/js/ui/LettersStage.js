@@ -1,21 +1,5 @@
-import { LETTERS_CONTENT } from "../config/worldConfig.js";
 import { launchLetterButterflies, spawnCardSparkles } from "../animations/cardEffects.js";
-
-function loadSavedText(key, fallback) {
-  try {
-    return window.localStorage?.getItem(key) || fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function saveText(key, value) {
-  try {
-    window.localStorage?.setItem(key, value);
-  } catch {
-    // Ignore storage errors in private browsing
-  }
-}
+import { BirthdayButterflyExperience } from "../animations/BirthdayButterfly.js";
 
 export class LettersStage {
   constructor(rootEl, { onEnterWorld, audio } = {}) {
@@ -28,56 +12,23 @@ export class LettersStage {
     this.butterflyCleanup = null;
 
     this.overlayEl = document.getElementById("butterfly-overlay");
+    this.birthdayButterfly = new BirthdayButterflyExperience({
+      stageEl: this.rootEl,
+      overlayEl: document.getElementById("birthday-butterfly-stage"),
+      headingEl: document.getElementById("birthday-name"),
+    });
     this.bindCards();
   }
 
   bindCards() {
-    const wishText = document.getElementById("wish-message-input");
-    const youText = document.getElementById("you-message-input");
-
-    if (wishText) {
-      wishText.value = loadSavedText(
-        LETTERS_CONTENT.wish.storageKey,
-        LETTERS_CONTENT.wish.defaultMessage
-      );
-      const onInput = () => saveText(LETTERS_CONTENT.wish.storageKey, wishText.value);
-      const stop = (e) => e.stopPropagation();
-      wishText.addEventListener("input", onInput);
-      wishText.addEventListener("pointerdown", stop);
-      wishText.addEventListener("click", stop);
-      this.cleanups.push(() => {
-        wishText.removeEventListener("input", onInput);
-        wishText.removeEventListener("pointerdown", stop);
-        wishText.removeEventListener("click", stop);
-      });
-    }
-
-    if (youText) {
-      youText.value = loadSavedText(
-        LETTERS_CONTENT.you.storageKey,
-        LETTERS_CONTENT.you.defaultMessage
-      );
-      const onInput = () => saveText(LETTERS_CONTENT.you.storageKey, youText.value);
-      const stop = (e) => e.stopPropagation();
-      youText.addEventListener("input", onInput);
-      youText.addEventListener("pointerdown", stop);
-      youText.addEventListener("click", stop);
-      this.cleanups.push(() => {
-        youText.removeEventListener("input", onInput);
-        youText.removeEventListener("pointerdown", stop);
-        youText.removeEventListener("click", stop);
-      });
-    }
-
     const cards = this.rootEl?.querySelectorAll("[data-letter-card]") || [];
     cards.forEach((card) => {
       const id = card.getAttribute("data-letter-card");
       const onActivate = (e) => {
-        if (e.target.closest("textarea, button, a")) return;
+        if (e.target.closest("button, a")) return;
         this.flipCard(card, id);
       };
       const onKey = (e) => {
-        if (e.target.closest("textarea")) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           this.flipCard(card, id);
@@ -107,7 +58,7 @@ export class LettersStage {
     if (!cardEl || this.flipLocks.get(id)) return;
     // Prevent accidental multiple flips while animation is running
     this.flipLocks.set(id, true);
-    window.setTimeout(() => this.flipLocks.set(id, false), 720);
+    window.setTimeout(() => this.flipLocks.set(id, false), 860);
 
     const isFlipped = cardEl.classList.toggle("is-flipped");
     cardEl.setAttribute("aria-expanded", String(isFlipped));
@@ -128,6 +79,7 @@ export class LettersStage {
 
   hide() {
     this.rootEl?.classList.add("is-leaving");
+    this.birthdayButterfly?.pause();
     window.setTimeout(() => {
       if (this.rootEl) this.rootEl.hidden = true;
       this.butterflyCleanup?.();
@@ -139,13 +91,17 @@ export class LettersStage {
     if (this.rootEl) {
       this.rootEl.hidden = false;
       this.rootEl.classList.remove("is-leaving");
+      if (this.birthdayButterfly) {
+        this.birthdayButterfly.metricsDirty = true;
+        this.birthdayButterfly.start();
+      }
     }
   }
 
   destroy() {
+    this.birthdayButterfly?.destroy();
     this.butterflyCleanup?.();
     this.cleanups.forEach((fn) => fn());
     this.cleanups = [];
   }
 }
-

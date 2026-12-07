@@ -1,65 +1,122 @@
-import { CELEBRATION_CONTENT } from "../config/worldConfig.js";
 import { CelebrationEffects } from "../animations/celebrationEffects.js";
 
 /**
  * Computes a bounded playful offset (dx, dy) for the NO button so it never
- * leaves the visible screen or overlaps the fixed YES button.
+ * leaves the visible proposal card or viewport, never overlaps YES, and
+ * stays clear of the visitor's cursor or finger across repeated escape attempts.
  */
 export function computeSafeEvasiveOffset({
   noRect,
   yesRect,
+  boundsRect = null,
   viewportWidth,
   viewportHeight,
   currentOffset = { x: 0, y: 0 },
+  pointerX = null,
+  pointerY = null,
   attemptSeed = Math.random(),
 }) {
-  const pad = 16;
+  const viewPad = 16;
+  const cardPad = boundsRect ? 12 : viewPad;
+  const boundLeft = Math.max(viewPad, (boundsRect?.left ?? 0) + cardPad);
+  const boundTop = Math.max(viewPad, (boundsRect?.top ?? 0) + cardPad);
+  const boundRight = Math.min(
+    viewportWidth - viewPad,
+    (boundsRect?.right ?? viewportWidth) - cardPad
+  );
+  const boundBottom = Math.min(
+    viewportHeight - viewPad,
+    (boundsRect?.bottom ?? viewportHeight) - cardPad
+  );
+
   const baseLeft = noRect.left - currentOffset.x;
   const baseTop = noRect.top - currentOffset.y;
 
-  const minDx = pad - baseLeft;
-  const maxDx = viewportWidth - pad - (baseLeft + noRect.width);
-  const minDy = Math.max(-95, pad - baseTop);
-  const maxDy = Math.min(95, viewportHeight - pad - (baseTop + noRect.height));
+  const minDx = boundLeft - baseLeft;
+  const maxDx = Math.max(minDx, boundRight - (baseLeft + noRect.width));
+  const minDy = boundTop - baseTop;
+  const maxDy = Math.max(minDy, boundBottom - (baseTop + noRect.height));
 
+  // Rich multi-directional offsets + clamped grid candidates so NO always finds a clean escape spot
   const candidates = [
-    { x: 78, y: -42 },
-    { x: -72, y: -46 },
-    { x: 64, y: 42 },
-    { x: -64, y: 44 },
-    { x: 96, y: 8 },
+    { x: 48, y: -38 },
+    { x: -120, y: -38 },
+    { x: 42, y: 38 },
+    { x: -130, y: 36 },
+    { x: -55, y: -44 },
+    { x: -55, y: 42 },
+    { x: 64, y: 0 },
+    { x: -165, y: -6 },
+    { x: 18, y: -46 },
+    { x: -95, y: 0 },
+    { x: minDx, y: minDy },
+    { x: maxDx, y: maxDy },
+    { x: minDx, y: maxDy },
+    { x: maxDx, y: minDy },
   ];
 
+  const isOverlapYes = (dx, dy) => {
+    if (!yesRect) return false;
+    const nextBox = {
+      left: baseLeft + dx,
+      right: baseLeft + dx + noRect.width,
+      top: baseTop + dy,
+      bottom: baseTop + dy + noRect.height,
+    };
+    return (
+      nextBox.left < yesRect.right + 12 &&
+      nextBox.right > yesRect.left - 12 &&
+      nextBox.top < yesRect.bottom + 10 &&
+      nextBox.bottom > yesRect.top - 10
+    );
+  };
+
   const startIdx = Math.floor(attemptSeed * candidates.length) % candidates.length;
+  const validCandidates = [];
+
   for (let i = 0; i < candidates.length; i += 1) {
     const c = candidates[(startIdx + i) % candidates.length];
     const dx = Math.max(minDx, Math.min(maxDx, c.x));
     const dy = Math.max(minDy, Math.min(maxDy, c.y));
 
-    if (Math.hypot(dx - currentOffset.x, dy - currentOffset.y) < 28) continue;
+    if (isOverlapYes(dx, dy)) continue;
+    const moveDist = Math.hypot(dx - currentOffset.x, dy - currentOffset.y);
+    if (moveDist < 26) continue;
 
-    // Avoid overlapping YES button
-    if (yesRect) {
-      const nextBox = {
-        left: baseLeft + dx,
-        right: baseLeft + dx + noRect.width,
-        top: baseTop + dy,
-        bottom: baseTop + dy + noRect.height,
-      };
-      const overlapsYes =
-        nextBox.left < yesRect.right + 10 &&
-        nextBox.right > yesRect.left - 10 &&
-        nextBox.top < yesRect.bottom + 10 &&
-        nextBox.bottom > yesRect.top - 10;
-      if (overlapsYes) continue;
+    let pointerDist = 120;
+    if (Number.isFinite(pointerX) && Number.isFinite(pointerY)) {
+      const cx = baseLeft + dx + noRect.width * 0.5;
+      const cy = baseTop + dy + noRect.height * 0.5;
+      pointerDist = Math.hypot(cx - pointerX, cy - pointerY);
+      if (pointerDist < 48) continue;
     }
 
-    return { x: Math.round(dx), y: Math.round(dy) };
+    const score = pointerDist + Math.min(moveDist, 95) * 0.45;
+    validCandidates.push({ x: Math.round(dx), y: Math.round(dy), score });
+  }
+
+  if (validCandidates.length > 0) {
+    validCandidates.sort((a, b) => b.score - a.score);
+    const poolSize = Math.min(3, validCandidates.length);
+    const pickIdx = Math.floor(attemptSeed * poolSize) % poolSize;
+    const chosen = validCandidates[pickIdx];
+    return { x: chosen.x, y: chosen.y };
+  }
+
+  // Fallback sweep across safe bounds avoiding YES and pointer
+  for (let gx = 0; gx <= 4; gx += 1) {
+    for (let gy = 0; gy <= 3; gy += 1) {
+      const dx = minDx + ((maxDx - minDx) * gx) / 4;
+      const dy = minDy + ((maxDy - minDy) * gy) / 3;
+      if (isOverlapYes(dx, dy)) continue;
+      if (Math.hypot(dx - currentOffset.x, dy - currentOffset.y) < 16) continue;
+      return { x: Math.round(dx), y: Math.round(dy) };
+    }
   }
 
   return {
-    x: Math.round(Math.max(minDx, Math.min(maxDx, 52))),
-    y: Math.round(Math.max(minDy, Math.min(maxDy, -32))),
+    x: Math.round(maxDx),
+    y: Math.round(minDy),
   };
 }
 
@@ -83,12 +140,12 @@ export class CelebrationModal {
 
     this.yesBtn = proposalPanelEl?.querySelector("#proposal-yes-btn");
     this.noBtn = proposalPanelEl?.querySelector("#proposal-no-btn");
+    this.actionsEl = proposalPanelEl?.querySelector(".proposal-actions");
     this.returnProposalBtn = gentleDeclineEl?.querySelector("#return-proposal-btn");
     this.exploreMoreBtn = gentleDeclineEl?.querySelector("#explore-more-btn");
 
     this.grandHeadlineEl = celebrationOverlayEl?.querySelector("#celebration-grand-headline");
     this.birthdayCardEl = celebrationOverlayEl?.querySelector("#celebration-card");
-    this.finalInputEl = celebrationOverlayEl?.querySelector("#final-birthday-input");
     this.revisitBtn = celebrationOverlayEl?.querySelector("#revisit-hall-btn");
 
     const canvas = celebrationOverlayEl?.querySelector("#celebration-canvas");
@@ -96,44 +153,82 @@ export class CelebrationModal {
     this.effects = new CelebrationEffects(canvas, butterfliesHost);
 
     this.noOffset = { x: 0, y: 0 };
-    this.noDodgeCount = 0;
-    this.maxDodges = 3;
+    this.noTiltDeg = 0;
+    this.lastDodgeMs = 0;
     this.revealTimer = 0;
+    this.cleanups = [];
 
     this.bindEvents();
   }
 
+  isPointerNearNoButton(clientX, clientY, margin = 36) {
+    if (!this.noBtn || !this.proposalPanelEl || this.proposalPanelEl.hidden) return false;
+    const r = this.noBtn.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    return (
+      clientX >= r.left - margin &&
+      clientX <= r.right + margin &&
+      clientY >= r.top - margin &&
+      clientY <= r.bottom + margin
+    );
+  }
+
   bindEvents() {
-    if (this.finalInputEl) {
-      try {
-        this.finalInputEl.value =
-          window.localStorage?.getItem(CELEBRATION_CONTENT.storageKey) ||
-          CELEBRATION_CONTENT.defaultFinalMessage;
-      } catch {
-        this.finalInputEl.value = CELEBRATION_CONTENT.defaultFinalMessage;
-      }
-      this.finalInputEl.addEventListener("input", () => {
-        try {
-          window.localStorage?.setItem(CELEBRATION_CONTENT.storageKey, this.finalInputEl.value);
-        } catch {}
-      });
-    }
+    // Continuous mouse/pointer escape on hover, entry, move proximity, or click
+    const onNoEnter = (e) => {
+      this.dodgeNoButton(e.clientX, e.clientY, true);
+    };
+    const onNoPointerDown = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.dodgeNoButton(e.clientX, e.clientY, true);
+    };
+    const onNoTouchStart = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const t = e.touches?.[0];
+      this.dodgeNoButton(t?.clientX, t?.clientY, true);
+    };
+    const onNoClick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.dodgeNoButton(e.clientX, e.clientY, true);
+    };
 
-    // Playful evasive NO button on desktop hover & initial mobile taps while keeping it selectable
-    this.noBtn?.addEventListener("pointerenter", (e) => {
-      if (e.pointerType === "mouse" && this.noDodgeCount < this.maxDodges) {
-        this.dodgeNoButton();
-      }
-    });
+    this.noBtn?.addEventListener("pointerenter", onNoEnter);
+    this.noBtn?.addEventListener("pointerdown", onNoPointerDown);
+    this.noBtn?.addEventListener("touchstart", onNoTouchStart, { passive: false });
+    this.noBtn?.addEventListener("click", onNoClick);
 
-    this.noBtn?.addEventListener("click", (e) => {
-      // Allow keyboard activation directly; on pointer tap, dodge up to 2 times playfully first
-      if (e.detail > 0 && this.noDodgeCount < 2) {
+    const onPanelPointerMove = (e) => {
+      if (!this.proposalPanelEl || this.proposalPanelEl.hidden) return;
+      // Never dodge if user is directly over the YES button
+      if (e.target === this.yesBtn || this.yesBtn?.contains(e.target)) return;
+      if (this.isPointerNearNoButton(e.clientX, e.clientY, 34)) {
+        this.dodgeNoButton(e.clientX, e.clientY, false);
+      }
+    };
+
+    const onPanelTouchMove = (e) => {
+      if (!this.proposalPanelEl || this.proposalPanelEl.hidden) return;
+      const t = e.touches?.[0];
+      if (!t) return;
+      if (this.isPointerNearNoButton(t.clientX, t.clientY, 44)) {
         e.preventDefault();
-        this.dodgeNoButton();
-        return;
+        this.dodgeNoButton(t.clientX, t.clientY, false);
       }
-      this.showGentleDecline();
+    };
+
+    this.proposalPanelEl?.addEventListener("pointermove", onPanelPointerMove);
+    this.proposalPanelEl?.addEventListener("touchmove", onPanelTouchMove, { passive: false });
+
+    this.cleanups.push(() => {
+      this.noBtn?.removeEventListener("pointerenter", onNoEnter);
+      this.noBtn?.removeEventListener("pointerdown", onNoPointerDown);
+      this.noBtn?.removeEventListener("touchstart", onNoTouchStart);
+      this.noBtn?.removeEventListener("click", onNoClick);
+      this.proposalPanelEl?.removeEventListener("pointermove", onPanelPointerMove);
+      this.proposalPanelEl?.removeEventListener("touchmove", onPanelTouchMove);
     });
 
     this.yesBtn?.addEventListener("click", () => {
@@ -164,23 +259,45 @@ export class CelebrationModal {
     });
   }
 
-  dodgeNoButton() {
-    if (!this.noBtn) return;
-    this.noDodgeCount += 1;
+  getStaticButtonRect(btn, appliedOffset = { x: 0, y: 0 }) {
+    if (!btn) return null;
+    const parent = btn.offsetParent;
+    if (parent && typeof parent.getBoundingClientRect === "function") {
+      const pRect = parent.getBoundingClientRect();
+      const left = pRect.left + btn.offsetLeft + appliedOffset.x;
+      const top = pRect.top + btn.offsetTop + appliedOffset.y;
+      const width = btn.offsetWidth || btn.getBoundingClientRect().width;
+      const height = btn.offsetHeight || btn.getBoundingClientRect().height;
+      return { left, top, right: left + width, bottom: top + height, width, height };
+    }
+    return btn.getBoundingClientRect();
+  }
+
+  dodgeNoButton(pointerX = null, pointerY = null, immediate = false) {
+    if (!this.noBtn || !this.proposalPanelEl || this.proposalPanelEl.hidden) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (!immediate && now - this.lastDodgeMs < 85) return;
+    this.lastDodgeMs = now;
+
     const next = computeSafeEvasiveOffset({
-      noRect: this.noBtn.getBoundingClientRect(),
-      yesRect: this.yesBtn?.getBoundingClientRect(),
+      noRect: this.getStaticButtonRect(this.noBtn, this.noOffset),
+      yesRect: this.getStaticButtonRect(this.yesBtn),
+      boundsRect: (this.actionsEl || this.proposalPanelEl).getBoundingClientRect(),
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
       currentOffset: this.noOffset,
+      pointerX,
+      pointerY,
     });
     this.noOffset = next;
-    this.noBtn.style.transform = `translate3d(${next.x}px, ${next.y}px, 0)`;
+    this.noTiltDeg = (Math.random() > 0.5 ? 1 : -1) * (4 + Math.round(Math.random() * 5));
+    this.noBtn.style.transform = `translate3d(${next.x}px, ${next.y}px, 0) rotate(${this.noTiltDeg}deg)`;
   }
 
   resetNoButton() {
     this.noOffset = { x: 0, y: 0 };
-    this.noDodgeCount = 0;
+    this.noTiltDeg = 0;
+    this.lastDodgeMs = 0;
     if (this.noBtn) {
       this.noBtn.style.transform = "translate3d(0px, 0px, 0)";
     }
@@ -188,14 +305,18 @@ export class CelebrationModal {
 
   updateGiftAnchor(screenX, screenY) {
     if (!this.proposalPanelEl || this.proposalPanelEl.hidden) return;
-    const clampedX = Math.max(175, Math.min(window.innerWidth - 175, screenX));
-    const clampedY = Math.max(210, Math.min(window.innerHeight * 0.56, screenY));
+    const clampedX = Math.max(185, Math.min(window.innerWidth - 185, screenX));
+    const clampedY = Math.max(245, Math.min(window.innerHeight * 0.62, screenY));
     this.proposalPanelEl.style.left = `${clampedX.toFixed(1)}px`;
     this.proposalPanelEl.style.top = `${clampedY.toFixed(1)}px`;
   }
 
   showProposalPanel() {
     this.resetNoButton();
+    if (this.celebrationOverlayEl) {
+      this.celebrationOverlayEl.classList.remove("is-visible");
+      this.celebrationOverlayEl.hidden = true;
+    }
     if (this.gentleDeclineEl) {
       this.gentleDeclineEl.hidden = true;
       this.gentleDeclineEl.classList.remove("is-visible");
@@ -267,6 +388,8 @@ export class CelebrationModal {
 
   destroy() {
     window.clearTimeout(this.revealTimer);
+    this.cleanups.forEach((fn) => fn());
+    this.cleanups = [];
     this.effects.stop();
   }
 }

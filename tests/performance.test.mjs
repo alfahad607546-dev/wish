@@ -96,8 +96,12 @@ test("3D scene subsystems scale lights, particles, petals, and concurrent photo 
     assert.ok(celebLow.maxSparks < 160);
     assert.ok(celebLow.confettiCount < 90);
 
-    // Concurrent photo lazy-loading throttle
+    // Concurrent photo lazy-loading throttle (when personal photo slots are populated)
     const frames = new GalleryFrames(sceneLow, QUALITY_PRESETS.low);
+    frames.frames[0].src = "./public/assets/personal-photos/memory-01.jpg";
+    frames.frames[0].loaded = false;
+    frames.frames[1].src = "./public/assets/personal-photos/memory-02.jpg";
+    frames.frames[1].loaded = false;
     frames.loader = {
       load() {
         // Leave pending to inspect activeLoads cap

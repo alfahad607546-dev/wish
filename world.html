@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet" />
   <link rel="stylesheet" href="./src/css/world.css" />
   <script type="importmap">
@@ -24,23 +24,36 @@
 
 <body>
   <!-- SECTION 01: THREE INTERACTIVE 3D GREETING LETTERS -->
-  <section class="letters-stage" id="letters-stage" aria-labelledby="letters-heading">
+  <section class="letters-stage" id="letters-stage" aria-labelledby="birthday-name">
     <div class="letters-backdrop" aria-hidden="true"></div>
+    <div class="birthday-butterfly-stage" id="birthday-butterfly-stage" aria-hidden="true"></div>
     <div class="butterfly-overlay" id="butterfly-overlay" aria-hidden="true"></div>
 
     <header class="letters-header">
       <a href="./index.html" class="back-entry-link" aria-label="Back to Stage 01 Entry Page">
         ← Stage 01
       </a>
-      <div class="letters-title-group">
-        <p class="stage-eyebrow">Our Little World</p>
-        <h1 id="letters-heading" class="stage-heading">Three Letters For You</h1>
-        <p class="stage-subtitle">Tap each card to open what is written inside</p>
-      </div>
+      <p class="stage-eyebrow stage-eyebrow--top">OUR LITTLE WORLD</p>
       <button type="button" class="sound-toggle-btn" id="letters-sound-btn" aria-label="Toggle ambient music">
         🔊
       </button>
     </header>
+
+    <div class="birthday-showcase" id="birthday-showcase">
+      <p class="birthday-kicker">HAPPY BIRTHDAY</p>
+      <h1 id="birthday-name" class="birthday-name" aria-label="KAYALVIZHI"><span class="kayal-letter-wrap" data-letter-idx="0"><span class="kayal-letter">K</span><span class="kayal-flower-anchor kayal-flower-anchor--k" data-flower-slot="white" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="1"><span class="kayal-letter">A</span></span><span class="kayal-letter-wrap" data-letter-idx="2"><span class="kayal-letter">Y</span><span class="kayal-flower-anchor kayal-flower-anchor--y" data-flower-slot="pink" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="3"><span class="kayal-letter">A</span></span><span class="kayal-letter-wrap" data-letter-idx="4"><span class="kayal-letter">L</span><span class="kayal-flower-anchor kayal-flower-anchor--l" data-flower-slot="yellow" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="5"><span class="kayal-letter">V</span></span><span class="kayal-letter-wrap" data-letter-idx="6"><span class="kayal-letter">I</span></span><span class="kayal-letter-wrap" data-letter-idx="7"><span class="kayal-letter">Z</span><span class="kayal-flower-anchor kayal-flower-anchor--z" data-flower-slot="pink-cream" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="8"><span class="kayal-letter">H</span></span><span class="kayal-letter-wrap" data-letter-idx="9"><span class="kayal-letter">I</span><span class="kayal-flower-anchor kayal-flower-anchor--i" data-flower-slot="white-gold" aria-hidden="true"></span></span></h1>
+      <div class="birthday-divider" aria-hidden="true">
+        <span class="birthday-divider__line"></span>
+        <span class="birthday-divider__diamond"></span>
+        <span class="birthday-divider__line"></span>
+      </div>
+      <p class="birthday-message">Happy Birthday Kayalu!</p>
+    </div>
+
+    <div class="letters-title-group">
+      <h2 id="letters-heading" class="stage-heading">Three Letters For You</h2>
+      <p class="stage-subtitle">Tap each card to open what is written inside</p>
+    </div>
 
     <div class="letters-grid">
       <!-- LETTER 1: WISH -->
@@ -48,18 +61,25 @@
         aria-label="Open Letter 1: WISH">
         <div class="letter-card__inner">
           <div class="letter-card__face letter-card__front">
+            <div class="letter-card__ornament-frame" aria-hidden="true"></div>
             <span class="letter-seal" aria-hidden="true">01</span>
             <div class="letter-front-copy">
-              <span class="letter-kicker">Letter I</span>
+              <span class="letter-kicker">LETTER I</span>
               <h2 class="letter-title">WISH</h2>
+              <span class="letter-title-rule" aria-hidden="true"></span>
             </div>
             <span class="letter-tap-hint">Tap to open</span>
           </div>
           <div class="letter-card__face letter-card__back">
+            <div class="letter-card__ornament-frame letter-card__ornament-frame--back" aria-hidden="true"></div>
             <div class="card-sparkles-layer" data-sparkles aria-hidden="true"></div>
-            <h3 class="letter-inside-heading">Happy Birthday, My Special Person!</h3>
-            <label class="sr-only" for="wish-message-input">Personalized birthday wish</label>
-            <textarea id="wish-message-input" class="letter-editable-text" rows="5" spellcheck="false"></textarea>
+            <h3 class="letter-inside-heading">Happy Birthday, Kayalu!</h3>
+            <div class="letter-readonly-body" id="wish-message-body">
+              <p>Kayalu, inniku unakku romba special day. But enakku nee irukkura ovvoru naalume special dhaan.</p>
+              <p>May your life be filled with endless happiness, beautiful memories and countless reasons to smile.</p>
+              <p>Un dreams ellame nijam aaganum. Nee eppovume ippadiye happy-ah iru.</p>
+              <p>Once again, Happy Birthday, my special person! ❤️</p>
+            </div>
             <span class="letter-signature">With all my warmth</span>
           </div>
         </div>
@@ -70,29 +90,37 @@
         aria-label="Open Letter 2: YOU">
         <div class="letter-card__inner">
           <div class="letter-card__face letter-card__front">
+            <div class="letter-card__ornament-frame" aria-hidden="true"></div>
             <span class="letter-seal" aria-hidden="true">02</span>
             <div class="letter-front-copy">
-              <span class="letter-kicker">Letter II</span>
+              <span class="letter-kicker">LETTER II</span>
               <h2 class="letter-title">YOU</h2>
+              <span class="letter-title-rule" aria-hidden="true"></span>
             </div>
             <span class="letter-tap-hint">Tap to open</span>
           </div>
           <div class="letter-card__face letter-card__back letter-card__back--floral">
+            <div class="letter-card__ornament-frame letter-card__ornament-frame--back" aria-hidden="true"></div>
             <svg class="floral-corner floral-corner--tl" viewBox="0 0 80 80" aria-hidden="true">
-              <path d="M8 70 C18 44, 38 24, 68 12" stroke="#10b981" stroke-width="1.6" fill="none" opacity="0.55" />
-              <ellipse cx="28" cy="36" rx="10" ry="5" transform="rotate(-35 28 36)" fill="#a7f3d0" opacity="0.7" />
-              <ellipse cx="46" cy="24" rx="9" ry="4.5" transform="rotate(-18 46 24)" fill="#34d399" opacity="0.55" />
-              <circle cx="19" cy="52" r="5" fill="#ffffff" stroke="#10b981" stroke-width="1.2" />
+              <path d="M10 68 C20 44, 38 26, 66 14" stroke="#064E3B" stroke-width="1.2" fill="none" opacity="0.32" />
+              <ellipse cx="28" cy="37" rx="9" ry="4" transform="rotate(-35 28 37)" fill="#C6A66B" opacity="0.28" />
+              <ellipse cx="45" cy="25" rx="8" ry="3.6" transform="rotate(-18 45 25)" fill="#064E3B" opacity="0.18" />
+              <circle cx="19" cy="52" r="3.8" fill="#FAF9F4" stroke="#C6A66B" stroke-width="1.1" opacity="0.7" />
             </svg>
             <svg class="floral-corner floral-corner--br" viewBox="0 0 80 80" aria-hidden="true">
-              <path d="M8 70 C18 44, 38 24, 68 12" stroke="#10b981" stroke-width="1.6" fill="none" opacity="0.55" />
-              <ellipse cx="28" cy="36" rx="10" ry="5" transform="rotate(-35 28 36)" fill="#a7f3d0" opacity="0.7" />
-              <ellipse cx="46" cy="24" rx="9" ry="4.5" transform="rotate(-18 46 24)" fill="#34d399" opacity="0.55" />
-              <circle cx="19" cy="52" r="5" fill="#ffffff" stroke="#10b981" stroke-width="1.2" />
+              <path d="M10 68 C20 44, 38 26, 66 14" stroke="#064E3B" stroke-width="1.2" fill="none" opacity="0.32" />
+              <ellipse cx="28" cy="37" rx="9" ry="4" transform="rotate(-35 28 37)" fill="#C6A66B" opacity="0.28" />
+              <ellipse cx="45" cy="25" rx="8" ry="3.6" transform="rotate(-18 45 25)" fill="#064E3B" opacity="0.18" />
+              <circle cx="19" cy="52" r="3.8" fill="#FAF9F4" stroke="#C6A66B" stroke-width="1.1" opacity="0.7" />
             </svg>
-            <h3 class="letter-inside-heading">For Your Beautiful Heart</h3>
-            <label class="sr-only" for="you-message-input">Appreciation message</label>
-            <textarea id="you-message-input" class="letter-editable-text" rows="5" spellcheck="false"></textarea>
+            <h3 class="letter-inside-heading">There's Something Special About You</h3>
+            <div class="letter-readonly-body" id="you-message-body">
+              <p>Kayalu, unakku un mela evlo special qualities irukku nu unakke theriyama irukkalam.</p>
+              <p>Your kindness, your cute little smile and your way of talking make you truly special.</p>
+              <p>Un sirippu paatha automatically enakkum sirippu varum.</p>
+              <p>Un azhagu un face-la mattum illa, un heart-la irukura kindness-layum irukku.</p>
+              <p>Never change the beautiful person you are, Kayalu. ❤️</p>
+            </div>
             <span class="letter-signature">Always admired</span>
           </div>
         </div>
@@ -103,14 +131,18 @@
         aria-label="Open Letter 3: OUR WORLD">
         <div class="letter-card__inner">
           <div class="letter-card__face letter-card__front">
+            <div class="letter-card__ornament-frame" aria-hidden="true"></div>
             <span class="letter-seal" aria-hidden="true">03</span>
             <div class="letter-front-copy">
-              <span class="letter-kicker">Letter III</span>
+              <span class="letter-kicker">LETTER III</span>
               <h2 class="letter-title">OUR WORLD</h2>
+              <span class="letter-title-rule" aria-hidden="true"></span>
             </div>
             <span class="letter-tap-hint">Tap to open</span>
           </div>
           <div class="letter-card__face letter-card__back letter-card__back--world">
+            <div class="letter-card__ornament-frame letter-card__ornament-frame--back" aria-hidden="true"></div>
+            <span class="world-back-eyebrow">CHAMBER OF MEMORIES</span>
             <p class="world-ready-text">Ready to enter our little world?</p>
             <button type="button" id="enter-our-world-btn" class="enter-our-world-btn">
               <span>ENTER OUR WORLD →</span>
@@ -151,18 +183,39 @@
     <header class="hall-hud-top">
       <button type="button" class="hud-pill-btn" id="back-to-letters-btn">← Letters</button>
 
-      <div class="zone-progress-pill" id="zone-progress-pill" role="status" aria-live="polite">
-        <span class="zone-progress-title" id="current-zone-label">OUR FIRST MEMORIES</span>
-        <span class="zone-progress-count" id="zone-progress-count">0 / 5 explored</span>
-      </div>
-
       <button type="button" class="hud-icon-btn" id="hall-sound-btn" aria-label="Toggle ambient music">
         🔊
       </button>
     </header>
 
-    <!-- Surprise Status Hint -->
-    <div class="surprise-status-banner" id="surprise-status-banner" hidden></div>
+    <!-- Secret Stage Guidance & Floating Compass Arrow -->
+    <div class="top-guidance-stack" aria-live="polite">
+      <div class="surprise-status-banner" id="surprise-status-banner" hidden>
+        <span class="surprise-main-line" id="surprise-main-line"></span>
+        <span class="surprise-sub-line" id="surprise-sub-line" hidden></span>
+      </div>
+
+      <div class="next-stage-compass" id="next-stage-compass" hidden>
+        <span class="next-stage-compass__dial" aria-hidden="true">
+          <svg
+            class="next-stage-compass__arrow"
+            id="next-stage-arrow-icon"
+            viewBox="0 0 24 24"
+            width="20"
+            height="20"
+          >
+            <path
+              d="M12 3.5 L18.5 19 L12 15.6 L5.5 19 Z"
+              fill="#e6c882"
+              stroke="#faf9f4"
+              stroke-width="1.25"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </span>
+        <span class="next-stage-compass__label">NEXT STAGE</span>
+      </div>
+    </div>
 
     <!-- Proximity Photo Frame Prompt -->
     <button type="button" class="frame-prompt-btn" id="frame-prompt-btn" hidden>
@@ -197,6 +250,22 @@
       </button>
       <div class="viewer-media-frame">
         <img id="viewer-image" class="viewer-image" alt="" />
+        <button type="button" id="viewer-zoom-btn" class="viewer-zoom-btn" aria-label="Zoom photograph" hidden>
+          🔍
+        </button>
+        <div id="viewer-video-wrap" class="viewer-video-wrap" hidden>
+          <video id="viewer-video" class="viewer-video" playsinline muted loop preload="metadata"></video>
+          <div class="viewer-video-controls" role="group" aria-label="Video playback controls">
+            <button type="button" id="viewer-video-play-btn" class="viewer-video-ctrl-btn" aria-label="Pause video">
+              ⏸ Pause
+            </button>
+            <span id="viewer-video-time" class="viewer-video-time">0:00</span>
+            <button type="button" id="viewer-video-mute-btn" class="viewer-video-ctrl-btn" aria-label="Unmute video">
+              🔇 Unmute
+            </button>
+          </div>
+        </div>
+        <div id="viewer-empty-slot" class="viewer-empty-slot" hidden aria-label="Empty personal photo frame"></div>
         <div id="viewer-error" class="viewer-error" hidden>
           Photo placeholder could not be loaded. Add your image file to restore this memory.
         </div>
@@ -253,6 +322,14 @@
 
   <!-- SECTION 06: GRAND HALL CELEBRATION OVERLAY -->
   <section class="celebration-overlay" id="celebration-overlay" aria-labelledby="celebration-heading" hidden>
+    <button
+      type="button"
+      class="hud-icon-btn celebration-sound-btn"
+      id="celebration-sound-btn"
+      aria-label="Play or pause background music"
+    >
+      🔊
+    </button>
     <canvas id="celebration-canvas" class="celebration-canvas" aria-hidden="true"></canvas>
     <div id="celebration-butterflies" class="celebration-butterflies" aria-hidden="true"></div>
 
@@ -263,14 +340,23 @@
 
       <div class="celebration-card" id="celebration-card">
         <p class="celebration-eyebrow">Forever & Always</p>
-        <h3 id="celebration-heading" class="celebration-heading">HAPPY BIRTHDAY ❤️</h3>
+        <h3 id="celebration-heading" class="celebration-heading">HAPPY BIRTHDAY KAYALU</h3>
         <p class="celebration-subtitle">You make our little world beautiful.</p>
 
-        <div class="final-message-wrap">
-          <label for="final-birthday-input" class="final-message-label">
-            Personal Birthday Note (editable)
-          </label>
-          <textarea id="final-birthday-input" class="final-birthday-input" rows="3" spellcheck="false"></textarea>
+        <div class="final-message-wrap" id="final-birthday-message">
+          <p class="final-promise-title">A Little Promise From Me...</p>
+          <p class="final-promise-line">
+            No matter where life takes us, <em>naan kadaisi varaikkum un kooda iruppen, Kayalu.</em>
+          </p>
+          <p class="final-promise-line">
+            Unna eppovume sirikka vechikkanum nu aasai. Un smile-ah paakka naan ennaala mudinja ella happiness-um unakku kuduthutte iruppen.
+          </p>
+          <p class="final-promise-line">
+            Life always perfect-ah irukkanum nu illa... but whatever happens, <strong>we'll face it together.</strong>
+          </p>
+          <p class="final-promise-line final-promise-closing">
+            Today, tomorrow, and every little moment after that... <strong>I'll keep choosing you. ❤️</strong>
+          </p>
         </div>
 
         <div class="celebration-actions">

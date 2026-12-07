@@ -20,6 +20,9 @@ const MIME_TYPES = {
   ".glb": "model/gltf-binary",
   ".gltf": "model/gltf+json",
   ".mp3": "audio/mpeg",
+  ".mpeg": "audio/mpeg",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
   ".wav": "audio/wav",
   ".ogg": "audio/ogg",
   ".woff2": "font/woff2",
@@ -42,7 +45,33 @@ export async function handleRequest(req, res) {
 
     const data = await fs.readFile(safePath);
     const ext = path.extname(safePath).toLowerCase();
-    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
+    const contentType = MIME_TYPES[ext] || "application/octet-stream";
+
+    const rangeHeader = req.headers?.range;
+    const supportsRange = ext === ".mp4" || ext === ".mp3" || ext === ".mpeg";
+    if (rangeHeader && supportsRange) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+      if (match) {
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(Number(match[2]), data.length - 1) : data.length - 1;
+        if (start >= 0 && start <= end && end < data.length) {
+          res.writeHead(206, {
+            "Content-Range": `bytes ${start}-${end}/${data.length}`,
+            "Accept-Ranges": "bytes",
+            "Content-Length": String(end - start + 1),
+            "Content-Type": contentType,
+          });
+          res.end(data.subarray(start, end + 1));
+          return;
+        }
+      }
+    }
+
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": String(data.length),
+      ...(supportsRange ? { "Accept-Ranges": "bytes" } : {}),
+    });
     res.end(data);
   } catch {
     res.writeHead(404);

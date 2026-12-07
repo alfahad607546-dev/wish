@@ -34,14 +34,20 @@ async function fetchFromHandler(urlPath) {
 test("world.html includes all required Stage 02 sections and exact copy", async () => {
   const html = await fs.readFile(path.join(ROOT_DIR, "world.html"), "utf8");
   assert.match(html, /WISH/);
-  assert.match(html, /Happy Birthday, My Special Person!/);
+  assert.match(html, /Happy Birthday, Kayalu!/);
+  assert.match(html, /Kayalu, inniku unakku romba special day\./);
+  assert.match(html, /There's Something Special About You/);
+  assert.match(html, /Never change the beautiful person you are, Kayalu\. ❤️/);
+  assert.doesNotMatch(html, /<textarea/i, "Letter cards must be strictly read-only without textareas");
+  assert.doesNotMatch(html, /contenteditable/i, "Letter cards must not be editable");
   assert.match(html, /YOU/);
   assert.match(html, /OUR WORLD/);
   assert.match(html, /Ready to enter our little world\?/);
   assert.match(html, /ENTER OUR WORLD →/);
-  assert.match(html, /HAPPY BIRTHDAY ❤️/);
+  assert.match(html, /HAPPY BIRTHDAY KAYALU/);
   assert.match(html, /You make our little world beautiful\./);
-  assert.match(html, /final-birthday-input/);
+  assert.match(html, /final-birthday-message/);
+  assert.match(html, /A Little Promise From Me\.\.\./);
   assert.match(html, /virtual-joystick/);
   assert.match(html, /photo-viewer-modal/);
 });
@@ -71,7 +77,9 @@ test("static server serves Stage 02 GLB models, Three.js modules, and all memory
     "/public/assets/models/boy.glb",
     "/public/assets/models/girl.glb",
     "/public/assets/models/gift-box.glb",
-    ...MEMORY_ZONES.flatMap((z) => z.photos.map((p) => p.src.replace(/^\./, ""))),
+    ...MEMORY_ZONES.flatMap((z) =>
+      z.photos.filter((p) => Boolean(p.src)).map((p) => p.src.replace(/^\./, ""))
+    ),
   ];
 
   for (const r of routes) {
@@ -85,6 +93,10 @@ test("static server serves Stage 02 GLB models, Three.js modules, and all memory
     if (r.endsWith(".png")) {
       assert.equal(res.headers["Content-Type"], "image/png");
       assert.deepEqual(Array.from(new Uint8Array(res.body).slice(0, 4)), [0x89, 0x50, 0x4e, 0x47]);
+    }
+    if (r.endsWith(".jpg") || r.endsWith(".jpeg")) {
+      assert.equal(res.headers["Content-Type"], "image/jpeg");
+      assert.deepEqual(Array.from(new Uint8Array(res.body).slice(0, 3)), [0xff, 0xd8, 0xff]);
     }
   }
 });
