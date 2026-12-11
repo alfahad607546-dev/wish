@@ -6,17 +6,60 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#04261a" />
   <title>Our Little World — Stage 02</title>
+  <script>
+    (function () {
+      try {
+        var path = window.location.pathname || "";
+        var params = new URLSearchParams(window.location.search || "");
+        var pathMatch = /^\/site\/([a-zA-Z0-9_-]{3,80})(?:\/|$)/.exec(path);
+        var qSlug = params.get("site");
+        var slug = (pathMatch && pathMatch[1]) || (qSlug && /^[a-zA-Z0-9_-]{3,80}$/.test(qSlug) ? qSlug : "");
+        var expectedKey = slug || "__demo__";
+        var entryUrl = slug ? "/site/" + encodeURIComponent(slug) : "./entry.html";
+        var key = "love_entry_unlocked_gate";
+        var raw = window.sessionStorage.getItem(key);
+        window.sessionStorage.removeItem(key);
+        var allowed = false;
+        if (raw) {
+          var parsed = JSON.parse(raw);
+          var ageMs = parsed && typeof parsed.ts === "number" ? Date.now() - parsed.ts : -1;
+          if (parsed && parsed.unlocked === true && parsed.slug === expectedKey && ageMs >= 0 && ageMs <= 180000) {
+            allowed = true;
+          }
+        }
+        window.__ENTRY_GATE_PASSED__ = allowed;
+        if (!allowed) {
+          document.documentElement.style.visibility = "hidden";
+          window.location.replace(entryUrl);
+          return;
+        }
+        window.addEventListener("pageshow", function (ev) {
+          if (ev.persisted) {
+            document.documentElement.style.visibility = "hidden";
+            window.location.replace(entryUrl);
+          }
+        });
+      } catch (e) {
+        window.__ENTRY_GATE_PASSED__ = false;
+        window.location.replace("./entry.html");
+      }
+    })();
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
     href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet" />
-  <link rel="stylesheet" href="./src/css/world.css" />
+  <link rel="stylesheet" href="./world.css" />
   <script type="importmap">
       {
         "imports": {
-          "three": "./node_modules/three/build/three.module.js",
-          "three/addons/": "./node_modules/three/examples/jsm/"
+          "three": "./three.module.js",
+          "three/addons/environments/RoomEnvironment.js": "./three-room-environment.js",
+          "three/addons/loaders/GLTFLoader.js": "./three-gltf-loader.js",
+          "three/addons/objects/Reflector.js": "./three-reflector.js",
+          "three/addons/utils/BufferGeometryUtils.js": "./three-buffer-geometry-utils.js",
+          "three/addons/utils/SkeletonUtils.js": "./three-skeleton-utils.js"
         }
       }
     </script>
@@ -30,7 +73,7 @@
     <div class="butterfly-overlay" id="butterfly-overlay" aria-hidden="true"></div>
 
     <header class="letters-header">
-      <a href="./index.html" class="back-entry-link" aria-label="Back to Stage 01 Entry Page">
+      <a href="./entry.html" class="back-entry-link" aria-label="Back to Stage 01 Entry Page">
         ← Stage 01
       </a>
       <p class="stage-eyebrow stage-eyebrow--top">OUR LITTLE WORLD</p>
@@ -41,13 +84,13 @@
 
     <div class="birthday-showcase" id="birthday-showcase">
       <p class="birthday-kicker">HAPPY BIRTHDAY</p>
-      <h1 id="birthday-name" class="birthday-name" aria-label="KAYALVIZHI"><span class="kayal-letter-wrap" data-letter-idx="0"><span class="kayal-letter">K</span><span class="kayal-flower-anchor kayal-flower-anchor--k" data-flower-slot="white" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="1"><span class="kayal-letter">A</span></span><span class="kayal-letter-wrap" data-letter-idx="2"><span class="kayal-letter">Y</span><span class="kayal-flower-anchor kayal-flower-anchor--y" data-flower-slot="pink" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="3"><span class="kayal-letter">A</span></span><span class="kayal-letter-wrap" data-letter-idx="4"><span class="kayal-letter">L</span><span class="kayal-flower-anchor kayal-flower-anchor--l" data-flower-slot="yellow" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="5"><span class="kayal-letter">V</span></span><span class="kayal-letter-wrap" data-letter-idx="6"><span class="kayal-letter">I</span></span><span class="kayal-letter-wrap" data-letter-idx="7"><span class="kayal-letter">Z</span><span class="kayal-flower-anchor kayal-flower-anchor--z" data-flower-slot="pink-cream" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="8"><span class="kayal-letter">H</span></span><span class="kayal-letter-wrap" data-letter-idx="9"><span class="kayal-letter">I</span><span class="kayal-flower-anchor kayal-flower-anchor--i" data-flower-slot="white-gold" aria-hidden="true"></span></span></h1>
+      <h1 id="birthday-name" class="birthday-name" aria-label="SOMEONE SPECIAL"><span class="kayal-letter-wrap" data-letter-idx="0"><span class="kayal-letter">S</span><span class="kayal-flower-anchor kayal-flower-anchor--k" data-flower-slot="white" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="1"><span class="kayal-letter">O</span></span><span class="kayal-letter-wrap" data-letter-idx="2"><span class="kayal-letter">M</span></span><span class="kayal-letter-wrap" data-letter-idx="3"><span class="kayal-letter">E</span><span class="kayal-flower-anchor kayal-flower-anchor--y" data-flower-slot="pink" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="4"><span class="kayal-letter">O</span></span><span class="kayal-letter-wrap" data-letter-idx="5"><span class="kayal-letter">N</span></span><span class="kayal-letter-wrap" data-letter-idx="6"><span class="kayal-letter">E</span><span class="kayal-flower-anchor kayal-flower-anchor--l" data-flower-slot="yellow" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="7"><span class="kayal-letter">&nbsp;</span></span><span class="kayal-letter-wrap" data-letter-idx="8"><span class="kayal-letter">S</span></span><span class="kayal-letter-wrap" data-letter-idx="9"><span class="kayal-letter">P</span></span><span class="kayal-letter-wrap" data-letter-idx="10"><span class="kayal-letter">E</span><span class="kayal-flower-anchor kayal-flower-anchor--z" data-flower-slot="pink-cream" aria-hidden="true"></span></span><span class="kayal-letter-wrap" data-letter-idx="11"><span class="kayal-letter">C</span></span><span class="kayal-letter-wrap" data-letter-idx="12"><span class="kayal-letter">I</span></span><span class="kayal-letter-wrap" data-letter-idx="13"><span class="kayal-letter">A</span></span><span class="kayal-letter-wrap" data-letter-idx="14"><span class="kayal-letter">L</span><span class="kayal-flower-anchor kayal-flower-anchor--i" data-flower-slot="white-gold" aria-hidden="true"></span></span></h1>
       <div class="birthday-divider" aria-hidden="true">
         <span class="birthday-divider__line"></span>
         <span class="birthday-divider__diamond"></span>
         <span class="birthday-divider__line"></span>
       </div>
-      <p class="birthday-message">Happy Birthday Kayalu!</p>
+      <p class="birthday-message">Happy Birthday Someone Special!</p>
     </div>
 
     <div class="letters-title-group">
@@ -73,9 +116,9 @@
           <div class="letter-card__face letter-card__back">
             <div class="letter-card__ornament-frame letter-card__ornament-frame--back" aria-hidden="true"></div>
             <div class="card-sparkles-layer" data-sparkles aria-hidden="true"></div>
-            <h3 class="letter-inside-heading">Happy Birthday, Kayalu!</h3>
+            <h3 class="letter-inside-heading">Happy Birthday, Someone Special!</h3>
             <div class="letter-readonly-body" id="wish-message-body">
-              <p>Kayalu, inniku unakku romba special day. But enakku nee irukkura ovvoru naalume special dhaan.</p>
+              <p>Someone Special, inniku unakku romba special day. But enakku nee irukkura ovvoru naalume special dhaan.</p>
               <p>May your life be filled with endless happiness, beautiful memories and countless reasons to smile.</p>
               <p>Un dreams ellame nijam aaganum. Nee eppovume ippadiye happy-ah iru.</p>
               <p>Once again, Happy Birthday, my special person! ❤️</p>
@@ -115,11 +158,11 @@
             </svg>
             <h3 class="letter-inside-heading">There's Something Special About You</h3>
             <div class="letter-readonly-body" id="you-message-body">
-              <p>Kayalu, unakku un mela evlo special qualities irukku nu unakke theriyama irukkalam.</p>
+              <p>Someone Special, unakku un mela evlo special qualities irukku nu unakke theriyama irukkalam.</p>
               <p>Your kindness, your cute little smile and your way of talking make you truly special.</p>
               <p>Un sirippu paatha automatically enakkum sirippu varum.</p>
               <p>Un azhagu un face-la mattum illa, un heart-la irukura kindness-layum irukku.</p>
-              <p>Never change the beautiful person you are, Kayalu. ❤️</p>
+              <p>Never change the beautiful person you are, Someone Special. ❤️</p>
             </div>
             <span class="letter-signature">Always admired</span>
           </div>
@@ -293,6 +336,7 @@
   >
     <div class="proposal-glow-badge" aria-hidden="true">✨</div>
     <h2 id="proposal-question-heading" class="proposal-question">WILL YOU MARRY ME?</h2>
+    <p id="proposal-description" class="proposal-description" hidden></p>
     <div class="proposal-actions">
       <button type="button" class="proposal-yes-btn" id="proposal-yes-btn">YES ❤️</button>
       <button type="button" class="proposal-no-btn" id="proposal-no-btn">NO</button>
@@ -340,13 +384,13 @@
 
       <div class="celebration-card" id="celebration-card">
         <p class="celebration-eyebrow">Forever & Always</p>
-        <h3 id="celebration-heading" class="celebration-heading">HAPPY BIRTHDAY KAYALU</h3>
+        <h3 id="celebration-heading" class="celebration-heading">HAPPY BIRTHDAY SOMEONE SPECIAL</h3>
         <p class="celebration-subtitle">You make our little world beautiful.</p>
 
         <div class="final-message-wrap" id="final-birthday-message">
           <p class="final-promise-title">A Little Promise From Me...</p>
           <p class="final-promise-line">
-            No matter where life takes us, <em>naan kadaisi varaikkum un kooda iruppen, Kayalu.</em>
+            No matter where life takes us, <em>naan kadaisi varaikkum un kooda iruppen, Someone Special.</em>
           </p>
           <p class="final-promise-line">
             Unna eppovume sirikka vechikkanum nu aasai. Un smile-ah paakka naan ennaala mudinja ella happiness-um unakku kuduthutte iruppen.
@@ -363,13 +407,13 @@
           <button type="button" class="revisit-hall-btn" id="revisit-hall-btn">
             Walk Around Hall Again
           </button>
-          <a href="./index.html" class="back-start-link">Replay From Start</a>
+          <a href="./entry.html" class="back-start-link">Replay From Start</a>
         </div>
       </div>
     </div>
   </section>
 
-  <script type="module" src="./src/js/worldMain.js"></script>
+  <script type="module" src="./worldMain.js"></script>
 </body>
 
 </html>

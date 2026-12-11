@@ -1,3 +1,19 @@
+# Dependencies & Build Outputs
 node_modules/
+dist/
+.vercel/
+.mock-db/
 
-.vercel
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.vscode/
+.idea/
+tmp/

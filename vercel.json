@@ -1,0 +1,33 @@
+{
+  "rewrites": [
+    { "source": "/api/public/sites/:slug", "destination": "/api/public-site?slug=:slug" },
+    { "source": "/api/media/:slug/:assetKey", "destination": "/api/media-asset?slug=:slug&assetKey=:assetKey" },
+    { "source": "/site/:slug/world.html", "destination": "/world.html" },
+    { "source": "/site/:slug/:file([^/]+\\.[a-zA-Z0-9]+)", "destination": "/:file" },
+    { "source": "/site/:file([^/]+\\.[a-zA-Z0-9]+)", "destination": "/:file" },
+    { "source": "/site/:slug", "destination": "/entry.html" },
+    { "source": "/edit/:slug/:file([^/]+\\.[a-zA-Z0-9]+)", "destination": "/:file" },
+    { "source": "/edit/:file([^/]+\\.[a-zA-Z0-9]+)", "destination": "/:file" },
+    { "source": "/edit/:slug", "destination": "/index.html" },
+    { "source": "/edit", "destination": "/index.html" },
+    { "source": "/studio", "destination": "/index.html" },
+    { "source": "/studio.html", "destination": "/index.html" },
+    { "source": "/demo", "destination": "/entry.html" },
+    { "source": "/entry", "destination": "/entry.html" }
+  ],
+  "headers": [
+    {
+      "source": "/:file(.*).:ext(mp3|mp4|mpeg|glb|jpg|jpeg|png|webp)",
+      "headers": [
+        {
+          "key": "Accept-Ranges",
+          "value": "bytes"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    }
+  ]
+}

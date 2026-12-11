@@ -1,130 +1,567 @@
 <!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#04261a" />
-    <title>The 100% Love Experience</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
-    <link rel="stylesheet" href="./src/css/styles.css" />
-  </head>
-  <body>
-    <div class="ambient-backdrop" aria-hidden="true">
-      <div class="ambient-orb ambient-orb--top"></div>
-      <div class="ambient-orb ambient-orb--bottom"></div>
-      <div class="ambient-orb ambient-orb--center"></div>
-      <canvas id="particle-canvas" class="particle-canvas"></canvas>
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#08080b" />
+  <title>Our Little World — Luxury Birthday Personalization Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./studio.css" />
+</head>
+
+<body>
+  <header class="studio-topbar">
+    <div class="studio-brand">
+      <span class="brand-emblem" aria-hidden="true">✦</span>
+      <div>
+        <span class="brand-kicker">LUXURY GIFT STUDIO</span>
+        <strong class="brand-name">Our Little World Personalization</strong>
+      </div>
     </div>
 
-    <button
-      type="button"
-      id="entry-sound-btn"
-      class="entry-sound-btn"
-      aria-label="Play or pause background music"
-    ></button>
+    <div class="studio-topbar-actions">
+      <span class="mode-pill" id="studio-mode-pill">New Creation</span>
+      <a href="/entry.html" class="topbar-link" target="_blank" rel="noopener">Preview Original Site ↗</a>
+    </div>
+  </header>
 
-    <main class="entry-shell" id="entry-shell">
-      <section class="glass-stage" aria-labelledby="entry-heading">
-        <header class="stage-header">
-          <p class="eyebrow">A Private Birthday Experience</p>
-          <h1 id="entry-heading" class="entry-heading">A Little Love Is Waiting For You</h1>
-        </header>
+  <main class="studio-shell">
+    <!-- Auth Error Banner (invalid secret edit token) -->
+    <section class="studio-alert-card" id="edit-auth-error" hidden>
+      <p class="alert-eyebrow">ACCESS DENIED</p>
+      <h2>Secret Edit Link Invalid or Expired</h2>
+      <p>
+        We could not verify this private editing token. Only the owner holding the exact secret edit URL can
+        modify this birthday website.
+      </p>
+      <a href="/" class="btn-gold">Create a New Birthday Website</a>
+    </section>
 
-        <div class="heart-meter-zone" id="heart-meter-zone">
-          <div class="ring-aura" aria-hidden="true"></div>
+    <!-- Secret Owner Banner -->
+    <div class="secret-owner-banner" id="secret-owner-banner" hidden>
+      <div class="secret-owner-banner__text">
+        <span class="secret-dot" aria-hidden="true"></span>
+        <div>
+          <strong>Private Owner Edit Session</strong>
+          <p>Only this secret URL grants editing access. Keep it private like a password and never share it publicly.</p>
+        </div>
+      </div>
+      <a href="#" id="owner-current-public-link" class="btn-outline-gold" target="_blank" rel="noopener">
+        Open Public Website ↗
+      </a>
+    </div>
 
-          <svg
-            class="progress-ring"
-            viewBox="0 0 300 300"
-            width="300"
-            height="300"
-            aria-hidden="true"
-          >
-            <defs>
-              <linearGradient id="emeraldRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stop-color="#ffffff" />
-                <stop offset="45%" stop-color="#6ee7b7" />
-                <stop offset="100%" stop-color="#10b981" />
-              </linearGradient>
-              <filter id="ringGlow" x="-20%" y="-20%" width="140%" height="140%">
-                <feGaussianBlur stdDeviation="3.5" result="blur" />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
-            </defs>
-            <circle class="progress-ring__track" cx="150" cy="150" r="134" />
-            <circle
-              class="progress-ring__fill"
-              id="progress-ring-fill"
-              cx="150"
-              cy="150"
-              r="134"
-              stroke="url(#emeraldRingGrad)"
-              filter="url(#ringGlow)"
-            />
-          </svg>
+    <!-- Main Customization Workspace -->
+    <section class="studio-workspace" id="studio-workspace">
+      <form id="customization-form" class="studio-form" novalidate>
+        <div class="section-intro">
+          <p class="eyebrow-gold">BESPOKE 3D MEMORY HALL &amp; LETTERS</p>
+          <h1 id="studio-title">Design Your Birthday Experience</h1>
+          <p class="intro-sub">
+            Tailor personal names, two bespoke letter cards, custom card palettes, 10 gallery memories, the easel
+            portrait, and your soundtrack — preserving every 3D animation and interactive surprise.
+          </p>
+        </div>
 
-          <button
-            type="button"
-            id="heart-button"
-            class="heart-button"
-            aria-label="Tap the emerald heart to fill the love meter, currently 0 percent"
-          >
-            <span class="heart-glow-layer" aria-hidden="true"></span>
-            <span class="heart-float-wrap">
-              <span class="heart-beat-wrap" id="heart-beat-wrap">
-                <img
-                  src="./public/assets/images/emerald-heart.png"
-                  alt="3D glossy emerald green heart"
-                  class="heart-image"
-                  id="heart-image"
-                  width="256"
-                  height="256"
-                  draggable="false"
+        <!-- 01. PERSONAL DETAILS -->
+        <section class="panel-card" aria-labelledby="sec-names-title">
+          <div class="panel-head">
+            <span class="step-num">01</span>
+            <div>
+              <h2 id="sec-names-title">Personal Details</h2>
+              <p>Sets the animated butterfly heading, greeting banner, signatures, and finale celebration.</p>
+            </div>
+          </div>
+
+          <div class="field-grid-2">
+            <label class="field-label">
+              <span>Birthday Person's Name <em class="req">*</em></span>
+              <input
+                type="text"
+                id="person-name-input"
+                name="personName"
+                maxlength="40"
+                required
+                placeholder="e.g. Someone Special"
+                value="Someone Special"
+              />
+            </label>
+
+            <label class="field-label">
+              <span>Your / Partner's Name <em class="req">*</em></span>
+              <input
+                type="text"
+                id="partner-name-input"
+                name="partnerName"
+                maxlength="40"
+                required
+                placeholder="e.g. Your Name"
+                value="With Love"
+              />
+            </label>
+          </div>
+        </section>
+
+        <!-- 02. TWO BIRTHDAY LETTER CARDS -->
+        <section class="panel-card" aria-labelledby="sec-cards-title">
+          <div class="panel-head">
+            <span class="step-num">02</span>
+            <div>
+              <h2 id="sec-cards-title">Two Birthday Letter Cards</h2>
+              <p>Craft Card 01 (Wish) &amp; Card 02 (You) with heading, messages, and signature. Card 03 opens the 3D hall.</p>
+            </div>
+          </div>
+
+          <div class="editor-tabs" role="tablist" aria-label="Choose letter card to edit text">
+            <button type="button" class="editor-tab is-active" data-text-card-tab="0">Card 01 — WISH</button>
+            <button type="button" class="editor-tab" data-text-card-tab="1">Card 02 — YOU</button>
+          </div>
+
+          <!-- Letter 1 Fields -->
+          <div class="subcard-box" id="letter-editor-0">
+            <div class="subcard-tag">LETTER 01 — WISH</div>
+            <label class="field-label">
+              <span>Card 01 Heading <em class="req">*</em></span>
+              <input
+                type="text"
+                id="card1-heading-input"
+                maxlength="80"
+                required
+                placeholder="e.g. Happy Birthday, my favorite person!"
+                value="Happy Birthday!"
+              />
+            </label>
+            <label class="field-label">
+              <span>Main Message <em class="req">*</em></span>
+              <textarea id="card1-message-input" rows="4" maxlength="1200" required placeholder="Write the heart of your birthday wish...">Today is all about celebrating your smile, your warmth, and every bright moment ahead.
+
+May every dream you carry blossom into reality, and may we keep making unforgettable memories together.</textarea>
+            </label>
+            <label class="field-label">
+              <span>Secondary Message <small class="opt">(optional closing note)</small></span>
+              <textarea id="card1-secondary-input" rows="2" maxlength="500" placeholder="Optional extra line or promise...">Always grateful to walk beside you.</textarea>
+            </label>
+            <label class="field-label">
+              <span>Signature Line</span>
+              <input
+                type="text"
+                id="card1-signature-input"
+                maxlength="80"
+                placeholder="e.g. With all my warmth"
+                value="With all my warmth"
+              />
+            </label>
+          </div>
+
+          <!-- Letter 2 Fields -->
+          <div class="subcard-box" id="letter-editor-1" hidden>
+            <div class="subcard-tag">LETTER 02 — YOU</div>
+            <label class="field-label">
+              <span>Card 02 Heading <em class="req">*</em></span>
+              <input
+                type="text"
+                id="card2-heading-input"
+                maxlength="80"
+                required
+                placeholder="e.g. Why You Mean Everything"
+                value="There's Something Special About You"
+              />
+            </label>
+            <label class="field-label">
+              <span>Main Message <em class="req">*</em></span>
+              <textarea id="card2-message-input" rows="4" maxlength="1200" required placeholder="Share what makes them truly special...">Your kindness, your laughter, and the quiet care in everything you do make our little world shine brighter every day.
+
+Never change the wonderful person you are.</textarea>
+            </label>
+            <label class="field-label">
+              <span>Secondary Message <small class="opt">(optional closing note)</small></span>
+              <textarea id="card2-secondary-input" rows="2" maxlength="500" placeholder="Optional extra appreciation line...">Here is to a lifetime of smiles together.</textarea>
+            </label>
+            <label class="field-label">
+              <span>Signature Line</span>
+              <input
+                type="text"
+                id="card2-signature-input"
+                maxlength="80"
+                placeholder="e.g. Forever admired"
+                value="Always admired"
+              />
+            </label>
+          </div>
+        </section>
+
+        <!-- 03. FINAL PROPOSAL MESSAGE -->
+        <section class="panel-card" aria-labelledby="sec-proposal-title">
+          <div class="panel-head">
+            <span class="step-num">03</span>
+            <div>
+              <h2 id="sec-proposal-title">03 – Final Proposal Message</h2>
+              <p>Personalize the romantic proposal popup, YES/NO buttons, and YES celebration reveal. Empty fields fall back to classic romantic defaults.</p>
+            </div>
+          </div>
+
+          <div class="field-stack">
+            <label class="field-label">
+              <span>Proposal Question Heading</span>
+              <input
+                type="text"
+                id="proposal-question-input"
+                maxlength="120"
+                placeholder="Will You Be Mine Forever?"
+                value="Will You Be Mine Forever?"
+              />
+            </label>
+            <label class="field-label">
+              <span>Proposal Description</span>
+              <textarea
+                id="proposal-description-input"
+                rows="3"
+                maxlength="400"
+                placeholder="Every moment with you is a beautiful memory. Shall we create a lifetime of happiness together?"
+              >Every moment with you is a beautiful memory. Shall we create a lifetime of happiness together?</textarea>
+            </label>
+            <div class="form-grid-2">
+              <label class="field-label">
+                <span>YES Button Text</span>
+                <input
+                  type="text"
+                  id="proposal-yes-input"
+                  maxlength="48"
+                  placeholder="YES, FOREVER ❤️"
+                  value="YES, FOREVER ❤️"
                 />
+              </label>
+              <label class="field-label">
+                <span>NO Button Text</span>
+                <input
+                  type="text"
+                  id="proposal-no-input"
+                  maxlength="32"
+                  placeholder="NO"
+                  value="NO"
+                />
+              </label>
+            </div>
+            <label class="field-label">
+              <span>Final Celebration Heading</span>
+              <input
+                type="text"
+                id="celebration-heading-input"
+                maxlength="120"
+                placeholder="You Said YES!"
+                value="You Said YES!"
+              />
+            </label>
+            <label class="field-label">
+              <span>Final Celebration Message</span>
+              <textarea
+                id="celebration-message-input"
+                rows="3"
+                maxlength="600"
+                placeholder="Our forever begins today. Here's to a lifetime of love and happiness!"
+              >Our forever begins today. Here's to a lifetime of love and happiness!</textarea>
+            </label>
+          </div>
+        </section>
+
+        <!-- 04. CARD THEME (SINGLE GLOBAL THEME FOR ALL 3 CARDS) -->
+        <section class="panel-card" aria-labelledby="sec-design-title">
+          <div class="panel-head">
+            <span class="step-num">04</span>
+            <div>
+              <h2 id="sec-design-title">Card Theme</h2>
+              <p>Select one unified theme color for all three birthday cards (Wish, You &amp; Our World). Gradients, decorative borders, shadows, and text contrast adjust automatically.</p>
+            </div>
+          </div>
+
+          <div class="theme-picker-bar">
+            <label class="theme-color-well" for="card-theme-picker">
+              <span class="theme-color-well__swatch" id="theme-swatch-ring" aria-hidden="true">
+                <input type="color" id="card-theme-picker" value="#064e3b" aria-label="Choose global card theme color" />
               </span>
+              <span class="theme-color-well__meta">
+                <strong>Custom Theme Color</strong>
+                <small>Applies live to Card 01, Card 02 &amp; Card 03 together</small>
+              </span>
+            </label>
+
+            <div class="theme-hex-controls">
+              <label class="theme-hex-label" for="card-theme-hex">
+                <span>HEX CODE</span>
+                <input
+                  type="text"
+                  id="card-theme-hex"
+                  maxlength="7"
+                  value="#064E3B"
+                  placeholder="#064E3B"
+                  spellcheck="false"
+                  autocomplete="off"
+                />
+              </label>
+              <button type="button" id="reset-card-theme-btn" class="btn-subtle-reset">
+                Reset Default
+              </button>
+            </div>
+          </div>
+          <p class="field-error" id="card-theme-error" hidden></p>
+
+          <div class="design-subhead">Curated Luxury Presets</div>
+          <div class="preset-grid" id="card-presets-grid" role="radiogroup" aria-label="Global Card Theme presets"></div>
+
+          <div class="contrast-indicator" id="contrast-indicator" aria-live="polite">
+            <span class="contrast-badge" id="contrast-badge">Balanced Contrast · Auto-Styled</span>
+            <p class="contrast-detail" id="contrast-detail">Text and metallic accents automatically adapt for clear readability across all three cards.</p>
+          </div>
+        </section>
+
+        <!-- 05. MEMORY HALL — 10 PHOTO UPLOADS -->
+        <section class="panel-card" aria-labelledby="sec-photos-title">
+          <div class="panel-head">
+            <span class="step-num">05</span>
+            <div>
+              <h2 id="sec-photos-title">Memory Hall — 10 Photo Frames</h2>
+              <p>Upload up to 10 personal photos (JPG, PNG, or WEBP, max 8 MB each). Frame positions stay gallery-aligned.</p>
+            </div>
+          </div>
+
+          <div class="photo-slots-grid" id="photo-slots-grid"></div>
+        </section>
+
+        <!-- 06. PERSONAL PORTRAIT -->
+        <section class="panel-card" aria-labelledby="sec-portrait-title">
+          <div class="panel-head">
+            <span class="step-num">06</span>
+            <div>
+              <h2 id="sec-portrait-title">Personal Portrait Easel</h2>
+              <p>Replace the framed artwork standing beside the romantic proposal stage.</p>
+            </div>
+          </div>
+
+          <div class="media-upload-row">
+            <div class="portrait-preview-box" id="portrait-preview-box">
+              <span class="empty-media-label">Default Artwork Active</span>
+            </div>
+            <div class="media-upload-controls">
+              <p class="media-status" id="portrait-status-text">Using original gallery portrait (JPG/PNG/WEBP, max 8 MB)</p>
+              <div class="btn-row">
+                <label class="btn-outline-gold file-trigger">
+                  <span id="portrait-upload-label">Upload Portrait</span>
+                  <input type="file" id="portrait-file-input" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden />
+                </label>
+                <button type="button" id="portrait-remove-btn" class="btn-ghost-danger" hidden>Remove</button>
+              </div>
+              <p class="field-error" id="portrait-error" hidden></p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 07. BACKGROUND MUSIC -->
+        <section class="panel-card" aria-labelledby="sec-music-title">
+          <div class="panel-head">
+            <span class="step-num">07</span>
+            <div>
+              <h2 id="sec-music-title">Background Music</h2>
+              <p>Upload a personal soundtrack that loops continuously across both stages.</p>
+            </div>
+          </div>
+
+          <div class="music-upload-box">
+            <div class="music-meta">
+              <strong id="music-file-name">Default Romantic Soundtrack</strong>
+              <span id="music-meta-hint">Accepted: MP3, WAV, OGG, M4A · Max 15 MB</span>
+            </div>
+            <audio id="music-preview-player" controls preload="metadata" hidden></audio>
+            <div class="btn-row">
+              <label class="btn-outline-gold file-trigger">
+                <span id="music-upload-label">Upload Audio Track</span>
+                <input type="file" id="music-file-input" accept="audio/mpeg,audio/wav,audio/ogg,audio/mp4,.mp3,.wav,.ogg,.m4a" hidden />
+              </label>
+              <button type="button" id="music-remove-btn" class="btn-ghost-danger" hidden>Use Default Audio</button>
+            </div>
+            <p class="field-error" id="music-error" hidden></p>
+          </div>
+        </section>
+
+        <!-- EDIT MODE: LINK RETENTION / REGENERATION -->
+        <section class="panel-card panel-card--subtle" id="edit-link-options" hidden>
+          <label class="checkbox-row">
+            <input type="checkbox" id="regenerate-slug-checkbox" />
+            <span>
+              <strong>Generate a new public website URL on save</strong>
+              <small>Leave unchecked to retain your active public share link; check to switch to a fresh public link.</small>
             </span>
+          </label>
+        </section>
+
+        <!-- SUBMISSION -->
+        <div class="form-error-banner" id="form-error-banner" hidden></div>
+
+        <div class="submit-bar">
+          <button type="submit" id="create-website-btn" class="btn-gold btn-gold--lg">
+            CREATE WEBSITE
+          </button>
+          <p class="submit-note">
+            Creates an isolated public birthday website URL and a private secret editing URL (no account required).
+          </p>
+        </div>
+      </form>
+
+      <!-- LIVE PREVIEW ASIDE -->
+      <aside class="preview-column" aria-label="Live Website Preview">
+        <div class="preview-sticky-card">
+          <div class="preview-header">
+            <span class="preview-badge">✦ LIVE PREVIEW</span>
+            <span class="preview-sub">Real-time replica</span>
+          </div>
+
+          <div class="preview-stage-hero">
+            <span class="preview-kicker">HAPPY BIRTHDAY</span>
+            <h3 class="preview-name" id="preview-person-name">SOMEONE SPECIAL</h3>
+            <p class="preview-greeting" id="preview-greeting">Happy Birthday Someone Special!</p>
+            <span class="preview-byline" id="preview-byline">Prepared with love by With Love</span>
+          </div>
+
+          <div class="preview-mode-tabs" role="tablist" aria-label="Live Preview Stage">
+            <button type="button" class="preview-mode-btn is-active" data-preview-stage="letters">Letters</button>
+            <button type="button" class="preview-mode-btn" data-preview-stage="proposal">Proposal</button>
+            <button type="button" class="preview-mode-btn" data-preview-stage="celebration">Celebration</button>
+          </div>
+
+          <div id="preview-letters-stage">
+            <div class="preview-cards-tabs" role="tablist">
+              <button type="button" class="preview-tab is-active" data-preview-card="0">Card 01</button>
+              <button type="button" class="preview-tab" data-preview-card="1">Card 02</button>
+              <button type="button" class="preview-tab" data-preview-card="2">Card 03</button>
+              <button type="button" class="preview-tab preview-tab--flip" id="preview-flip-toggle">Flip ↻</button>
+            </div>
+
+            <div class="preview-letter-card is-flipped" id="preview-letter-card">
+              <div class="preview-letter-front" id="preview-letter-front">
+                <div class="preview-front-ornament" id="preview-front-ornament" aria-hidden="true"></div>
+                <span class="preview-card-num" id="preview-card-num">LETTER I</span>
+                <strong id="preview-card-front-title">WISH</strong>
+                <span class="preview-title-rule" id="preview-title-rule" aria-hidden="true"></span>
+                <small>Click Flip to view inside</small>
+              </div>
+              <div class="preview-letter-back" id="preview-letter-back">
+                <div class="preview-back-ornament" id="preview-back-ornament" aria-hidden="true"></div>
+                <h4 id="preview-card-heading">Happy Birthday!</h4>
+                <div class="preview-card-body" id="preview-card-body"></div>
+                <p class="preview-card-secondary" id="preview-card-secondary"></p>
+                <button type="button" class="preview-world-cta" id="preview-world-cta" hidden>ENTER OUR WORLD →</button>
+                <span class="preview-card-sig" id="preview-card-sig">With all my warmth</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="preview-proposal-stage" hidden>
+            <div class="preview-proposal-box" id="preview-proposal-box">
+              <div class="preview-proposal-badge" aria-hidden="true">✨</div>
+              <h4 class="preview-proposal-heading" id="preview-proposal-heading">Will You Be Mine Forever?</h4>
+              <p class="preview-proposal-desc" id="preview-proposal-desc">
+                Every moment with you is a beautiful memory. Shall we create a lifetime of happiness together?
+              </p>
+              <div class="preview-proposal-actions">
+                <span class="preview-proposal-yes" id="preview-proposal-yes">YES, FOREVER ❤️</span>
+                <span class="preview-proposal-no" id="preview-proposal-no">NO</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="preview-celebration-stage" hidden>
+            <div class="preview-celebration-box" id="preview-celebration-box">
+              <span class="preview-celebration-kicker">Forever &amp; Always</span>
+              <h4 class="preview-celebration-heading" id="preview-celebration-heading">You Said YES!</h4>
+              <div class="preview-celebration-divider" aria-hidden="true"></div>
+              <p class="preview-celebration-message" id="preview-celebration-message">
+                Our forever begins today. Here's to a lifetime of love and happiness!
+              </p>
+            </div>
+          </div>
+
+          <!-- Global Card Theme Summary -->
+          <div class="preview-theme-summary">
+            <span class="palette-dot" id="summary-theme-dot"></span>
+            <span class="preview-theme-label">Unified Theme (All 3 Cards): <strong id="summary-theme-name">Emerald Palace</strong></span>
+            <code id="summary-theme-hex">#064E3B</code>
+          </div>
+
+          <div class="preview-stats-row">
+            <div class="stat-box">
+              <strong id="preview-photo-count">0 / 10</strong>
+              <span>Memory Photos</span>
+            </div>
+            <div class="stat-box">
+              <strong id="preview-portrait-status">Default</strong>
+              <span>Easel Portrait</span>
+            </div>
+            <div class="stat-box">
+              <strong id="preview-music-status">Default</strong>
+              <span>Soundtrack</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- SUCCESS SCREEN -->
+    <section class="success-screen" id="success-screen" hidden>
+      <div class="success-card">
+        <div class="success-icon" aria-hidden="true">✓</div>
+        <p class="eyebrow-gold">DEPLOYMENT READY</p>
+        <h2 id="success-heading">Website Created Successfully</h2>
+        <p class="success-lead">
+          Your customized birthday website is ready with isolated media and private owner credentials.
+        </p>
+
+        <div class="link-result-box">
+          <div class="link-result-header">
+            <span>Customer Website Link</span>
+            <small>Share this public link with your recipient</small>
+          </div>
+          <div class="link-copy-row">
+            <input type="text" id="result-public-url" readonly aria-label="Customer Website Link" />
+            <button type="button" id="copy-public-btn" class="btn-outline-gold">Copy</button>
+          </div>
+        </div>
+
+        <div class="link-result-box link-result-box--secret">
+          <div class="link-result-header">
+            <span>Secret Edit Link</span>
+            <small class="secret-warning">Treat like a password — keep private for future updates</small>
+          </div>
+          <div class="link-copy-row">
+            <input type="text" id="result-edit-url" readonly aria-label="Secret Edit Link" />
+            <button type="button" id="copy-edit-btn" class="btn-outline-gold">Copy</button>
+          </div>
+        </div>
+
+        <div class="success-actions">
+          <a href="#" id="open-website-btn" class="btn-gold" target="_blank" rel="noopener">
+            Open Website ↗
+          </a>
+          <button type="button" id="continue-editing-btn" class="btn-outline-gold">
+            Edit Customization
+          </button>
+          <button type="button" id="create-another-btn" class="btn-ghost-white">
+            Create Another Website
           </button>
         </div>
+      </div>
+    </section>
+  </main>
 
-        <div class="counter-block">
-          <div
-            class="love-percentage"
-            id="love-percentage"
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-          >
-            <span id="percentage-value">0</span><span class="percentage-symbol">%</span>
-          </div>
-          <div class="progress-bar-mini" aria-hidden="true">
-            <div class="progress-bar-mini__fill" id="progress-bar-mini-fill"></div>
-          </div>
-        </div>
+  <footer class="studio-footer">
+    <span>Development Mock Storage Active · Versioned Schema &amp; Database-Ready API</span>
+  </footer>
 
-        <footer class="stage-footer">
-          <p class="instruction-text" id="instruction-text">
-            Keep tapping the heart to unlock something special ❤️
-          </p>
+  <script type="module" src="./studio.js"></script>
+</body>
 
-          <div class="unlock-panel" id="unlock-panel" hidden>
-            <p class="unlock-message" id="unlock-message">100% Excitement Unlocked! ❤️</p>
-            <a href="./world.html" id="enter-world-btn" class="enter-world-btn">
-              <span>ENTER MY WORLD →</span>
-            </a>
-          </div>
-        </footer>
-      </section>
-    </main>
-
-    <script type="module" src="./src/js/main.js"></script>
-  </body>
 </html>
-

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#04261a" />
+    <title>The 100% Love Experience</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="ambient-backdrop" aria-hidden="true">
+      <div class="ambient-orb ambient-orb--top"></div>
+      <div class="ambient-orb ambient-orb--bottom"></div>
+      <div class="ambient-orb ambient-orb--center"></div>
+      <canvas id="particle-canvas" class="particle-canvas"></canvas>
+    </div>
+
+    <button
+      type="button"
+      id="entry-sound-btn"
+      class="entry-sound-btn"
+      aria-label="Play or pause background music"
+    ></button>
+
+    <main class="entry-shell" id="entry-shell">
+      <section class="glass-stage" aria-labelledby="entry-heading">
+        <header class="stage-header">
+          <p class="eyebrow">A Private Birthday Experience</p>
+          <h1 id="entry-heading" class="entry-heading">A Little Love Is Waiting For You</h1>
+        </header>
+
+        <div class="heart-meter-zone" id="heart-meter-zone">
+          <div class="ring-aura" aria-hidden="true"></div>
+
+          <svg
+            class="progress-ring"
+            viewBox="0 0 300 300"
+            width="300"
+            height="300"
+            aria-hidden="true"
+          >
+            <defs>
+              <linearGradient id="emeraldRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#ffffff" />
+                <stop offset="45%" stop-color="#6ee7b7" />
+                <stop offset="100%" stop-color="#10b981" />
+              </linearGradient>
+              <filter id="ringGlow" x="-20%" y="-20%" width="140%" height="140%">
+                <feGaussianBlur stdDeviation="3.5" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+            </defs>
+            <circle class="progress-ring__track" cx="150" cy="150" r="134" />
+            <circle
+              class="progress-ring__fill"
+              id="progress-ring-fill"
+              cx="150"
+              cy="150"
+              r="134"
+              stroke="url(#emeraldRingGrad)"
+              filter="url(#ringGlow)"
+            />
+          </svg>
+
+          <button
+            type="button"
+            id="heart-button"
+            class="heart-button"
+            aria-label="Tap the red heart to fill the love meter, currently 0 percent"
+          >
+            <span class="heart-glow-layer" aria-hidden="true"></span>
+            <span class="heart-float-wrap">
+              <span class="heart-beat-wrap" id="heart-beat-wrap">
+                <img
+                  src="./emerald-heart.png"
+                  alt="3D glossy red heart"
+                  class="heart-image"
+                  id="heart-image"
+                  width="256"
+                  height="256"
+                  draggable="false"
+                />
+              </span>
+            </span>
+          </button>
+        </div>
+
+        <div class="counter-block">
+          <div
+            class="love-percentage"
+            id="love-percentage"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            <span id="percentage-value">0</span><span class="percentage-symbol">%</span>
+          </div>
+          <div class="progress-bar-mini" aria-hidden="true">
+            <div class="progress-bar-mini__fill" id="progress-bar-mini-fill"></div>
+          </div>
+        </div>
+
+        <footer class="stage-footer">
+          <p class="instruction-text" id="instruction-text">
+            Keep tapping the heart to unlock something special ❤️
+          </p>
+
+          <div class="unlock-panel" id="unlock-panel" hidden>
+            <p class="unlock-message" id="unlock-message">100% Excitement Unlocked! ❤️</p>
+            <a href="./world.html" id="enter-world-btn" class="enter-world-btn">
+              <span>ENTER MY WORLD →</span>
+            </a>
+          </div>
+        </footer>
+      </section>
+    </main>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>
+
