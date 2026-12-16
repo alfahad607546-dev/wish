@@ -9,8 +9,10 @@ import {
   normalizeProposalConfig,
   validateAudioInput,
   validateCustomizationFields,
+  validateHallMediaInput,
   validatePhotoInput,
 } from "./mediaValidation.js";
+import { TEMP_REVIEW_CHANNEL, TEMP_REVIEW_TEXT_KEY } from "./publicSiteLoader.js";
 
 const SLOT_METADATA = MEMORY_ZONES.flatMap((zone) =>
   zone.photos.map((photo) => ({
@@ -38,6 +40,10 @@ class StudioController {
   constructor() {
     this.editToken = null;
     this.editSlug = null;
+    this.requestedLicenseId = null;
+    this.isGenerating = false;
+    this.activeLicense = null;
+    this.generatedWebsites = [];
     this.activePreviewStage = "letters"; // "letters" | "proposal" | "celebration"
     this.activePreviewCardIdx = 0; // 0 = WISH, 1 = YOU, 2 = OUR WORLD
 
@@ -47,26 +53,57 @@ class StudioController {
     this.photoSlots = Array.from({ length: PHOTO_SLOT_COUNT }, (_, idx) => ({
       slotIndex: idx,
       action: null,
+      mediaKind: "image",
       fileName: null,
       mimeType: null,
-      data: null,
+      file: null,
+      objectUrl: null,
       existingUrl: null,
       error: "",
     }));
-    this.portraitState = { action: null, fileName: null, mimeType: null, data: null, existingUrl: null };
-    this.musicState = { action: null, fileName: null, mimeType: null, data: null, existingUrl: null };
+    this.portraitState = { action: null, fileName: null, mimeType: null, file: null, objectUrl: null, existingUrl: null };
+    this.musicState = { action: null, fileName: null, mimeType: null, file: null, objectUrl: null, existingUrl: null };
+
+    this.reviewChannel =
+      typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(TEMP_REVIEW_CHANNEL) : null;
+    this.reviewPopup = null;
 
     this.cacheDom();
     this.renderPresetButtons();
     this.syncThemeControls();
     this.renderPhotoSlots();
     this.bindEvents();
+    this.bindLicenseEvents();
+    this.bindReviewBridge();
     this.updateLivePreview();
     this.initModeFromUrl();
   }
 
   cacheDom() {
     this.modePill = document.getElementById("studio-mode-pill");
+    this.logoutBtn = document.getElementById("studio-logout-btn");
+    this.licenseGateEl = document.getElementById("license-gate-panel");
+    this.gateTabActivate = document.getElementById("gate-tab-activate");
+    this.gateTabRecover = document.getElementById("gate-tab-recover");
+    this.activateForm = document.getElementById("license-activate-form");
+    this.licenseCodeInput = document.getElementById("license-code-input");
+    this.activateBtn = document.getElementById("license-activate-btn");
+    this.recoverForm = document.getElementById("license-recover-form");
+    this.recoverLicenseInput = document.getElementById("recover-license-input");
+    this.recoverKeyInput = document.getElementById("recover-key-input");
+    this.recoverBtn = document.getElementById("license-recover-btn");
+    this.licenseGateError = document.getElementById("license-gate-error");
+
+    this.recoveryBannerEl = document.getElementById("recovery-key-banner");
+    this.recoveryKeyValEl = document.getElementById("recovery-key-value");
+    this.creditsBarEl = document.getElementById("saas-credits-bar");
+    this.licenseBadgeEl = document.getElementById("saas-license-badge");
+    this.licensePrefixEl = document.getElementById("saas-license-prefix");
+    this.creditsPillEl = document.getElementById("saas-credits-pill");
+    this.generatedSitesCard = document.getElementById("generated-websites-card");
+    this.generatedSitesList = document.getElementById("generated-websites-list");
+    this.submitCreditsNote = document.getElementById("submit-credits-note");
+
     this.authErrorEl = document.getElementById("edit-auth-error");
     this.secretBannerEl = document.getElementById("secret-owner-banner");
     this.ownerPublicLinkEl = document.getElementById("owner-current-public-link");
@@ -77,6 +114,8 @@ class StudioController {
     this.formErrorBanner = document.getElementById("form-error-banner");
     this.editLinkOptionsEl = document.getElementById("edit-link-options");
     this.regenerateSlugEl = document.getElementById("regenerate-slug-checkbox");
+    this.resultCreditsText = document.getElementById("result-credits-text");
+    this.resultEditBox = document.getElementById("result-edit-box");
 
     // Personal Details & Two Letters
     this.personNameInput = document.getElementById("person-name-input");
@@ -160,33 +199,392 @@ class StudioController {
     this.openWebsiteBtn = document.getElementById("open-website-btn");
   }
 
+  bindLicenseEvents() {
+    const switchGate = (mode) => {
+      const isAct = mode === "activate";
+      this.gateTabActivate?.classList.toggle("is-active", isAct);
+      this.gateTabRecover?.classList.toggle("is-active", !isAct);
+      if (this.activateForm) this.activateForm.hidden = !isAct;
+      if (this.recoverForm) this.recoverForm.hidden = isAct;
+      if (this.licenseGateError) this.licenseGateError.hidden = true;
+    };
+    this.gateTabActivate?.addEventListener("click", () => switchGate("activate"));
+    this.gateTabRecover?.addEventListener("click", () => switchGate("recover"));
+
+    this.activateForm?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      this.licenseGateError.hidden = true;
+      this.activateBtn.disabled = true;
+      try {
+        const res = await fetch("/api/license/activate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            licenseCode: this.licenseCodeInput.value.trim(),
+            licenseId: this.requestedLicenseId || null,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          this.licenseGateError.textContent = (json.errors || ["Invalid license code."]).join(" ");
+          this.licenseGateError.hidden = false;
+          return;
+        }
+        this.applyAuthenticatedLicenseSession(json);
+      } catch {
+        this.licenseGateError.textContent = "Unable to verify license right now.";
+        this.licenseGateError.hidden = false;
+      } finally {
+        this.activateBtn.disabled = false;
+      }
+    });
+
+    this.recoverForm?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      this.licenseGateError.hidden = true;
+      this.recoverBtn.disabled = true;
+      try {
+        const res = await fetch("/api/license/recover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            licenseCode: this.recoverLicenseInput.value.trim(),
+            recoveryCode: this.recoverKeyInput.value.trim(),
+            licenseId: this.requestedLicenseId || null,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          this.licenseGateError.textContent = (json.errors || ["Recovery failed."]).join(" ");
+          this.licenseGateError.hidden = false;
+          return;
+        }
+        this.applyAuthenticatedLicenseSession(json);
+      } catch {
+        this.licenseGateError.textContent = "Unable to recover session.";
+        this.licenseGateError.hidden = false;
+      } finally {
+        this.recoverBtn.disabled = false;
+      }
+    });
+
+    this.logoutBtn?.addEventListener("click", async () => {
+      await fetch("/api/license/logout", { method: "POST" }).catch(() => {});
+      this.activeLicense = null;
+      this.generatedWebsites = [];
+      this.revokeAllDraftObjectUrls();
+      sessionStorage?.removeItem?.(TEMP_REVIEW_TEXT_KEY);
+      this.workspaceEl.hidden = true;
+      this.creditsBarEl.hidden = true;
+      this.generatedSitesCard.hidden = true;
+      this.recoveryBannerEl.hidden = true;
+      this.successScreenEl.hidden = true;
+      this.logoutBtn.hidden = true;
+      this.licenseGateEl.hidden = false;
+      this.modePill.textContent = "License Required";
+    });
+
+    document.getElementById("copy-recovery-key-btn")?.addEventListener("click", async (e) => {
+      await navigator.clipboard?.writeText(this.recoveryKeyValEl?.textContent || "").catch(() => {});
+      e.currentTarget.textContent = "Copied ✓";
+      setTimeout(() => {
+        e.currentTarget.textContent = "Copy Key";
+      }, 1500);
+    });
+    document.getElementById("dismiss-recovery-btn")?.addEventListener("click", () => {
+      this.recoveryBannerEl.hidden = true;
+    });
+
+    const openReview = () => {
+      this.syncTemporaryDraftStorage();
+      const targetUrl = "/review";
+      if (this.reviewPopup && !this.reviewPopup.closed) {
+        this.broadcastLiveReviewDraft();
+        this.reviewPopup.focus();
+      } else {
+        this.reviewPopup = window.open(targetUrl, "olw-live-review");
+      }
+    };
+    document.getElementById("open-live-review-btn")?.addEventListener("click", openReview);
+    document.getElementById("open-live-review-top-btn")?.addEventListener("click", openReview);
+  }
+
+  applyAuthenticatedLicenseSession(session) {
+    this.activeLicense = session.license || null;
+    this.generatedWebsites = Array.isArray(session.websites) ? session.websites : [];
+    this.licenseGateEl.hidden = true;
+    this.authErrorEl.hidden = true;
+    this.workspaceEl.hidden = false;
+    this.creditsBarEl.hidden = false;
+    this.logoutBtn.hidden = false;
+    this.modePill.textContent = "Studio Unlocked";
+
+    if (session.recoveryCode && this.recoveryKeyValEl && this.recoveryBannerEl) {
+      this.recoveryKeyValEl.textContent = session.recoveryCode;
+      this.recoveryBannerEl.hidden = false;
+    }
+
+    this.renderLicenseStatusUi();
+    this.syncTemporaryDraftStorage();
+  }
+
+  renderLicenseStatusUi() {
+    if (!this.activeLicense) return;
+    const used = Number(this.activeLicense.generationsUsed || 0);
+    const max = Number(this.activeLicense.maxGenerations || 3);
+    const rem = Math.max(0, max - used);
+
+    if (this.licensePrefixEl) this.licensePrefixEl.textContent = this.activeLicense.codePrefix || "BDAY-****";
+    if (this.licenseBadgeEl) {
+      const st = String(this.activeLicense.activationStatus || "active");
+      this.licenseBadgeEl.textContent = st.toUpperCase();
+      this.licenseBadgeEl.className = `status-badge status-badge--${st}`;
+    }
+    if (this.creditsPillEl) {
+      this.creditsPillEl.textContent = `${rem} of ${max} Credits Remaining (${used} Used)`;
+    }
+
+    if (!this.editToken) {
+      if (rem <= 0) {
+        this.submitBtn.disabled = true;
+        this.submitBtn.textContent = `GENERATION LIMIT REACHED (0 / ${max} LEFT)`;
+        if (this.submitCreditsNote) {
+          this.submitCreditsNote.textContent = `You have used all ${max} website generations on this license. Live Review stays unlimited.`;
+        }
+      } else {
+        this.submitBtn.disabled = false;
+        this.submitBtn.textContent = `GENERATE WEBSITE (${rem} Remaining)`;
+        if (this.submitCreditsNote) {
+          this.submitCreditsNote.textContent = `Live Review uses 0 credits. Generating creates a permanent snapshot and consumes 1 credit (${rem} left).`;
+        }
+      }
+    }
+
+    if (this.generatedSitesCard && this.generatedSitesList) {
+      if (!this.generatedWebsites.length) {
+        this.generatedSitesCard.hidden = true;
+      } else {
+        this.generatedSitesCard.hidden = false;
+        this.generatedSitesList.innerHTML = "";
+        for (const site of this.generatedWebsites) {
+          const chip = document.createElement("div");
+          chip.className = "generated-site-chip";
+          const link = document.createElement("a");
+          link.href = site.publicUrl;
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.textContent = `Gen #${site.generationNumber}: ${site.displayName || "Birthday"} (${site.publicSlug}) ↗`;
+          chip.appendChild(link);
+          this.generatedSitesList.appendChild(chip);
+        }
+      }
+    }
+  }
+
+  revokeAllDraftObjectUrls() {
+    for (const s of this.photoSlots) {
+      if (s.objectUrl) {
+        URL.revokeObjectURL?.(s.objectUrl);
+        s.objectUrl = null;
+      }
+    }
+    if (this.portraitState.objectUrl) {
+      URL.revokeObjectURL?.(this.portraitState.objectUrl);
+      this.portraitState.objectUrl = null;
+    }
+    if (this.musicState.objectUrl) {
+      URL.revokeObjectURL?.(this.musicState.objectUrl);
+      this.musicState.objectUrl = null;
+    }
+  }
+
+  buildTemporaryReviewPacket() {
+    const proposal = normalizeProposalConfig({
+      questionHeading: this.proposalQuestionInput?.value,
+      description: this.proposalDescInput?.value,
+      yesButtonText: this.proposalYesInput?.value,
+      noButtonText: this.proposalNoInput?.value,
+      celebrationHeading: this.celebrationHeadingInput?.value,
+      celebrationMessage: this.celebrationMsgInput?.value,
+    });
+    const c1 = {
+      id: "wish",
+      heading: this.card1HeadingInput?.value || "Wish",
+      message: this.card1MsgInput?.value || "",
+      secondaryMessage: this.card1SecondaryInput?.value || "",
+      signature: this.card1SignatureInput?.value || "",
+    };
+    const c2 = {
+      id: "you",
+      heading: this.card2HeadingInput?.value || "You",
+      message: this.card2MsgInput?.value || "",
+      secondaryMessage: this.card2SecondaryInput?.value || "",
+      signature: this.card2SignatureInput?.value || "",
+    };
+    const personName = this.personNameInput?.value.trim() || "Someone Special";
+    const partnerName = this.partnerNameInput?.value.trim() || "With Love";
+
+    const draftConfig = {
+      personName,
+      partnerName,
+      personalDetails: { personName, partnerName },
+      cards: [c1, c2],
+      letters: { card01: c1, card02: c2 },
+      cardTheme: { ...this.cardTheme },
+      proposal,
+      photos: this.photoSlots.map((s) => ({
+        slotIndex: s.slotIndex,
+        slotNumber: s.slotIndex + 1,
+        mediaType: s.mediaKind || "image",
+        mimeType: s.mimeType || null,
+        url: s.existingUrl || null,
+      })),
+      portrait: this.portraitState.existingUrl ? { url: this.portraitState.existingUrl } : null,
+      music: this.musicState.existingUrl ? { url: this.musicState.existingUrl } : null,
+    };
+
+    return {
+      draftConfig,
+      photoBlobs: this.photoSlots.map((s) => s.file || null),
+      portraitBlob: this.portraitState.file || null,
+      musicBlob: this.musicState.file || null,
+    };
+  }
+
+  syncTemporaryDraftStorage() {
+    try {
+      const { draftConfig } = this.buildTemporaryReviewPacket();
+      sessionStorage?.setItem?.(TEMP_REVIEW_TEXT_KEY, JSON.stringify(draftConfig));
+    } catch {
+      // Ignore optional ephemeral storage failure
+    }
+  }
+
+  broadcastLiveReviewDraft() {
+    this.syncTemporaryDraftStorage();
+    const packet = this.buildTemporaryReviewPacket();
+    try {
+      this.reviewChannel?.postMessage?.({ type: "TEMP_DRAFT_PAYLOAD", packet });
+    } catch {
+      // Ignore closed channel
+    }
+    try {
+      if (this.reviewPopup && !this.reviewPopup.closed) {
+        this.reviewPopup.postMessage({ type: "TEMP_DRAFT_PAYLOAD", packet }, window.location.origin);
+      }
+    } catch {
+      // Ignore cross-origin / closed popup
+    }
+  }
+
+  bindReviewBridge() {
+    const reply = (targetWin = null) => {
+      const packet = this.buildTemporaryReviewPacket();
+      try {
+        this.reviewChannel?.postMessage?.({ type: "TEMP_DRAFT_PAYLOAD", packet });
+      } catch {}
+      if (targetWin && typeof targetWin.postMessage === "function") {
+        try {
+          targetWin.postMessage({ type: "TEMP_DRAFT_PAYLOAD", packet }, window.location.origin);
+        } catch {}
+      }
+    };
+
+    this.reviewChannel?.addEventListener("message", (ev) => {
+      if (ev.data?.type === "REQUEST_TEMP_DRAFT") reply();
+    });
+
+    window.addEventListener("message", (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      if (ev.data?.type === "REQUEST_TEMP_DRAFT") reply(ev.source);
+    });
+
+    window.addEventListener("pagehide", () => this.revokeAllDraftObjectUrls());
+  }
+
   async initModeFromUrl() {
     const params = new URLSearchParams(window.location.search || "");
-    const token = params.get("token");
-    if (!token) return;
+    const editMatch = /^\/edit\/([a-zA-Z0-9_-]{3,120})(?:\/|$)/.exec(window.location.pathname || "");
+    let token = (params.get("token") || "").trim();
+    let slug = (params.get("slug") || "").trim() || null;
 
-    const editMatch = /^\/edit\/([a-zA-Z0-9_-]{3,80})(?:\/|$)/.exec(window.location.pathname || "");
-    this.editSlug = editMatch ? editMatch[1] : null;
-    this.editToken = token;
-    this.modePill.textContent = "Verifying Edit Link…";
-    try {
-      const slugQuery = this.editSlug ? `&slug=${encodeURIComponent(this.editSlug)}` : "";
-      const res = await fetch(`/api/edit?token=${encodeURIComponent(token)}${slugQuery}`, {
-        cache: "no-store",
-      });
-      if (!res.ok) {
+    if (editMatch) {
+      if (!token && editMatch[1].length >= 32) {
+        token = editMatch[1];
+      } else if (!slug) {
+        slug = editMatch[1];
+      }
+    }
+
+    if (token || editMatch) {
+      if (!token) {
         this.workspaceEl.hidden = true;
+        this.licenseGateEl.hidden = true;
         this.authErrorEl.hidden = false;
-        this.modePill.textContent = "Invalid Token";
+        this.modePill.textContent = "Access Denied";
         return;
       }
-      const { editableData } = await res.json();
-      if (editableData?.publicSlug) this.editSlug = editableData.publicSlug;
-      this.hydrateEditForm(editableData);
+      this.editToken = token;
+      this.editSlug = slug;
+      this.modePill.textContent = "Verifying Edit Link…";
+      try {
+        const q = [`token=${encodeURIComponent(token)}`];
+        if (slug) q.push(`slug=${encodeURIComponent(slug)}`);
+        const res = await fetch(`/api/edit?${q.join("&")}`, { cache: "no-store" });
+        if (!res.ok) {
+          this.workspaceEl.hidden = true;
+          this.licenseGateEl.hidden = true;
+          this.authErrorEl.hidden = false;
+          this.modePill.textContent = "Access Denied";
+          return;
+        }
+        const { editableData } = await res.json();
+        if (editableData?.publicSlug) this.editSlug = editableData.publicSlug;
+        this.licenseGateEl.hidden = true;
+        this.workspaceEl.hidden = false;
+        this.authErrorEl.hidden = true;
+        this.hydrateEditForm(editableData);
+        return;
+      } catch {
+        this.workspaceEl.hidden = true;
+        this.authErrorEl.hidden = false;
+        this.modePill.textContent = "Server Offline";
+        return;
+      }
+    }
+
+    // Check server-validated customer license session (bound to ?license=UUID when present)
+    this.requestedLicenseId = (params.get("license") || "").trim() || null;
+    this.modePill.textContent = "Checking Session…";
+    try {
+      const sessQuery = this.requestedLicenseId
+        ? `?license=${encodeURIComponent(this.requestedLicenseId)}`
+        : "";
+      const res = await fetch(`/api/license/session${sessQuery}`, { cache: "no-store" });
+      const json = await res.json();
+      if (json?.authenticated && json?.license) {
+        this.applyAuthenticatedLicenseSession(json);
+      } else {
+        this.workspaceEl.hidden = true;
+        this.creditsBarEl.hidden = true;
+        this.licenseGateEl.hidden = false;
+        this.modePill.textContent = "License Required";
+        const headingEl = document.getElementById("license-gate-heading");
+        const subEl = document.getElementById("license-gate-sub");
+        if (json?.targetLicense) {
+          if (headingEl) headingEl.textContent = `Welcome, ${json.targetLicense.customerName || "Customer"}`;
+          if (subEl) {
+            subEl.textContent = `Enter your unique customer access code (${json.targetLicense.codePrefix}) to unlock your personalization studio.`;
+          }
+        } else if (this.requestedLicenseId) {
+          if (headingEl) headingEl.textContent = "License Not Found";
+          if (subEl) subEl.textContent = "This customer link is invalid or removed. Contact your administrator.";
+        }
+      }
     } catch {
       this.workspaceEl.hidden = true;
-      this.authErrorEl.hidden = false;
-      this.modePill.textContent = "Offline";
+      this.licenseGateEl.hidden = false;
+      this.modePill.textContent = "Server Offline";
     }
   }
 
@@ -332,19 +730,22 @@ class StudioController {
       card.className = "slot-card";
       card.dataset.slotIndex = String(idx);
 
-      const previewSrc = slot.data || slot.existingUrl;
+      const previewSrc = slot.objectUrl || slot.existingUrl;
+      const thumbMarkup = previewSrc
+        ? slot.mediaKind === "video"
+          ? `<video src="${previewSrc}" muted playsinline loop autoplay style="width:100%;height:100%;object-fit:cover;"></video>`
+          : `<img src="${previewSrc}" alt="Memory ${idx + 1}" />`
+        : `<span>${meta.zoneTitle}</span>`;
       card.innerHTML = `
         <div class="slot-head">
           <span class="slot-num">Frame ${String(idx + 1).padStart(2, "0")}</span>
           <span>${meta.side}</span>
         </div>
-        <div class="slot-thumb">${
-          previewSrc ? `<img src="${previewSrc}" alt="Memory ${idx + 1}" />` : `<span>${meta.zoneTitle}</span>`
-        }</div>
+        <div class="slot-thumb">${thumbMarkup}</div>
         <div class="slot-actions">
           <label class="slot-btn">
             <span>${previewSrc ? "Replace" : "Upload"}</span>
-            <input type="file" data-slot-input="${idx}" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" hidden />
+            <input type="file" data-slot-input="${idx}" accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,.jpg,.jpeg,.png,.webp,.mp4,.webm" hidden />
           </label>
           ${previewSrc ? `<button type="button" class="slot-btn slot-btn--remove" data-slot-remove="${idx}">✕</button>` : ""}
         </div>
@@ -355,7 +756,7 @@ class StudioController {
   }
 
   renderPortraitPreview() {
-    const src = this.portraitState.data || this.portraitState.existingUrl;
+    const src = this.portraitState.objectUrl || this.portraitState.existingUrl;
     if (src) {
       this.portraitBoxEl.innerHTML = `<img src="${src}" alt="Custom Portrait Preview" />`;
       this.portraitStatusEl.textContent = `Custom portrait selected (${this.portraitState.fileName || "uploaded"})`;
@@ -368,7 +769,7 @@ class StudioController {
   }
 
   renderMusicPreview() {
-    const src = this.musicState.data || this.musicState.existingUrl;
+    const src = this.musicState.objectUrl || this.musicState.existingUrl;
     if (src) {
       this.musicNameEl.textContent = this.musicState.fileName || "Custom Background Track";
       this.musicPlayerEl.src = src;
@@ -456,10 +857,11 @@ class StudioController {
     this.summaryThemeNameEl.textContent = getThemePresetName(derived.primaryColor);
     this.summaryThemeHexEl.textContent = derived.primaryColor.toUpperCase();
 
-    const uploadedCount = this.photoSlots.filter((s) => Boolean(s.data || s.existingUrl)).length;
+    const uploadedCount = this.photoSlots.filter((s) => Boolean(s.objectUrl || s.file || s.existingUrl)).length;
     this.previewPhotoCountEl.textContent = `${uploadedCount} / 10`;
-    this.previewPortraitStatusEl.textContent = this.portraitState.data || this.portraitState.existingUrl ? "Custom" : "Default";
-    this.previewMusicStatusEl.textContent = this.musicState.data || this.musicState.existingUrl ? "Custom" : "Default";
+    this.previewPortraitStatusEl.textContent = this.portraitState.objectUrl || this.portraitState.file || this.portraitState.existingUrl ? "Custom" : "Default";
+    this.previewMusicStatusEl.textContent = this.musicState.objectUrl || this.musicState.file || this.musicState.existingUrl ? "Custom" : "Default";
+    this.broadcastLiveReviewDraft();
 
     const proposalPreview = normalizeProposalConfig({
       questionHeading: this.proposalQuestionInput?.value,
@@ -591,28 +993,33 @@ class StudioController {
       this.previewLetterCardEl.classList.toggle("is-flipped");
     });
 
-    // 10 Photo Slots upload & remove
-    this.photoGridEl.addEventListener("change", async (e) => {
+    // 10 Photo / Video Slots (kept strictly in browser object URLs until Generate Website is clicked)
+    this.photoGridEl.addEventListener("change", (e) => {
       const idxAttr = e.target?.getAttribute("data-slot-input");
       if (idxAttr == null) return;
       const idx = Number(idxAttr);
       const file = e.target.files?.[0];
       if (!file) return;
 
-      const check = validatePhotoInput({ fileName: file.name, mimeType: file.type, size: file.size });
+      const check = validateHallMediaInput({ fileName: file.name, mimeType: file.type, size: file.size });
       if (!check.valid) {
         this.photoSlots[idx].error = check.error;
         this.renderPhotoSlots();
         return;
       }
 
-      const dataUrl = await readFileAsDataUrl(file);
+      if (this.photoSlots[idx].objectUrl) {
+        URL.revokeObjectURL?.(this.photoSlots[idx].objectUrl);
+      }
+      const objectUrl = URL.createObjectURL(file);
       this.photoSlots[idx] = {
         slotIndex: idx,
         action: "set",
+        mediaKind: check.mediaKind || "image",
         fileName: check.safeName,
         mimeType: check.mimeType,
-        data: dataUrl,
+        file,
+        objectUrl,
         existingUrl: null,
         error: "",
       };
@@ -624,12 +1031,17 @@ class StudioController {
       const idxAttr = e.target?.getAttribute("data-slot-remove");
       if (idxAttr == null) return;
       const idx = Number(idxAttr);
+      if (this.photoSlots[idx]?.objectUrl) {
+        URL.revokeObjectURL?.(this.photoSlots[idx].objectUrl);
+      }
       this.photoSlots[idx] = {
         slotIndex: idx,
         action: "remove",
+        mediaKind: "image",
         fileName: null,
         mimeType: null,
-        data: null,
+        file: null,
+        objectUrl: null,
         existingUrl: null,
         error: "",
       };
@@ -637,8 +1049,8 @@ class StudioController {
       this.updateLivePreview();
     });
 
-    // Portrait upload & remove
-    this.portraitInputEl.addEventListener("change", async () => {
+    // Portrait upload & remove (temporary object URL until Generate)
+    this.portraitInputEl.addEventListener("change", () => {
       const file = this.portraitInputEl.files?.[0];
       if (!file) return;
       const check = validatePhotoInput({ fileName: file.name, mimeType: file.type, size: file.size });
@@ -648,12 +1060,15 @@ class StudioController {
         return;
       }
       this.portraitErrorEl.hidden = true;
-      const dataUrl = await readFileAsDataUrl(file);
+      if (this.portraitState.objectUrl) {
+        URL.revokeObjectURL?.(this.portraitState.objectUrl);
+      }
       this.portraitState = {
         action: "set",
         fileName: check.safeName,
         mimeType: check.mimeType,
-        data: dataUrl,
+        file,
+        objectUrl: URL.createObjectURL(file),
         existingUrl: null,
       };
       this.renderPortraitPreview();
@@ -662,13 +1077,16 @@ class StudioController {
 
     this.portraitRemoveBtn.addEventListener("click", () => {
       this.portraitInputEl.value = "";
-      this.portraitState = { action: "remove", fileName: null, mimeType: null, data: null, existingUrl: null };
+      if (this.portraitState.objectUrl) {
+        URL.revokeObjectURL?.(this.portraitState.objectUrl);
+      }
+      this.portraitState = { action: "remove", fileName: null, mimeType: null, file: null, objectUrl: null, existingUrl: null };
       this.renderPortraitPreview();
       this.updateLivePreview();
     });
 
-    // Music upload & remove
-    this.musicInputEl.addEventListener("change", async () => {
+    // Music upload & remove (temporary object URL until Generate)
+    this.musicInputEl.addEventListener("change", () => {
       const file = this.musicInputEl.files?.[0];
       if (!file) return;
       const check = validateAudioInput({ fileName: file.name, mimeType: file.type, size: file.size });
@@ -678,12 +1096,15 @@ class StudioController {
         return;
       }
       this.musicErrorEl.hidden = true;
-      const dataUrl = await readFileAsDataUrl(file);
+      if (this.musicState.objectUrl) {
+        URL.revokeObjectURL?.(this.musicState.objectUrl);
+      }
       this.musicState = {
         action: "set",
         fileName: check.safeName,
         mimeType: check.mimeType,
-        data: dataUrl,
+        file,
+        objectUrl: URL.createObjectURL(file),
         existingUrl: null,
       };
       this.renderMusicPreview();
@@ -692,7 +1113,10 @@ class StudioController {
 
     this.musicRemoveBtn.addEventListener("click", () => {
       this.musicInputEl.value = "";
-      this.musicState = { action: "remove", fileName: null, mimeType: null, data: null, existingUrl: null };
+      if (this.musicState.objectUrl) {
+        URL.revokeObjectURL?.(this.musicState.objectUrl);
+      }
+      this.musicState = { action: "remove", fileName: null, mimeType: null, file: null, objectUrl: null, existingUrl: null };
       this.renderMusicPreview();
       this.updateLivePreview();
     });
@@ -708,6 +1132,7 @@ class StudioController {
     document.getElementById("continue-editing-btn")?.addEventListener("click", () => {
       this.successScreenEl.hidden = true;
       this.workspaceEl.hidden = false;
+      this.renderLicenseStatusUi();
     });
     document.getElementById("create-another-btn")?.addEventListener("click", () => {
       window.location.href = "/";
@@ -720,7 +1145,8 @@ class StudioController {
         this.photoSlots[idx] = {
           ...this.photoSlots[idx],
           action: null,
-          data: null,
+          file: null,
+          mediaKind: p.mediaType || this.photoSlots[idx].mediaKind || "image",
           existingUrl: p.url || null,
           error: "",
         };
@@ -729,13 +1155,13 @@ class StudioController {
     this.portraitState = {
       ...this.portraitState,
       action: null,
-      data: null,
+      file: null,
       existingUrl: publicData.portrait?.url || null,
     };
     this.musicState = {
       ...this.musicState,
       action: null,
-      data: null,
+      file: null,
       existingUrl: publicData.music?.url || null,
     };
     this.renderPhotoSlots();
@@ -758,8 +1184,56 @@ class StudioController {
     }, 1600);
   }
 
+  async encodePayloadMedia(textCleaned) {
+    const encodedPhotos = [];
+    for (const s of this.photoSlots) {
+      if (s.action === "set" && s.file) {
+        encodedPhotos.push({
+          slotIndex: s.slotIndex,
+          action: "set",
+          fileName: s.fileName,
+          mimeType: s.mimeType,
+          data: await readFileAsDataUrl(s.file),
+        });
+      } else if (s.action === "remove") {
+        encodedPhotos.push({ slotIndex: s.slotIndex, action: "remove" });
+      }
+    }
+    const portraitPayload =
+      this.portraitState.action === "set" && this.portraitState.file
+        ? {
+            action: "set",
+            fileName: this.portraitState.fileName,
+            mimeType: this.portraitState.mimeType,
+            data: await readFileAsDataUrl(this.portraitState.file),
+          }
+        : this.portraitState.action === "remove"
+          ? { action: "remove" }
+          : null;
+    const musicPayload =
+      this.musicState.action === "set" && this.musicState.file
+        ? {
+            action: "set",
+            fileName: this.musicState.fileName,
+            mimeType: this.musicState.mimeType,
+            data: await readFileAsDataUrl(this.musicState.file),
+          }
+        : this.musicState.action === "remove"
+          ? { action: "remove" }
+          : null;
+
+    return {
+      ...textCleaned,
+      photos: encodedPhotos,
+      portrait: portraitPayload,
+      music: musicPayload,
+      regeneratePublicLink: Boolean(this.regenerateSlugEl?.checked),
+    };
+  }
+
   async handleSubmit(e) {
     e.preventDefault();
+    if (this.isGenerating) return;
     this.formErrorBanner.hidden = true;
 
     if (!this.applyThemeColorHex(this.themeHexInputEl.value)) {
@@ -805,39 +1279,17 @@ class StudioController {
       return;
     }
 
-    const payload = {
-      ...textCheck.cleaned,
-      photos: this.photoSlots
-        .filter((s) => s.action === "set" || s.action === "remove")
-        .map((s) => ({
-          slotIndex: s.slotIndex,
-          action: s.action,
-          fileName: s.fileName,
-          mimeType: s.mimeType,
-          data: s.data,
-        })),
-      portrait: this.portraitState.action
-        ? {
-            action: this.portraitState.action,
-            fileName: this.portraitState.fileName,
-            mimeType: this.portraitState.mimeType,
-            data: this.portraitState.data,
-          }
-        : null,
-      music: this.musicState.action
-        ? {
-            action: this.musicState.action,
-            fileName: this.musicState.fileName,
-            mimeType: this.musicState.mimeType,
-            data: this.musicState.data,
-          }
-        : null,
-      regeneratePublicLink: Boolean(this.regenerateSlugEl?.checked),
-    };
+    const isSecretEditMode = Boolean(this.editToken);
+    if (!isSecretEditMode && (!this.activeLicense || Number(this.activeLicense.generationsRemaining ?? 0) <= 0)) {
+      const max = Number(this.activeLicense?.maxGenerations || 3);
+      this.formErrorBanner.textContent = `Generation limit of ${max} websites reached for this license.`;
+      this.formErrorBanner.hidden = false;
+      return;
+    }
 
-    const origLabel = this.submitBtn.textContent;
+    this.isGenerating = true;
     this.submitBtn.disabled = true;
-    this.submitBtn.textContent = this.editToken ? "Saving Customization…" : "Creating Website…";
+    this.submitBtn.textContent = isSecretEditMode ? "Saving Changes…" : "Uploading & Generating Website…";
 
     const readApiJson = async (res) => {
       const rawText = await res.text();
@@ -851,141 +1303,147 @@ class StudioController {
         if (res.status === 413) {
           return {
             ok: false,
-            errors: ["Uploaded media exceeds server request size limit (~4.5 MB). Upload smaller files cleanly."],
-          };
-        }
-        if (res.status === 404) {
-          return {
-            ok: false,
-            errors: ["Customization API route returned 404. Ensure Vercel deployment includes the api/ folder cleanly."],
+            errors: ["Uploaded media exceeds server request size limit. Try smaller files cleanly."],
           };
         }
         return {
           ok: false,
-          errors: [`Server returned an unexpected response (HTTP ${res.status || 500}). Please verify Supabase configuration.`],
+          errors: [`Server returned HTTP ${res.status || 500}. Verify server configuration and try again.`],
         };
       }
       return parsed;
     };
 
     try {
-      const serialized = JSON.stringify(payload);
-      const VERCEL_SAFE_CHUNK_BYTES = 2_400_000;
-      const hasMediaUpdates =
-        payload.photos.length > 0 || Boolean(payload.portrait) || Boolean(payload.music);
+      const payload = await this.encodePayloadMedia(textCheck.cleaned);
 
-      let json;
-      if (serialized.length > VERCEL_SAFE_CHUNK_BYTES && hasMediaUpdates) {
-        // Keep each request safely below Vercel's 4.5 MB Serverless body cap by creating/updating text first,
-        // then uploading media items in small sequential PUT batches.
-        const textOnlyPayload = {
-          ...payload,
-          photos: [],
-          portrait: null,
-          music: null,
-        };
-        const slugQuery = this.editSlug ? `&slug=${encodeURIComponent(this.editSlug)}` : "";
-        const initEndpoint = this.editToken
-          ? `/api/edit?token=${encodeURIComponent(this.editToken)}${slugQuery}`
-          : "/api/customers";
-        const initRes = await fetch(initEndpoint, {
-          method: this.editToken ? "PUT" : "POST",
+      if (isSecretEditMode) {
+        const res = await fetch(`/api/edit?token=${encodeURIComponent(this.editToken)}&slug=${encodeURIComponent(this.editSlug || "")}`, {
+          method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(textOnlyPayload),
+          body: JSON.stringify(payload),
         });
-        json = await readApiJson(initRes);
-        if (!initRes.ok || !json.ok) {
-          this.formErrorBanner.textContent = (json.errors || ["Could not save customization."]).join(" ");
+        const json = await readApiJson(res);
+        if (!res.ok || !json.ok) {
+          this.formErrorBanner.textContent = (json.errors || ["Could not update website."]).join(" ");
           this.formErrorBanner.hidden = false;
           return;
         }
-
-        const activeToken = this.editToken || json.secretEditToken;
-        const activeSlug = json.publicSlug || this.editSlug;
-        const mediaOps = [
-          ...payload.photos.map((p) => ({ photos: [p] })),
-          ...(payload.portrait ? [{ portrait: payload.portrait }] : []),
-          ...(payload.music ? [{ music: payload.music }] : []),
-        ];
-        for (const op of mediaOps) {
-          const mediaRes = await fetch(
-            `/api/edit?token=${encodeURIComponent(activeToken)}&slug=${encodeURIComponent(activeSlug)}`,
-            {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(op),
-            }
-          );
-          const mediaJson = await readApiJson(mediaRes);
-          if (!mediaRes.ok || !mediaJson.ok) {
-            this.formErrorBanner.textContent = (
-              mediaJson.errors || ["Could not upload one of the selected media files cleanly."]
-            ).join(" ");
-            this.formErrorBanner.hidden = false;
-            return;
-          }
-          json = {
-            ...json,
-            publicData: mediaJson.publicData || json.publicData,
-            secretEditToken: activeToken,
-          };
+        const origin = window.location.origin;
+        this.resultPublicUrlEl.value = `${origin}${json.publicUrl}`;
+        this.openWebsiteBtn.href = `${origin}${json.publicUrl}`;
+        if (this.resultEditBox) {
+          this.resultEditBox.hidden = false;
+          this.resultEditUrlEl.value = `${origin}${json.secretEditUrl}`;
         }
-      } else {
-        const slugQuery = this.editSlug ? `&slug=${encodeURIComponent(this.editSlug)}` : "";
-        const endpoint = this.editToken
-          ? `/api/edit?token=${encodeURIComponent(this.editToken)}${slugQuery}`
-          : "/api/customers";
-        const res = await fetch(endpoint, {
-          method: this.editToken ? "PUT" : "POST",
+        this.successHeadingEl.textContent = "Website Updated Successfully";
+        this.workspaceEl.hidden = true;
+        this.successScreenEl.hidden = false;
+        return;
+      }
+
+      // SaaS Permanent Snapshot Generation (single atomic request OR chunkedbegin -> upload -> commit/abort)
+      const serialized = JSON.stringify(payload);
+      const VERCEL_SAFE_CHUNK_BYTES = 2_400_000;
+      const hasMedia = payload.photos.length > 0 || Boolean(payload.portrait) || Boolean(payload.music);
+
+      let resultJson = null;
+      if (serialized.length <= VERCEL_SAFE_CHUNK_BYTES || !hasMedia) {
+        const res = await fetch("/api/websites/generate", {
+          method: "POST",
           headers: { "Content-Type": "application/json" },
           body: serialized,
         });
-        json = await readApiJson(res);
-        if (!res.ok || !json.ok) {
-          this.formErrorBanner.textContent = (json.errors || ["Could not save customization."]).join(" ");
+        resultJson = await readApiJson(res);
+        if (!res.ok || !resultJson.ok) {
+          this.formErrorBanner.textContent = (resultJson.errors || ["Generation failed cleanly."]).join(" ");
+          this.formErrorBanner.hidden = false;
+          return;
+        }
+      } else {
+        const beginRes = await fetch("/api/websites/generate?phase=begin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(textCheck.cleaned),
+        });
+        const beginJson = await readApiJson(beginRes);
+        if (!beginRes.ok || !beginJson.ok) {
+          this.formErrorBanner.textContent = (beginJson.errors || ["Could not reserve generation credit."]).join(" ");
+          this.formErrorBanner.hidden = false;
+          return;
+        }
+
+        const websiteId = beginJson.websiteId;
+        const ops = [
+          ...payload.photos.filter((p) => p.action === "set").map((p) => ({ photos: [p] })),
+          ...(payload.portrait?.action === "set" ? [{ portrait: payload.portrait }] : []),
+          ...(payload.music?.action === "set" ? [{ music: payload.music }] : []),
+        ];
+        const uploadedMedia = [];
+        try {
+          for (const op of ops) {
+            const upRes = await fetch("/api/websites/generate?phase=upload", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ websiteId, item: op }),
+            });
+            const upJson = await readApiJson(upRes);
+            if (!upRes.ok || !upJson.ok) {
+              throw new Error((upJson.errors || ["Media upload failed."]).join(" "));
+            }
+            uploadedMedia.push(upJson.uploaded);
+          }
+
+          const commitRes = await fetch("/api/websites/generate?phase=commit", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ websiteId, payload: textCheck.cleaned, uploadedMedia }),
+          });
+          resultJson = await readApiJson(commitRes);
+          if (!commitRes.ok || !resultJson.ok) {
+            throw new Error((resultJson.errors || ["Failed to finalize website."]).join(" "));
+          }
+        } catch (chunkErr) {
+          await fetch("/api/websites/generate?phase=abort", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ websiteId }),
+          }).catch(() => {});
+          this.formErrorBanner.textContent = `${chunkErr.message} Generation credit was safely restored.`;
           this.formErrorBanner.hidden = false;
           return;
         }
       }
 
+      if (this.activeLicense) {
+        this.activeLicense.generationsUsed = resultJson.generationsUsed;
+        this.activeLicense.generationsRemaining = resultJson.generationsRemaining;
+        this.activeLicense.activationStatus = "active";
+      }
+      if (Array.isArray(resultJson.websites)) {
+        this.generatedWebsites = resultJson.websites;
+      }
+
       const origin = window.location.origin;
-      const publicUrl = `${origin}${json.publicUrl}`;
-      let secretEditUrl = "";
-      this.editSlug = json.publicSlug || this.editSlug;
-      if (this.editToken) {
-        secretEditUrl = `${origin}${json.secretEditUrl || `/edit/${encodeURIComponent(this.editSlug)}?token=${encodeURIComponent(this.editToken)}`}`;
-        this.successHeadingEl.textContent = "Website Updated Successfully";
-        window.history.replaceState({}, "", `/edit/${encodeURIComponent(this.editSlug)}?token=${encodeURIComponent(this.editToken)}`);
-      } else {
-        this.editToken = json.secretEditToken;
-        secretEditUrl = `${origin}${json.secretEditUrl}`;
-        this.successHeadingEl.textContent = "Website Created Successfully";
-        window.history.replaceState({}, "", `/edit/${encodeURIComponent(this.editSlug)}?token=${encodeURIComponent(this.editToken)}`);
-        this.secretBannerEl.hidden = false;
-        this.editLinkOptionsEl.hidden = false;
-        this.modePill.textContent = "Secret Edit Mode";
-      }
-
-      this.ownerPublicLinkEl.href = publicUrl;
+      const publicUrl = `${origin}${resultJson.publicUrl}`;
       this.resultPublicUrlEl.value = publicUrl;
-      this.resultEditUrlEl.value = secretEditUrl;
       this.openWebsiteBtn.href = publicUrl;
-
-      if (json.publicData) {
-        this.syncSavedMediaUrls(json.publicData);
+      if (this.resultEditBox) this.resultEditBox.hidden = true;
+      this.successHeadingEl.textContent = `Website #${resultJson.generationNumber} Generated Successfully`;
+      if (this.resultCreditsText) {
+        this.resultCreditsText.textContent = `Published independent snapshot ${resultJson.generationNumber} of ${resultJson.maxGenerations}. ${resultJson.generationsRemaining} generation credits remaining on your license.`;
       }
 
+      this.renderLicenseStatusUi();
       this.workspaceEl.hidden = true;
       this.successScreenEl.hidden = false;
     } catch {
-      const isLocalFile = window.location.protocol === "file:";
-      this.formErrorBanner.textContent = isLocalFile
-        ? "Open the site via http://127.0.0.1:4173 (run `npm run dev`) instead of opening the HTML file directly."
-        : "Unable to reach the customization server. Check your internet connection or Vercel deployment status and try again.";
+      this.formErrorBanner.textContent = "Unable to connect to the generation server. Try again.";
       this.formErrorBanner.hidden = false;
     } finally {
+      this.isGenerating = false;
       this.submitBtn.disabled = false;
-      this.submitBtn.textContent = this.editToken ? "SAVE CHANGES" : origLabel;
+      this.renderLicenseStatusUi();
     }
   }
 }

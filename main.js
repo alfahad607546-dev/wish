@@ -1,7 +1,7 @@
 import { createLoveEngine } from "./loveEngine.js";
 import { createParticleSystem } from "./particles.js";
 import { getSharedAmbientAudio } from "./AmbientAudio.js";
-import { extractPublicSiteSlug, fetchPublicCustomerSite } from "./publicSiteLoader.js";
+import { extractPublicSiteSlug, fetchPublicCustomerSite, fetchTemporaryReviewSite, isReviewMode } from "./publicSiteLoader.js";
 import { clearEntryGateAccess, grantEntryGateAccess } from "./entryGate.js";
 
 const RING_RADIUS = 134;
@@ -40,20 +40,27 @@ export function initLoveEntry() {
   }
 
   const enterBtn = document.getElementById("enter-world-btn");
-  const publicSlug = typeof window !== "undefined" ? extractPublicSiteSlug(window.location) : null;
-  if (publicSlug) {
-    enterBtn?.setAttribute?.("href", `/site/${encodeURIComponent(publicSlug)}/world.html`);
-    fetchPublicCustomerSite(publicSlug).then((data) => {
-      if (data?.music?.url && bgAudio) {
-        bgAudio.customTrackUrl = data.music.url;
-        if (bgAudio.audioEl) {
-          bgAudio.audioEl.src = data.music.url;
-          if (!bgAudio.userPaused && bgAudio.isPlaying) {
-            bgAudio.audioEl.play().catch(() => {});
-          }
+  const reviewMode = typeof window !== "undefined" ? isReviewMode(window.location) : false;
+  const publicSlug = !reviewMode && typeof window !== "undefined" ? extractPublicSiteSlug(window.location) : null;
+
+  const applyEntryTrack = (data) => {
+    if (data?.music?.url && bgAudio) {
+      bgAudio.customTrackUrl = data.music.url;
+      if (bgAudio.audioEl) {
+        bgAudio.audioEl.src = data.music.url;
+        if (!bgAudio.userPaused && bgAudio.isPlaying) {
+          bgAudio.audioEl.play().catch(() => {});
         }
       }
-    });
+    }
+  };
+
+  if (reviewMode) {
+    enterBtn?.setAttribute?.("href", "/review/world.html");
+    fetchTemporaryReviewSite().then(applyEntryTrack);
+  } else if (publicSlug) {
+    enterBtn?.setAttribute?.("href", `/site/${encodeURIComponent(publicSlug)}/world.html`);
+    fetchPublicCustomerSite(publicSlug).then(applyEntryTrack);
   }
 
   function onEnterWorldClick(event) {
@@ -61,7 +68,7 @@ export function initLoveEntry() {
       event?.preventDefault?.();
       return;
     }
-    grantEntryGateAccess(publicSlug);
+    grantEntryGateAccess(reviewMode ? "__review__" : publicSlug);
   }
   enterBtn?.addEventListener?.("click", onEnterWorldClick);
 

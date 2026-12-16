@@ -156,6 +156,7 @@ export class CustomizationService {
   async _applyMediaUpdates(record, payload, targetSlug = record.publicSlug) {
     const errors = [];
     const ownerSlug = targetSlug || record.publicSlug;
+    const ownerTokenHash = record.editTokenHash || null;
     const photos = record.photos.map((p) => ({ ...p }));
     let portrait = record.portrait ? { ...record.portrait } : null;
     let music = record.music ? { ...record.music } : null;
@@ -173,7 +174,7 @@ export class CustomizationService {
       if (item.action === "remove" || item.remove === true) {
         const prevKey = photos[slotIndex].assetKey;
         if (prevKey) {
-          await this.repo.deleteCustomerMedia(ownerSlug, prevKey);
+          await this.repo.deleteCustomerMedia(ownerSlug, prevKey, { editTokenHash: ownerTokenHash });
         }
         photos[slotIndex] = {
           ...photos[slotIndex],
@@ -201,9 +202,10 @@ export class CustomizationService {
         }
         const assetKey = `photo-${String(slotIndex + 1).padStart(2, "0")}`;
         const version = Date.now().toString(36);
-        await this.repo.saveCustomerMedia({
+        const savedMeta = await this.repo.saveCustomerMedia({
           slug: ownerSlug,
           websiteId: record.websiteId,
+          editTokenHash: ownerTokenHash,
           assetKey,
           bytes: decoded.bytes,
           mimeType: check.mimeType,
@@ -213,6 +215,7 @@ export class CustomizationService {
           ...photos[slotIndex],
           title: (item.title || photos[slotIndex].title || `Memory ${String(slotIndex + 1).padStart(2, "0")}`).slice(0, 48),
           assetKey,
+          storagePath: savedMeta?.storagePath || `${ownerSlug}/photos/${assetKey}`,
           url: buildMediaUrl(ownerSlug, assetKey, version),
           fileName: check.safeName,
           mimeType: check.mimeType,
@@ -226,7 +229,7 @@ export class CustomizationService {
     if (payload.portrait) {
       if (payload.portrait.action === "remove" || payload.portrait.remove === true) {
         if (portrait?.assetKey) {
-          await this.repo.deleteCustomerMedia(ownerSlug, portrait.assetKey);
+          await this.repo.deleteCustomerMedia(ownerSlug, portrait.assetKey, { editTokenHash: ownerTokenHash });
         }
         portrait = null;
       } else if (payload.portrait.bytes ?? payload.portrait.data) {
@@ -241,9 +244,10 @@ export class CustomizationService {
         } else {
           const assetKey = "portrait-artwork";
           const version = Date.now().toString(36);
-          await this.repo.saveCustomerMedia({
+          const savedMeta = await this.repo.saveCustomerMedia({
             slug: ownerSlug,
             websiteId: record.websiteId,
+            editTokenHash: ownerTokenHash,
             assetKey,
             bytes: decoded.bytes,
             mimeType: check.mimeType,
@@ -251,6 +255,7 @@ export class CustomizationService {
           });
           portrait = {
             assetKey,
+            storagePath: savedMeta?.storagePath || `${ownerSlug}/portrait/${assetKey}`,
             url: buildMediaUrl(ownerSlug, assetKey, version),
             fileName: check.safeName,
             mimeType: check.mimeType,
@@ -265,7 +270,7 @@ export class CustomizationService {
     if (payload.music) {
       if (payload.music.action === "remove" || payload.music.remove === true) {
         if (music?.assetKey) {
-          await this.repo.deleteCustomerMedia(ownerSlug, music.assetKey);
+          await this.repo.deleteCustomerMedia(ownerSlug, music.assetKey, { editTokenHash: ownerTokenHash });
         }
         music = null;
       } else if (payload.music.bytes ?? payload.music.data) {
@@ -280,9 +285,10 @@ export class CustomizationService {
         } else {
           const assetKey = "background-music";
           const version = Date.now().toString(36);
-          await this.repo.saveCustomerMedia({
+          const savedMeta = await this.repo.saveCustomerMedia({
             slug: ownerSlug,
             websiteId: record.websiteId,
+            editTokenHash: ownerTokenHash,
             assetKey,
             bytes: decoded.bytes,
             mimeType: check.mimeType,
@@ -290,6 +296,7 @@ export class CustomizationService {
           });
           music = {
             assetKey,
+            storagePath: savedMeta?.storagePath || `${ownerSlug}/audio/${assetKey}`,
             url: buildMediaUrl(ownerSlug, assetKey, version),
             fileName: check.safeName,
             mimeType: check.mimeType,
@@ -301,6 +308,55 @@ export class CustomizationService {
     }
 
     return { errors, photos, portrait, music };
+  }
+
+  _prevalidateMediaPayload(payload = {}) {
+    const errors = [];
+    const incomingPhotos = Array.isArray(payload.photos) ? payload.photos : [];
+    for (const item of incomingPhotos) {
+      if (!item || typeof item !== "object") continue;
+      const slotIndex = Number(item.slotIndex);
+      if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= PHOTO_SLOT_COUNT) {
+        errors.push(`Invalid photo slot index: ${item.slotIndex}`);
+        continue;
+      }
+      if (item.action === "remove" || item.remove === true) continue;
+      const rawBytes = item.bytes ?? item.data;
+      if (rawBytes) {
+        const decoded = decodeBase64Payload(rawBytes, item.mimeType);
+        const check = validatePhotoInput({
+          fileName: item.fileName || `photo-${slotIndex + 1}.jpg`,
+          mimeType: decoded.mimeType,
+          bytes: decoded.bytes,
+        });
+        if (!check.valid) errors.push(`Photo Slot ${slotIndex + 1}: ${check.error}`);
+      }
+    }
+    if (payload.portrait && !(payload.portrait.action === "remove" || payload.portrait.remove === true)) {
+      const rawBytes = payload.portrait.bytes ?? payload.portrait.data;
+      if (rawBytes) {
+        const decoded = decodeBase64Payload(rawBytes, payload.portrait.mimeType);
+        const check = validatePhotoInput({
+          fileName: payload.portrait.fileName || "portrait.jpg",
+          mimeType: decoded.mimeType,
+          bytes: decoded.bytes,
+        });
+        if (!check.valid) errors.push(`Personal Portrait: ${check.error}`);
+      }
+    }
+    if (payload.music && !(payload.music.action === "remove" || payload.music.remove === true)) {
+      const rawBytes = payload.music.bytes ?? payload.music.data;
+      if (rawBytes) {
+        const decoded = decodeBase64Payload(rawBytes, payload.music.mimeType);
+        const check = validateAudioInput({
+          fileName: payload.music.fileName || "bgm.mp3",
+          mimeType: decoded.mimeType,
+          bytes: decoded.bytes,
+        });
+        if (!check.valid) errors.push(`Background Music: ${check.error}`);
+      }
+    }
+    return errors;
   }
 
   async _makeUniqueSlug(personName) {
@@ -317,6 +373,11 @@ export class CustomizationService {
     const textCheck = validateCustomizationFields(payload);
     if (!textCheck.valid) {
       return { ok: false, status: 400, errors: textCheck.errors };
+    }
+
+    const preMediaErrors = this._prevalidateMediaPayload(payload);
+    if (preMediaErrors.length > 0) {
+      return { ok: false, status: 400, errors: preMediaErrors };
     }
 
     const websiteId = generateWebsiteId();
@@ -343,16 +404,28 @@ export class CustomizationService {
       updatedAt: now,
     };
 
-    const mediaResult = await this._applyMediaUpdates(draftRecord, payload);
-    if (mediaResult.errors.length > 0) {
-      return { ok: false, status: 400, errors: mediaResult.errors };
+    let saved = await this.repo.createCustomerRecord(draftRecord);
+    const hasInitialMedia =
+      (Array.isArray(payload.photos) && payload.photos.some((p) => p && (p.data || p.bytes))) ||
+      Boolean(payload.portrait?.data || payload.portrait?.bytes) ||
+      Boolean(payload.music?.data || payload.music?.bytes);
+
+    if (hasInitialMedia) {
+      const mediaResult = await this._applyMediaUpdates(saved, payload, saved.publicSlug);
+      if (mediaResult.errors.length > 0) {
+        return { ok: false, status: 400, errors: mediaResult.errors };
+      }
+      saved = await this.repo.updateCustomerRecord(
+        saved.id ?? saved.websiteId,
+        (prev) => ({
+          ...prev,
+          photos: mediaResult.photos,
+          portrait: mediaResult.portrait,
+          music: mediaResult.music,
+        }),
+        { currentRecord: saved, editTokenHash: saved.editTokenHash }
+      );
     }
-
-    draftRecord.photos = mediaResult.photos;
-    draftRecord.portrait = mediaResult.portrait;
-    draftRecord.music = mediaResult.music;
-
-    const saved = await this.repo.createCustomerRecord(draftRecord);
     const publicData = buildPublicProjection(saved, baseUrl);
     const origin = baseUrl ? baseUrl.replace(/\/$/, "") : "";
 
@@ -422,12 +495,15 @@ export class CustomizationService {
             await this.repo.saveCustomerMedia({
               slug: nextSlug,
               websiteId: rec.websiteId,
+              editTokenHash: rec.editTokenHash,
               assetKey: p.assetKey,
               bytes: oldMedia.bytes,
               mimeType: p.mimeType || oldMedia.mimeType,
               fileName: p.fileName || p.assetKey,
             });
-            await this.repo.deleteCustomerMedia(rec.publicSlug, p.assetKey);
+            await this.repo.deleteCustomerMedia(rec.publicSlug, p.assetKey, {
+              editTokenHash: rec.editTokenHash,
+            });
             p.url = buildMediaUrl(nextSlug, p.assetKey, version);
           }
         }
@@ -438,12 +514,15 @@ export class CustomizationService {
           await this.repo.saveCustomerMedia({
             slug: nextSlug,
             websiteId: rec.websiteId,
+            editTokenHash: rec.editTokenHash,
             assetKey: mediaResult.portrait.assetKey,
             bytes: oldPortrait.bytes,
             mimeType: mediaResult.portrait.mimeType || oldPortrait.mimeType,
             fileName: mediaResult.portrait.fileName || "portrait",
           });
-          await this.repo.deleteCustomerMedia(rec.publicSlug, mediaResult.portrait.assetKey);
+          await this.repo.deleteCustomerMedia(rec.publicSlug, mediaResult.portrait.assetKey, {
+            editTokenHash: rec.editTokenHash,
+          });
           mediaResult.portrait.url = buildMediaUrl(nextSlug, mediaResult.portrait.assetKey, version);
         }
       }
@@ -453,31 +532,38 @@ export class CustomizationService {
           await this.repo.saveCustomerMedia({
             slug: nextSlug,
             websiteId: rec.websiteId,
+            editTokenHash: rec.editTokenHash,
             assetKey: mediaResult.music.assetKey,
             bytes: oldMusic.bytes,
             mimeType: mediaResult.music.mimeType || oldMusic.mimeType,
             fileName: mediaResult.music.fileName || "music",
           });
-          await this.repo.deleteCustomerMedia(rec.publicSlug, mediaResult.music.assetKey);
+          await this.repo.deleteCustomerMedia(rec.publicSlug, mediaResult.music.assetKey, {
+            editTokenHash: rec.editTokenHash,
+          });
           mediaResult.music.url = buildMediaUrl(nextSlug, mediaResult.music.assetKey, version);
         }
       }
     }
 
-    const updated = await this.repo.updateCustomerRecord(rec.id ?? rec.websiteId, (prev) => ({
-      ...prev,
-      schemaVersion: 4,
-      publicSlug: nextSlug,
-      personName: textCheck.cleaned.personName,
-      partnerName: textCheck.cleaned.partnerName,
-      personalDetails: textCheck.cleaned.personalDetails,
-      cards: textCheck.cleaned.cards,
-      cardTheme: textCheck.cleaned.cardTheme,
-      proposal: textCheck.cleaned.proposal,
-      photos: mediaResult.photos,
-      portrait: mediaResult.portrait,
-      music: mediaResult.music,
-    }));
+    const updated = await this.repo.updateCustomerRecord(
+      rec.id ?? rec.websiteId,
+      (prev) => ({
+        ...prev,
+        schemaVersion: 4,
+        publicSlug: nextSlug,
+        personName: textCheck.cleaned.personName,
+        partnerName: textCheck.cleaned.partnerName,
+        personalDetails: textCheck.cleaned.personalDetails,
+        cards: textCheck.cleaned.cards,
+        cardTheme: textCheck.cleaned.cardTheme,
+        proposal: textCheck.cleaned.proposal,
+        photos: mediaResult.photos,
+        portrait: mediaResult.portrait,
+        music: mediaResult.music,
+      }),
+      { currentRecord: rec, editTokenHash: rec.editTokenHash }
+    );
 
     const editable = buildEditableProjection(updated, baseUrl);
     return {

@@ -1,56 +1,80 @@
 /**
- * SERVER-SIDE ONLY SUPABASE REPOSITORY (Postgres `birthday_sites` + Storage)
+ * SUPABASE REPOSITORY (Postgres `birthday_sites` + Storage `birthday-media`)
  * ---------------------------------------------------------------------------
- * Uses `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` exclusively in server-side
- * API handlers (`serve.mjs` / `api/*.js`). Never import in browser scripts.
+ * Uses ONLY `SUPABASE_URL` and `SUPABASE_ANON_KEY` via `@supabase/supabase-js`.
+ * Zero elevated server keys are required or stored.
+ * All mutations and private Storage writes are protected by Postgres RLS,
+ * SECURITY DEFINER RPC functions, and per-customer `x-edit-token-hash` verification.
  *
- * Table: `birthday_sites`
- * Columns: `id, slug, edit_token_hash, customer_config, created_at, updated_at`
- * Storage: Private bucket (`birthday-media` by default), paths isolated by `<slug>/<assetKey>`.
+ * Table: `birthday_sites` (`id, slug, edit_token_hash, customer_config, created_at, updated_at`)
+ * Storage paths: `{slug}/photos/...`, `{slug}/portrait/...`, `{slug}/audio/...`
  */
+import { createClient } from "@supabase/supabase-js";
 import { isSafeIdentifier } from "./mediaValidation.js";
-import { hashSecretToken, timingSafeHashMatch } from "./customerRepository.js";
+import { hashSecretToken } from "./customerRepository.js";
 
 export const DEFAULT_SUPABASE_BUCKET = "birthday-media";
 
 export function isSupabaseConfigured(env = process.env) {
   return Boolean(
     env?.SUPABASE_URL &&
-      String(env.SUPABASE_URL).startsWith("http") &&
-      env?.SUPABASE_SERVICE_ROLE_KEY &&
-      String(env.SUPABASE_SERVICE_ROLE_KEY).length > 20
+      String(env.SUPABASE_URL).trim().startsWith("http") &&
+      env?.SUPABASE_ANON_KEY &&
+      String(env.SUPABASE_ANON_KEY).trim().length > 20
   );
+}
+
+export function buildStorageObjectPath(slug, assetKey) {
+  if (!isSafeIdentifier(slug) || !isSafeIdentifier(assetKey)) {
+    throw new Error("Unsafe storage identifier rejected.");
+  }
+  if (/^photo-\d{2}$/.test(assetKey)) {
+    return `${slug}/photos/${assetKey}`;
+  }
+  if (assetKey === "portrait-artwork") {
+    return `${slug}/portrait/${assetKey}`;
+  }
+  if (assetKey === "background-music") {
+    return `${slug}/audio/${assetKey}`;
+  }
+  return `${slug}/media/${assetKey}`;
 }
 
 export class SupabaseCustomerRepository {
   constructor({
     supabaseUrl = process.env.SUPABASE_URL,
-    serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY,
-    bucketName = process.env.SUPABASE_STORAGE_BUCKET || DEFAULT_SUPABASE_BUCKET,
+    anonKey = process.env.SUPABASE_ANON_KEY,
+    bucketName = DEFAULT_SUPABASE_BUCKET,
     tableName = "birthday_sites",
     fetchImpl = globalThis.fetch,
   } = {}) {
-    if (!supabaseUrl || !serviceRoleKey) {
-      throw new Error("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured on the server.");
+    if (!supabaseUrl || !anonKey) {
+      throw new Error("SUPABASE_URL and SUPABASE_ANON_KEY must be configured.");
     }
     this.isDevMockStorage = false;
     this.baseUrl = String(supabaseUrl).trim().replace(/\/+$/, "");
-    this.serviceRoleKey = String(serviceRoleKey).trim();
+    this.anonKey = String(anonKey).trim();
     this.bucketName = String(bucketName || DEFAULT_SUPABASE_BUCKET).trim();
     this.tableName = tableName;
-    this.fetch = fetchImpl.bind(globalThis);
-    this._bucketVerified = false;
+    this.fetch = typeof fetchImpl === "function" ? fetchImpl.bind(globalThis) : undefined;
+    this.client = this._makeClient();
   }
 
-  _headers(extra = {}) {
-    return {
-      apikey: this.serviceRoleKey,
-      Authorization: `Bearer ${this.serviceRoleKey}`,
-      ...extra,
-    };
+  _makeClient(extraHeaders = {}) {
+    return createClient(this.baseUrl, this.anonKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+      global: {
+        ...(this.fetch ? { fetch: this.fetch } : {}),
+        headers: extraHeaders,
+      },
+    });
   }
 
-  _rowToRecord(row) {
+  _rowToRecord(row, knownTokenHash = null) {
     if (!row) return null;
     const cfg = row.customer_config || {};
     return {
@@ -58,7 +82,7 @@ export class SupabaseCustomerRepository {
       id: row.id,
       websiteId: cfg.websiteId || row.id,
       publicSlug: row.slug,
-      editTokenHash: row.edit_token_hash,
+      editTokenHash: knownTokenHash || null,
       createdAt: row.created_at || cfg.createdAt,
       updatedAt: row.updated_at || cfg.updatedAt,
     };
@@ -69,173 +93,153 @@ export class SupabaseCustomerRepository {
     return safeConfig;
   }
 
-  async _ensureStorageBucket() {
-    if (this._bucketVerified) return;
-    const checkRes = await this.fetch(`${this.baseUrl}/storage/v1/bucket/${encodeURIComponent(this.bucketName)}`, {
-      method: "GET",
-      headers: this._headers(),
+  _createDiagnosticError(stage, error, context = {}) {
+    const code = error?.code || null;
+    const status = Number(error?.statusCode || error?.status) || 500;
+    const rawMsg = String(error?.message || "Unknown Supabase error");
+    console.error(`[supabase:${stage}]`, {
+      code,
+      status,
+      slug: context.slug || null,
+      assetKey: context.assetKey || null,
+      message: rawMsg,
     });
-    if (checkRes.ok) {
-      this._bucketVerified = true;
-      return;
+    let publicMessage = `${stage}: ${rawMsg}`;
+    if (code === "PGRST202") {
+      publicMessage = `${stage}: Supabase SQL functions are not installed yet (${rawMsg}). Run supabase-setup.sql in Supabase SQL Editor.`;
     }
-    const createRes = await this.fetch(`${this.baseUrl}/storage/v1/bucket`, {
-      method: "POST",
-      headers: this._headers({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        id: this.bucketName,
-        name: this.bucketName,
-        public: false,
-      }),
-    });
-    if (!createRes.ok && createRes.status !== 409) {
-      const msg = await createRes.text().catch(() => "");
-      throw new Error(`Supabase Storage bucket initialization failed (${createRes.status}): ${msg}`);
-    }
-    this._bucketVerified = true;
+    const err = new Error(publicMessage);
+    err.code = code;
+    err.statusCode = status >= 400 && status < 600 ? status : 500;
+    err.publicMessage = publicMessage;
+    return err;
   }
 
   async createCustomerRecord(record) {
-    const payload = {
-      slug: record.publicSlug,
-      edit_token_hash: record.editTokenHash,
-      customer_config: this._recordToConfig(record),
-      created_at: record.createdAt || new Date().toISOString(),
-      updated_at: record.updatedAt || new Date().toISOString(),
-    };
-
-    const res = await this.fetch(`${this.baseUrl}/rest/v1/${this.tableName}`, {
-      method: "POST",
-      headers: this._headers({
-        "Content-Type": "application/json",
-        Prefer: "return=representation",
-      }),
-      body: JSON.stringify(payload),
+    const { data, error } = await this.client.rpc("create_birthday_site", {
+      p_slug: record.publicSlug,
+      p_edit_token_hash: record.editTokenHash,
+      p_customer_config: this._recordToConfig(record),
     });
 
-    if (!res.ok) {
-      const detail = await res.text().catch(() => "");
-      throw new Error(`Supabase insert failed (${res.status}): ${detail}`);
+    if (error) {
+      throw this._createDiagnosticError("Supabase insert failed", error, { slug: record.publicSlug });
     }
-    const rows = await res.json();
-    return this._rowToRecord(Array.isArray(rows) ? rows[0] : rows);
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row) {
+      throw this._createDiagnosticError("Supabase insert returned no record", { message: "Empty RPC response" }, { slug: record.publicSlug });
+    }
+    return this._rowToRecord(row, record.editTokenHash);
   }
 
   async findRecordByPublicSlugOrId(slugOrId) {
     const key = String(slugOrId || "").trim();
     if (!isSafeIdentifier(key)) return null;
 
-    // Never request `edit_token_hash` on public lookups
-    const queryUrl = `${this.baseUrl}/rest/v1/${this.tableName}?slug=eq.${encodeURIComponent(
-      key
-    )}&select=id,slug,customer_config,created_at,updated_at&limit=1`;
-    const res = await this.fetch(queryUrl, {
-      method: "GET",
-      headers: this._headers(),
+    const { data, error } = await this.client.rpc("get_public_birthday_site", {
+      p_slug: key,
     });
-    if (!res.ok) return null;
-    const rows = await res.json();
-    if (Array.isArray(rows) && rows.length > 0) {
-      return this._rowToRecord(rows[0]);
+    if (error) {
+      throw this._createDiagnosticError("Supabase public lookup failed", error, { slug: key });
     }
-    return null;
+    if (!data) return null;
+    const row = Array.isArray(data) ? data[0] : data;
+    return this._rowToRecord(row, null);
   }
 
   async findRecordBySecretToken(rawToken, expectedSlug = null) {
-    if (typeof rawToken !== "string" || rawToken.length < 16) return null;
-    const candidateHash = hashSecretToken(rawToken);
+    const cleanToken = typeof rawToken === "string" ? rawToken.trim() : "";
+    if (!cleanToken || cleanToken.length < 16) return null;
+    if (expectedSlug && cleanToken === String(expectedSlug).trim()) return null;
 
-    let url = `${this.baseUrl}/rest/v1/${this.tableName}?edit_token_hash=eq.${encodeURIComponent(
-      candidateHash
-    )}&select=id,slug,edit_token_hash,customer_config,created_at,updated_at&limit=1`;
-    if (expectedSlug && isSafeIdentifier(expectedSlug)) {
-      url += `&slug=eq.${encodeURIComponent(expectedSlug)}`;
-    }
+    const candidateHash = hashSecretToken(cleanToken);
+    const slugFilter = expectedSlug && isSafeIdentifier(expectedSlug) ? expectedSlug : null;
 
-    const res = await this.fetch(url, {
-      method: "GET",
-      headers: this._headers(),
+    const { data, error } = await this.client.rpc("verify_birthday_site_edit", {
+      p_token_hash: candidateHash,
+      p_slug: slugFilter,
     });
-    if (!res.ok) return null;
-    const rows = await res.json();
-    if (!Array.isArray(rows) || rows.length === 0) return null;
-    const row = rows[0];
-
-    // Defense in depth: constant-time verification of hash & optional slug match
-    if (!timingSafeHashMatch(candidateHash, row.edit_token_hash)) {
-      return null;
+    if (error) {
+      throw this._createDiagnosticError("Supabase edit verification failed", error, { slug: slugFilter });
     }
-    if (expectedSlug && row.slug !== expectedSlug) {
-      return null;
+    if (typeof data === "boolean") {
+      throw this._createDiagnosticError(
+        "Supabase edit verification schema mismatch",
+        {
+          code: "SCHEMA_MISMATCH",
+          statusCode: 500,
+          message:
+            "verify_birthday_site_edit returned a boolean instead of the customer row. Re-run supabase-setup.sql in Supabase SQL Editor.",
+        },
+        { slug: slugFilter }
+      );
     }
-    return this._rowToRecord(row);
+    if (!data) return null;
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || typeof row !== "object") return null;
+    if (expectedSlug && row.slug !== expectedSlug) return null;
+    return this._rowToRecord(row, candidateHash);
   }
 
-  async updateCustomerRecord(websiteIdOrId, updaterFn) {
-    // Look up current row by id (UUID or integer primary key) OR slug using service role
-    const byId = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d+)$/i.test(String(websiteIdOrId));
-    const filterCol = byId ? "id" : "slug";
-    const getUrl = `${this.baseUrl}/rest/v1/${this.tableName}?${filterCol}=eq.${encodeURIComponent(
-      websiteIdOrId
-    )}&select=*&limit=1`;
+  async updateCustomerRecord(websiteIdOrId, updaterFn, { currentRecord = null, editTokenHash = null } = {}) {
+    const tokenHash = editTokenHash || currentRecord?.editTokenHash || null;
+    if (!tokenHash) {
+      throw new Error("Unauthorized update: missing secret edit token hash.");
+    }
 
-    const existingRes = await this.fetch(getUrl, { method: "GET", headers: this._headers() });
-    if (!existingRes.ok) return null;
-    const existingRows = await existingRes.json();
-    if (!Array.isArray(existingRows) || existingRows.length === 0) return null;
+    let existingRec = currentRecord;
+    if (!existingRec) {
+      const { data: verified, error: verifyErr } = await this.client.rpc("verify_birthday_site_edit", {
+        p_token_hash: tokenHash,
+        p_slug: null,
+      });
+      if (verifyErr) return null;
+      const row = Array.isArray(verified) ? verified[0] : verified;
+      if (!row || (String(row.id) !== String(websiteIdOrId) && String(row.slug) !== String(websiteIdOrId))) {
+        return null;
+      }
+      existingRec = this._rowToRecord(row, tokenHash);
+    }
 
-    const existingRec = this._rowToRecord(existingRows[0]);
     const nextRec = updaterFn(structuredClone(existingRec));
-    const now = new Date().toISOString();
-    nextRec.updatedAt = now;
-
-    const patchUrl = `${this.baseUrl}/rest/v1/${this.tableName}?id=eq.${encodeURIComponent(
-      existingRec.id
-    )}&edit_token_hash=eq.${encodeURIComponent(existingRec.editTokenHash)}`;
-
-    const patchRes = await this.fetch(patchUrl, {
-      method: "PATCH",
-      headers: this._headers({
-        "Content-Type": "application/json",
-        Prefer: "return=representation",
-      }),
-      body: JSON.stringify({
-        slug: nextRec.publicSlug,
-        customer_config: this._recordToConfig(nextRec),
-        updated_at: now,
-      }),
+    const { data, error } = await this.client.rpc("update_birthday_site", {
+      p_id: existingRec.id,
+      p_token_hash: tokenHash,
+      p_new_slug: nextRec.publicSlug,
+      p_customer_config: this._recordToConfig(nextRec),
     });
 
-    if (!patchRes.ok) {
-      const msg = await patchRes.text().catch(() => "");
-      throw new Error(`Supabase update failed (${patchRes.status}): ${msg}`);
+    if (error) {
+      throw this._createDiagnosticError("Supabase update failed", error, { slug: nextRec.publicSlug });
     }
-    const updatedRows = await patchRes.json();
-    return this._rowToRecord(Array.isArray(updatedRows) ? updatedRows[0] : updatedRows);
+    const updatedRow = Array.isArray(data) ? data[0] : data;
+    if (!updatedRow) {
+      throw this._createDiagnosticError(
+        "Supabase update rejected",
+        { message: "Row update denied or secret token mismatch", statusCode: 401 },
+        { slug: nextRec.publicSlug }
+      );
+    }
+    return this._rowToRecord(updatedRow, tokenHash);
   }
 
-  async saveCustomerMedia({ slug, assetKey, bytes, mimeType, fileName }) {
+  async saveCustomerMedia({ slug, assetKey, bytes, mimeType, fileName, editTokenHash = null }) {
     if (!isSafeIdentifier(slug) || !isSafeIdentifier(assetKey)) {
       throw new Error("Unsafe storage identifier rejected.");
     }
-    await this._ensureStorageBucket();
+    if (!editTokenHash) {
+      throw new Error("Unauthorized media upload: editTokenHash required.");
+    }
     const buf = Buffer.isBuffer(bytes) ? Buffer.from(bytes) : Buffer.from(bytes);
-    const objectPath = `${slug}/${assetKey}`;
+    const objectPath = buildStorageObjectPath(slug, assetKey);
+    const scopedClient = this._makeClient({ "x-edit-token-hash": editTokenHash });
 
-    const res = await this.fetch(
-      `${this.baseUrl}/storage/v1/object/${encodeURIComponent(this.bucketName)}/${objectPath}`,
-      {
-        method: "POST",
-        headers: this._headers({
-          "Content-Type": mimeType || "application/octet-stream",
-          "x-upsert": "true",
-        }),
-        body: buf,
-      }
-    );
-    if (!res.ok) {
-      const msg = await res.text().catch(() => "");
-      throw new Error(`Supabase Storage upload failed (${res.status}): ${msg}`);
+    const { error } = await scopedClient.storage.from(this.bucketName).upload(objectPath, buf, {
+      contentType: mimeType || "application/octet-stream",
+      upsert: true,
+    });
+    if (error) {
+      throw this._createDiagnosticError("Supabase Storage upload failed", error, { slug, assetKey });
     }
 
     return {
@@ -251,40 +255,32 @@ export class SupabaseCustomerRepository {
 
   async readCustomerMedia(slug, assetKey) {
     if (!isSafeIdentifier(slug) || !isSafeIdentifier(assetKey)) return null;
-    await this._ensureStorageBucket();
-    const objectPath = `${slug}/${assetKey}`;
+    const primaryPath = buildStorageObjectPath(slug, assetKey);
+    const pathsToTry = [primaryPath, `${slug}/${assetKey}`];
 
-    const res = await this.fetch(
-      `${this.baseUrl}/storage/v1/object/authenticated/${encodeURIComponent(this.bucketName)}/${objectPath}`,
-      {
-        method: "GET",
-        headers: this._headers(),
+    for (const objectPath of pathsToTry) {
+      const { data, error } = await this.client.storage.from(this.bucketName).download(objectPath);
+      if (!error && data) {
+        const arrayBuf = await data.arrayBuffer();
+        return {
+          slug,
+          assetKey,
+          mimeType: data.type || "application/octet-stream",
+          bytes: Buffer.from(arrayBuf),
+        };
       }
-    );
-    if (!res.ok) return null;
-    const arrayBuf = await res.arrayBuffer();
-    const contentType = res.headers.get("content-type") || "application/octet-stream";
-    return {
-      slug,
-      assetKey,
-      mimeType: contentType,
-      bytes: Buffer.from(arrayBuf),
-    };
+    }
+    return null;
   }
 
-  async deleteCustomerMedia(slug, assetKey) {
+  async deleteCustomerMedia(slug, assetKey, { editTokenHash = null } = {}) {
     if (!isSafeIdentifier(slug) || !isSafeIdentifier(assetKey)) return false;
-    await this._ensureStorageBucket();
-    const objectPath = `${slug}/${assetKey}`;
+    const primaryPath = buildStorageObjectPath(slug, assetKey);
+    const scopedClient = editTokenHash ? this._makeClient({ "x-edit-token-hash": editTokenHash }) : this.client;
 
-    const res = await this.fetch(
-      `${this.baseUrl}/storage/v1/object/${encodeURIComponent(this.bucketName)}`,
-      {
-        method: "DELETE",
-        headers: this._headers({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ prefixes: [objectPath] }),
-      }
-    );
-    return res.ok;
+    const { error } = await scopedClient.storage
+      .from(this.bucketName)
+      .remove([primaryPath, `${slug}/${assetKey}`]);
+    return !error;
   }
 }

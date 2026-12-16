@@ -8,6 +8,14 @@ import {
   sendBinaryWithRange,
   sendJson,
 } from "./repositoryFactory.js";
+import { getSaasService } from "./saasFactory.js";
+import {
+  buildAdminSessionCookies,
+  buildCustomerSessionCookies,
+  extractCustomerSessionToken,
+  resolveProductionBaseUrl,
+} from "./saasService.js";
+import { checkRateLimit, getClientIp } from "./repositoryFactory.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, process.env.SERVE_DIR || ".");
@@ -38,8 +46,14 @@ const MIME_TYPES = {
 };
 
 export const defaultCustomizationService = getCustomizationService({ rootDir: ROOT_DIR });
+export const defaultSaasService = getSaasService({ rootDir: ROOT_DIR });
 
-export function createRequestHandler(service = defaultCustomizationService) {
+export function createRequestHandler(
+  service = defaultCustomizationService,
+  { saasService = null } = {}
+) {
+  const activeSaas =
+    saasService || (service === defaultCustomizationService ? defaultSaasService : null);
   return async function handleApiOrStaticRequest(req, res) {
     try {
       const method = (req.method || "GET").toUpperCase();
@@ -48,7 +62,234 @@ export function createRequestHandler(service = defaultCustomizationService) {
       const reqUrl = new URL(req.url || "/", baseUrl);
       let relPath = decodeURIComponent(reqUrl.pathname);
 
-      // ── Multi-Customer API Routes ─────────────────────────────────────────
+      // ── SaaS Admin License Console API ─────────────────────────────────────
+      if (relPath === "/api/admin/licenses" || relPath === "/api/admin-licenses") {
+        if (!activeSaas) return sendJson(res, 503, { ok: false, errors: ["SaaS service unavailable."] });
+        const saasBaseUrl = resolveProductionBaseUrl(req);
+        const action = (reqUrl.searchParams.get("action") || "").toLowerCase();
+        if (method === "GET") {
+          if (!activeSaas.verifyAdminRequest(req)) {
+            return sendJson(res, 200, { ok: true, authenticated: false });
+          }
+          const licenses = await activeSaas.adminListLicenses({ baseUrl: saasBaseUrl });
+          return sendJson(res, 200, { ok: true, authenticated: true, licenses });
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req).catch(() => ({}));
+          if (action === "login") {
+            const rl = checkRateLimit(`admin-login:${getClientIp(req)}`, { maxRequests: 12, windowMs: 300_000 });
+            if (!rl.allowed) {
+              return sendJson(res, 429, {
+                ok: false,
+                errors: [`Too many admin login attempts. Wait ${rl.retryAfterSec}s before retrying.`],
+              });
+            }
+            const check = activeSaas.verifyAdminPasscode(body.secret ?? body.passcode ?? "");
+            if (!check.configured) {
+              return sendJson(res, 503, {
+                ok: false,
+                errors: ["ADMIN_ACCESS_SECRET is not configured."],
+              });
+            }
+            if (!check.ok) {
+              return sendJson(res, 401, { ok: false, errors: ["Invalid administrator passcode."] });
+            }
+            const token = activeSaas.signAdminSession();
+            let licenses = [];
+            let dbWarning = null;
+            try {
+              licenses = await activeSaas.adminListLicenses({ baseUrl: saasBaseUrl });
+            } catch (dbErr) {
+              dbWarning = dbErr?.publicMessage || dbErr?.message || "Database error loading licenses.";
+            }
+            return sendJson(
+              res,
+              200,
+              { ok: true, authenticated: true, licenses, dbWarning },
+              { "Set-Cookie": buildAdminSessionCookies({ req, token }) }
+            );
+          }
+          if (action === "logout") {
+            return sendJson(
+              res,
+              200,
+              { ok: true, authenticated: false },
+              { "Set-Cookie": buildAdminSessionCookies({ req, clear: true }) }
+            );
+          }
+          if (!activeSaas.verifyAdminRequest(req)) {
+            return sendJson(res, 401, { ok: false, errors: ["Administrator authentication required."] });
+          }
+          if (action === "reissue") {
+            const reissued = await activeSaas.adminReissueAccessCode({
+              licenseId: body.licenseId,
+              baseUrl: saasBaseUrl,
+            });
+            return sendJson(res, reissued.status || (reissued.ok ? 200 : 400), reissued);
+          }
+          const created = await activeSaas.adminCreateLicense({
+            customerName: body.customerName ?? body.customerLabel ?? "",
+            maxGenerations: body.maxGenerations,
+            clientRequestId: body.clientRequestId || "",
+            baseUrl: saasBaseUrl,
+          });
+          return sendJson(res, created.status || (created.ok ? 201 : 400), created);
+        }
+        if (method === "PATCH" || method === "PUT") {
+          if (!activeSaas.verifyAdminRequest(req)) {
+            return sendJson(res, 401, { ok: false, errors: ["Administrator authentication required."] });
+          }
+          const body = await readJsonBody(req).catch(() => ({}));
+          if (String(body.action || "").toLowerCase() === "reissue") {
+            const reissued = await activeSaas.adminReissueAccessCode({
+              licenseId: body.licenseId,
+              baseUrl: saasBaseUrl,
+            });
+            return sendJson(res, reissued.status || (reissued.ok ? 200 : 400), reissued);
+          }
+          const updated = await activeSaas.adminSetLicenseStatus({
+            licenseId: body.licenseId,
+            activationStatus: body.activationStatus,
+          });
+          return sendJson(res, updated.status || (updated.ok ? 200 : 400), updated);
+        }
+        return sendJson(res, 405, { ok: false, errors: ["Method not allowed."] });
+      }
+
+      // ── SaaS Customer License Activation & Session Validation API ──────────
+      if (relPath.startsWith("/api/license/") || relPath === "/api/license-session") {
+        if (!activeSaas) return sendJson(res, 503, { ok: false, errors: ["SaaS service unavailable."] });
+        const action =
+          relPath === "/api/license-session"
+            ? (reqUrl.searchParams.get("action") || "session").toLowerCase()
+            : relPath.slice("/api/license/".length).split("/")[0].toLowerCase();
+
+        if (method === "GET") {
+          const requestedLicenseId = reqUrl.searchParams.get("license") || null;
+          const token = extractCustomerSessionToken(req);
+          const valid = await activeSaas.validateCustomerSession(token);
+          if (!valid || (requestedLicenseId && valid.license.id !== requestedLicenseId)) {
+            const targetLicense = requestedLicenseId
+              ? await activeSaas.lookupLicensePromptInfo(requestedLicenseId).catch(() => null)
+              : null;
+            return sendJson(
+              res,
+              200,
+              { ok: true, authenticated: false, targetLicense },
+              token && !valid ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) } : {}
+            );
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            authenticated: true,
+            license: valid.license,
+            websites: valid.websites,
+            deviceLabel: valid.session?.deviceLabel || "Authorized Browser",
+          });
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req).catch(() => ({}));
+          if (action === "logout") {
+            await activeSaas.logoutCustomerSession(extractCustomerSessionToken(req));
+            return sendJson(
+              res,
+              200,
+              { ok: true, authenticated: false },
+              { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) }
+            );
+          }
+          const rl = checkRateLimit(`license-act:${getClientIp(req)}`, { maxRequests: 15, windowMs: 300_000 });
+          if (!rl.allowed) {
+            return sendJson(res, 429, {
+              ok: false,
+              errors: [`Too many access code attempts. Please wait ${rl.retryAfterSec}s before retrying.`],
+            });
+          }
+          if (action === "recover") {
+            const rec = await activeSaas.recoverSession({
+              licenseId: body.licenseId || null,
+              licenseCode: body.licenseCode,
+              recoveryCode: body.recoveryCode,
+              deviceLabel: body.deviceLabel || "Recovered Browser",
+              userAgent: req.headers?.["user-agent"] || "",
+            });
+            if (!rec.ok) return sendJson(res, rec.status || 401, rec);
+            return sendJson(
+              res,
+              200,
+              {
+                ok: true,
+                authenticated: true,
+                recoveryCode: rec.recoveryCode,
+                license: rec.license,
+                websites: rec.websites,
+              },
+              { "Set-Cookie": buildCustomerSessionCookies({ req, sessionToken: rec.sessionToken }) }
+            );
+          }
+          const act = await activeSaas.activateLicense({
+            licenseId: body.licenseId || null,
+            licenseCode: body.licenseCode,
+            deviceLabel: body.deviceLabel || "Authorized Browser",
+            userAgent: req.headers?.["user-agent"] || "",
+          });
+          if (!act.ok) return sendJson(res, act.status || 401, act);
+          return sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              authenticated: true,
+              recoveryCode: act.recoveryCode,
+              license: act.license,
+              websites: act.websites,
+            },
+            { "Set-Cookie": buildCustomerSessionCookies({ req, sessionToken: act.sessionToken }) }
+          );
+        }
+        return sendJson(res, 405, { ok: false, errors: ["Method not allowed."] });
+      }
+
+      // ── SaaS Atomic Website Generation API ─────────────────────────────────
+      if ((relPath === "/api/websites/generate" || relPath === "/api/generate-website") && method === "POST") {
+        if (!activeSaas) return sendJson(res, 503, { ok: false, errors: ["SaaS service unavailable."] });
+        const token = extractCustomerSessionToken(req);
+        const phase = (reqUrl.searchParams.get("phase") || "single").toLowerCase();
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          return sendJson(res, err.statusCode || 400, {
+            ok: false,
+            errors: [err.statusCode === 413 ? "Uploaded file exceeds server request limit." : "Invalid JSON payload."],
+          });
+        }
+        if (phase === "begin") {
+          const r = await activeSaas.beginChunkedGeneration({ sessionToken: token, payload: body });
+          return sendJson(res, r.status || (r.ok ? 200 : 400), r);
+        }
+        if (phase === "upload") {
+          const r = await activeSaas.uploadChunkedMedia({ sessionToken: token, websiteId: body.websiteId, item: body.item });
+          return sendJson(res, r.status || (r.ok ? 200 : 400), r);
+        }
+        if (phase === "commit") {
+          const r = await activeSaas.commitChunkedGeneration({
+            sessionToken: token,
+            websiteId: body.websiteId,
+            payload: body.payload,
+            uploadedMedia: body.uploadedMedia || [],
+          });
+          return sendJson(res, r.status || (r.ok ? 201 : 400), r);
+        }
+        if (phase === "abort") {
+          const r = await activeSaas.abortChunkedGeneration({ sessionToken: token, websiteId: body.websiteId });
+          return sendJson(res, 200, r);
+        }
+        const gen = await activeSaas.generateWebsite({ sessionToken: token, payload: body });
+        return sendJson(res, gen.status || (gen.ok ? 201 : 400), gen);
+      }
+
+      // ── Multi-Customer Creation API ───────────────────────────────────────
       if (relPath === "/api/customers" && method === "POST") {
         let body;
         try {
@@ -68,6 +309,8 @@ export function createRequestHandler(service = defaultCustomizationService) {
           relPath === "/api/public-site"
             ? reqUrl.searchParams.get("slug") || ""
             : relPath.slice("/api/public/sites/".length).split("/")[0];
+        const saasPub = activeSaas ? await activeSaas.getPublishedSite(slug) : null;
+        if (saasPub) return sendJson(res, 200, saasPub);
         const publicData = await service.getPublicWebsite(slug, { baseUrl: "" });
         if (!publicData) {
           return sendJson(res, 404, { ok: false, errors: ["Customer birthday site not found."] });
@@ -80,9 +323,12 @@ export function createRequestHandler(service = defaultCustomizationService) {
         const expectedSlug = reqUrl.searchParams.get("slug") || null;
 
         if (method === "GET") {
-          const editable = await service.getEditableWebsite(rawToken, { expectedSlug, baseUrl: "" });
+          const editable = await service.getEditableWebsite(rawToken, {
+            expectedSlug,
+            baseUrl: "",
+          });
           if (!editable) {
-            return sendJson(res, 401, { ok: false, errors: ["Invalid or missing secret edit token."] });
+            return sendJson(res, 401, { ok: false, errors: ["Invalid or unauthorized secret edit token."] });
           }
           return sendJson(res, 200, { ok: true, editableData: editable });
         }
@@ -120,14 +366,19 @@ export function createRequestHandler(service = defaultCustomizationService) {
           }
           [slugOrId, assetKey] = parts;
         }
+        const saasMedia = activeSaas ? await activeSaas.getPublishedMediaAsset(slugOrId, assetKey) : null;
+        if (saasMedia) {
+          const mime = String(saasMedia.mimeType || "application/octet-stream");
+          return sendBinaryWithRange(req, res, saasMedia.bytes, mime, mime.startsWith("audio/") || mime.startsWith("video/"));
+        }
         const media = await service.getCustomerMediaAsset(slugOrId, assetKey);
         if (!media) {
           res.writeHead(404);
           res.end("Not Found");
           return;
         }
-        const isAudio = String(media.mimeType || "").startsWith("audio/");
-        return sendBinaryWithRange(req, res, media.bytes, media.mimeType || "application/octet-stream", isAudio);
+        const mime = String(media.mimeType || "application/octet-stream");
+        return sendBinaryWithRange(req, res, media.bytes, mime, mime.startsWith("audio/") || mime.startsWith("video/"));
       }
 
       // ── Friendly Clean Page & Asset Rewrites (Matching vercel.json) ────────
@@ -148,7 +399,13 @@ export function createRequestHandler(service = defaultCustomizationService) {
         relPath = `/${m[1]}`;
       } else if (/^\/edit\/[a-zA-Z0-9_-]{3,80}\/?$/.test(relPath)) {
         relPath = "/index.html";
-      } else if (relPath === "/edit" || relPath === "/studio" || relPath === "/studio.html") {
+      } else if (relPath === "/review") {
+        relPath = "/entry.html";
+      } else if (relPath === "/review/world.html") {
+        relPath = "/world.html";
+      } else if (relPath === "/admin" || relPath === "/admin/") {
+        relPath = "/admin.html";
+      } else if (relPath === "/customer" || relPath === "/customer/" || relPath === "/edit" || relPath === "/studio" || relPath === "/studio.html") {
         relPath = "/index.html";
       }
 
@@ -165,7 +422,18 @@ export function createRequestHandler(service = defaultCustomizationService) {
       const contentType = MIME_TYPES[ext] || "application/octet-stream";
       const supportsRange = ext === ".mp4" || ext === ".mp3" || ext === ".mpeg" || ext === ".wav" || ext === ".ogg";
       sendBinaryWithRange(req, res, data, contentType, supportsRange);
-    } catch {
+    } catch (err) {
+      if ((req.url || "").startsWith("/api/")) {
+        const status = err?.code === "ENOENT" ? 404 : err?.statusCode || 500;
+        if (status >= 500) {
+          console.error("[serve:api]", req.url, err?.message || err);
+        }
+        return sendJson(res, status, {
+          ok: false,
+          code: err?.code === "ENOENT" ? "NOT_FOUND" : err?.code || "API_ERROR",
+          errors: [err?.code === "ENOENT" ? "Not found." : err?.publicMessage || err?.message || "Internal API error."],
+        });
+      }
       res.writeHead(404);
       res.end("Not Found");
     }
@@ -183,5 +451,8 @@ if (isEntryPoint) {
   const server = createStaticServer();
   server.listen(PORT, "127.0.0.1", () => {
     console.log(`Serving Stage 01 & 02 at http://127.0.0.1:${PORT}`);
+    if (!process.env.ADMIN_ACCESS_SECRET && defaultSaasService?.adminSecret) {
+      console.log(`Local Dev Admin Console (/admin) Passcode: ${defaultSaasService.adminSecret}`);
+    }
   });
 }

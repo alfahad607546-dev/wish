@@ -1,14 +1,15 @@
 /**
- * Server-side repository factory, shared API HTTP helpers, and .env loader.
- * Chooses Supabase Postgres + Storage when SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY
- * are present, and falls back to dev-only MockCustomerRepository otherwise.
+ * Server-side repository factory, shared API HTTP helpers, rate limiting, and .env loader.
+ * Chooses Supabase Postgres + Storage when SUPABASE_URL & SUPABASE_ANON_KEY
+ * are present (zero service role key needed), and falls back to dev-only
+ * MockCustomerRepository locally otherwise.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MockCustomerRepository } from "./customerRepository.js";
 import { CustomizationService } from "./customizationService.js";
-import { SupabaseCustomerRepository, isSupabaseConfigured } from "./supabaseRepository.js";
+import { DEFAULT_SUPABASE_BUCKET, SupabaseCustomerRepository, isSupabaseConfigured } from "./supabaseRepository.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const MAX_JSON_BODY_BYTES = 65 * 1024 * 1024;
@@ -42,16 +43,22 @@ export function loadLocalEnvOnce(rootDir = __dirname) {
 
 let cachedService = null;
 
+export function resetCachedServiceForTest() {
+  cachedService = null;
+}
+
 export function isServerlessRuntime(env = process.env) {
   return Boolean(env?.VERCEL || env?.NOW_REGION || env?.AWS_LAMBDA_FUNCTION_NAME);
 }
 
 export function getCustomizationService({ rootDir = __dirname, persistenceDir = null, env = process.env } = {}) {
-  loadLocalEnvOnce(rootDir);
+  if (env === process.env) {
+    loadLocalEnvOnce(rootDir);
+  }
 
   if (!isSupabaseConfigured(env) && isServerlessRuntime(env) && !persistenceDir) {
     const err = new Error(
-      "Database configuration missing on server. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables."
+      "Database configuration missing on server. Configure SUPABASE_URL and SUPABASE_ANON_KEY in Vercel Environment Variables."
     );
     err.statusCode = 503;
     err.publicMessage = err.message;
@@ -63,8 +70,8 @@ export function getCustomizationService({ rootDir = __dirname, persistenceDir = 
   const repository = isSupabaseConfigured(env)
     ? new SupabaseCustomerRepository({
         supabaseUrl: env.SUPABASE_URL,
-        serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY,
-        bucketName: env.SUPABASE_STORAGE_BUCKET || "birthday-media",
+        anonKey: env.SUPABASE_ANON_KEY,
+        bucketName: DEFAULT_SUPABASE_BUCKET,
       })
     : new MockCustomerRepository({
         persistenceDir: persistenceDir || path.join(rootDir, ".mock-db"),
@@ -75,12 +82,50 @@ export function getCustomizationService({ rootDir = __dirname, persistenceDir = 
   return service;
 }
 
-export function sendJson(res, statusCode, payload) {
+const rateBuckets = new Map();
+
+export function getClientIp(req) {
+  const fwd = req?.headers?.["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.trim()) {
+    return fwd.split(",")[0].trim();
+  }
+  const realIp = req?.headers?.["x-real-ip"];
+  if (typeof realIp === "string" && realIp.trim()) {
+    return realIp.trim();
+  }
+  return req?.socket?.remoteAddress || "local";
+}
+
+export function checkRateLimit(bucketKey, { maxRequests = 30, windowMs = 60_000, nowMs = Date.now() } = {}) {
+  const entry = rateBuckets.get(bucketKey);
+  if (!entry || nowMs >= entry.resetAt) {
+    rateBuckets.set(bucketKey, { count: 1, resetAt: nowMs + windowMs });
+    if (rateBuckets.size > 5000) {
+      for (const [k, v] of rateBuckets.entries()) {
+        if (nowMs >= v.resetAt) rateBuckets.delete(k);
+      }
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  entry.count += 1;
+  if (entry.count > maxRequests) {
+    const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - nowMs) / 1000));
+    return { allowed: false, retryAfterSec };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export function clearRateLimitsForTest() {
+  rateBuckets.clear();
+}
+
+export function sendJson(res, statusCode, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "Content-Length": String(Buffer.byteLength(body)),
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -113,6 +158,8 @@ export async function readJsonBody(req) {
 }
 
 export function sendBinaryWithRange(req, res, data, contentType, supportsRange = false) {
+  const isImmutableMedia = supportsRange || /^(image|font|model|audio|video)\//i.test(String(contentType || ""));
+  const cacheHeader = isImmutableMedia ? "public, max-age=31536000, immutable" : "no-cache";
   const rangeHeader = req.headers?.range;
   if (rangeHeader && supportsRange) {
     const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
@@ -125,7 +172,7 @@ export function sendBinaryWithRange(req, res, data, contentType, supportsRange =
           "Accept-Ranges": "bytes",
           "Content-Length": String(end - start + 1),
           "Content-Type": contentType,
-          "Cache-Control": "public, max-age=31536000, immutable",
+          "Cache-Control": cacheHeader,
         });
         res.end(data.subarray(start, end + 1));
         return;
@@ -136,7 +183,7 @@ export function sendBinaryWithRange(req, res, data, contentType, supportsRange =
   res.writeHead(200, {
     "Content-Type": contentType,
     "Content-Length": String(data.length),
-    "Cache-Control": "public, max-age=31536000, immutable",
+    "Cache-Control": cacheHeader,
     ...(supportsRange ? { "Accept-Ranges": "bytes" } : {}),
   });
   res.end(data);

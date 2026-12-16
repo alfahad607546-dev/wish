@@ -10,6 +10,167 @@ import { deriveGlobalCardTheme, normalizeProposalConfig } from "./mediaValidatio
 
 const FLOWER_SLOTS = ["white", "pink", "yellow", "pink-cream", "white-gold"];
 
+export const TEMP_REVIEW_CHANNEL = "olw-temp-review";
+export const TEMP_REVIEW_TEXT_KEY = "olw_temp_review_draft_v1";
+const activeReviewObjectUrls = new Set();
+
+export function isReviewMode(loc = typeof window !== "undefined" ? window.location : null) {
+  if (!loc) return false;
+  const p = String(loc.pathname || "");
+  if (p === "/review" || p === "/review/world.html") return true;
+  try {
+    return new URLSearchParams(loc.search || "").get("review") === "draft";
+  } catch {
+    return false;
+  }
+}
+
+export function cleanupReviewObjectUrls() {
+  if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") {
+    activeReviewObjectUrls.clear();
+    return;
+  }
+  for (const url of activeReviewObjectUrls) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked object URLs
+    }
+  }
+  activeReviewObjectUrls.clear();
+}
+
+export function buildReviewCustomizationFromDraft(packet = {}) {
+  cleanupReviewObjectUrls();
+  const base = packet?.draftConfig ? structuredClone(packet.draftConfig) : {};
+  const createBlobUrl = (blob) => {
+    if (!blob || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
+    const url = URL.createObjectURL(blob);
+    activeReviewObjectUrls.add(url);
+    return url;
+  };
+
+  const photoBlobs = Array.isArray(packet?.photoBlobs) ? packet.photoBlobs : [];
+  if (Array.isArray(base.photos)) {
+    base.photos = base.photos.map((slot, idx) => {
+      const blob = photoBlobs[idx] || null;
+      if (blob) {
+        return {
+          ...slot,
+          url: createBlobUrl(blob),
+          mediaType: slot.mediaType || (String(blob.type || "").startsWith("video/") ? "video" : "image"),
+          mimeType: blob.type || slot.mimeType || null,
+        };
+      }
+      return slot;
+    });
+  }
+
+  if (packet?.portraitBlob) {
+    base.portrait = {
+      ...(base.portrait || {}),
+      url: createBlobUrl(packet.portraitBlob),
+      mimeType: packet.portraitBlob.type || base.portrait?.mimeType || "image/jpeg",
+    };
+  }
+  if (packet?.musicBlob) {
+    base.music = {
+      ...(base.music || {}),
+      url: createBlobUrl(packet.musicBlob),
+      mimeType: packet.musicBlob.type || base.music?.mimeType || "audio/mpeg",
+    };
+  }
+
+  return {
+    ...base,
+    isReviewDraft: true,
+    publicSlug: "review",
+  };
+}
+
+export async function fetchTemporaryReviewSite({ timeoutMs = 450 } = {}) {
+  // 1. Live in-memory channel from open Customer Studio tab (includes File/Blob media via URL.createObjectURL)
+  const fromBridge = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const timer =
+      typeof window !== "undefined" ? window.setTimeout(() => finish(null), timeoutMs) : 0;
+
+    let ch = null;
+    try {
+      if (typeof BroadcastChannel !== "undefined") {
+        ch = new BroadcastChannel(TEMP_REVIEW_CHANNEL);
+        ch.addEventListener("message", (ev) => {
+          if (ev.data?.type === "TEMP_DRAFT_PAYLOAD" && ev.data.packet) {
+            if (timer) window.clearTimeout(timer);
+            try {
+              ch.close();
+            } catch {}
+            finish(buildReviewCustomizationFromDraft(ev.data.packet));
+          }
+        });
+        ch.postMessage({ type: "REQUEST_TEMP_DRAFT" });
+      }
+    } catch {
+      // Fall back to opener/sessionStorage text if BroadcastChannel unavailable
+    }
+
+    try {
+      if (typeof window !== "undefined" && window.opener && !window.opener.closed) {
+        window.addEventListener("message", function onOpenerReply(ev) {
+          if (ev.origin !== window.location.origin) return;
+          if (ev.data?.type === "TEMP_DRAFT_PAYLOAD" && ev.data.packet) {
+            window.removeEventListener("message", onOpenerReply);
+            if (timer) window.clearTimeout(timer);
+            try {
+              ch?.close();
+            } catch {}
+            finish(buildReviewCustomizationFromDraft(ev.data.packet));
+          }
+        });
+        window.opener.postMessage({ type: "REQUEST_TEMP_DRAFT" }, window.location.origin);
+      }
+    } catch {
+      // Ignore cross-window access restrictions
+    }
+  });
+
+  if (fromBridge) return fromBridge;
+
+  // 2. Same-browser ephemeral sessionStorage fallback for text customization when Studio tab was replaced
+  try {
+    const raw = typeof sessionStorage !== "undefined" ? sessionStorage.getItem(TEMP_REVIEW_TEXT_KEY) : null;
+    if (raw) {
+      return buildReviewCustomizationFromDraft({ draftConfig: JSON.parse(raw) });
+    }
+  } catch {
+    // Ignore storage parse failure
+  }
+  return null;
+}
+
+export function subscribeTemporaryReviewUpdates(onUpdate) {
+  if (typeof BroadcastChannel === "undefined" || typeof onUpdate !== "function") return () => {};
+  const ch = new BroadcastChannel(TEMP_REVIEW_CHANNEL);
+  const handler = (ev) => {
+    if (ev.data?.type === "TEMP_DRAFT_PAYLOAD" && ev.data.packet) {
+      onUpdate(buildReviewCustomizationFromDraft(ev.data.packet));
+    }
+  };
+  ch.addEventListener("message", handler);
+  return () => {
+    ch.removeEventListener("message", handler);
+    try {
+      ch.close();
+    } catch {}
+  };
+}
+
 export function extractPublicSiteSlug(loc = typeof window !== "undefined" ? window.location : null) {
   if (!loc) return null;
   try {
@@ -138,10 +299,13 @@ export function buildCustomizedZones(publicData) {
       const slot = customPhotos[flatIdx];
       flatIdx += 1;
       if (!slot) return { ...photo };
+      const isVideo =
+        slot.mediaType === "video" ||
+        String(slot.mimeType || "").toLowerCase().startsWith("video/");
       return {
         ...photo,
         title: slot.title || photo.title,
-        mediaType: slot.url ? "image" : photo.mediaType,
+        mediaType: isVideo ? "video" : slot.url ? "image" : photo.mediaType,
         src: slot.url || null,
         futurePath: slot.url || photo.futurePath,
       };
@@ -201,8 +365,10 @@ export function applyCustomerToWorldDocument(doc, publicData) {
     applyGlobalCardTheme(doc, publicData.cardTheme);
   }
 
-  // 3. Preserve Stage 01 & Replay links scoped cleanly to this customer's public URL
-  const publicSiteHref = `/site/${encodeURIComponent(publicData.publicSlug)}`;
+  // 3. Preserve Stage 01 & Replay links scoped cleanly to review mode or this customer's public URL
+  const publicSiteHref = publicData.isReviewDraft
+    ? "/review"
+    : `/site/${encodeURIComponent(publicData.publicSlug)}`;
   doc.querySelectorAll('a[href="./entry.html"], a[href="./index.html"]').forEach((link) => {
     link.setAttribute("href", publicSiteHref);
   });

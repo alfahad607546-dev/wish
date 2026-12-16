@@ -11,11 +11,12 @@
       try {
         var path = window.location.pathname || "";
         var params = new URLSearchParams(window.location.search || "");
+        var isReview = path === "/review" || path === "/review/world.html" || params.get("review") === "draft";
         var pathMatch = /^\/site\/([a-zA-Z0-9_-]{3,80})(?:\/|$)/.exec(path);
         var qSlug = params.get("site");
-        var slug = (pathMatch && pathMatch[1]) || (qSlug && /^[a-zA-Z0-9_-]{3,80}$/.test(qSlug) ? qSlug : "");
-        var expectedKey = slug || "__demo__";
-        var entryUrl = slug ? "/site/" + encodeURIComponent(slug) : "./entry.html";
+        var slug = !isReview ? ((pathMatch && pathMatch[1]) || (qSlug && /^[a-zA-Z0-9_-]{3,80}$/.test(qSlug) ? qSlug : "")) : "";
+        var expectedKey = isReview ? "__review__" : (slug || "__demo__");
+        var entryUrl = isReview ? "/review" : (slug ? "/site/" + encodeURIComponent(slug) : "./entry.html");
         var key = "love_entry_unlocked_gate";
         var raw = window.sessionStorage.getItem(key);
         window.sessionStorage.removeItem(key);

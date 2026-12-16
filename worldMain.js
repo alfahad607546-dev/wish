@@ -18,8 +18,12 @@ import { HallCelebration3D } from "./HallCelebration3D.js";
 import { FireflySystem } from "./FireflySystem.js";
 import {
   applyCustomerToWorldDocument,
+  cleanupReviewObjectUrls,
   extractPublicSiteSlug,
   fetchPublicCustomerSite,
+  fetchTemporaryReviewSite,
+  isReviewMode,
+  subscribeTemporaryReviewUpdates,
 } from "./publicSiteLoader.js";
 
 export const NEXT_STAGE_TARGET = Object.freeze({ x: 0, z: -36.5 });
@@ -763,6 +767,21 @@ class MemoryWorldExperience {
 if (typeof document !== "undefined") {
   window.addEventListener("DOMContentLoaded", async () => {
     if (window.__ENTRY_GATE_PASSED__ === false) return;
+    if (isReviewMode()) {
+      const reviewCustomization = await fetchTemporaryReviewSite();
+      const experience = new MemoryWorldExperience(reviewCustomization);
+      subscribeTemporaryReviewUpdates((nextDraft) => {
+        applyCustomerToWorldDocument(document, nextDraft);
+        if (nextDraft?.music?.url && experience.audio) {
+          experience.audio.customTrackUrl = nextDraft.music.url;
+          if (experience.audio.audioEl) {
+            experience.audio.audioEl.src = nextDraft.music.url;
+          }
+        }
+      });
+      window.addEventListener("pagehide", cleanupReviewObjectUrls);
+      return;
+    }
     const slug = extractPublicSiteSlug();
     const customization = slug ? await fetchPublicCustomerSite(slug) : null;
     new MemoryWorldExperience(customization);

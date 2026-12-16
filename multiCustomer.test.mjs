@@ -52,10 +52,15 @@ async function callHandler(handler, method, url, body = null, headers = {}) {
   return { statusCode, headers: resHeaders, body: resBody };
 }
 
-test("Customer A and Customer B get completely isolated records, unique URLs, and cryptographic secret tokens", async () => {
+function createTestEnv() {
   const repo = new MockCustomerRepository({ persistenceDir: null });
   const service = new CustomizationService(repo);
   const handler = createRequestHandler(service);
+  return { repo, service, handler };
+}
+
+test("Customer A and Customer B get completely isolated records, unique URLs, and cryptographic secret tokens", async () => {
+  const { handler } = createTestEnv();
 
   const resA = await callHandler(handler, "POST", "/api/customers", {
     personName: "Ananya",
@@ -120,9 +125,7 @@ test("Customer A and Customer B get completely isolated records, unique URLs, an
 });
 
 test("Secret edit token restricts access to owner only and isolates updates between customers", async () => {
-  const repo = new MockCustomerRepository({ persistenceDir: null });
-  const service = new CustomizationService(repo);
-  const handler = createRequestHandler(service);
+  const { handler } = createTestEnv();
 
   const a = JSON.parse(
     (
@@ -150,7 +153,7 @@ test("Secret edit token restricts access to owner only and isolates updates betw
     ).body
   );
 
-  // Customer A cannot access edit state with an invalid/guessed token
+  // Invalid/guessed token cannot access edit state
   const badAuth = await callHandler(handler, "GET", "/api/edit?token=wrong-or-guessed-token");
   assert.equal(badAuth.statusCode, 401);
 
@@ -190,9 +193,7 @@ test("Secret edit token restricts access to owner only and isolates updates betw
 });
 
 test("Uploaded customer photos and audio are served strictly per websiteId with 206 audio support and traversal protection", async () => {
-  const repo = new MockCustomerRepository({ persistenceDir: null });
-  const service = new CustomizationService(repo);
-  const handler = createRequestHandler(service);
+  const { handler } = createTestEnv();
 
   const created = JSON.parse(
     (
@@ -336,11 +337,11 @@ test("SaaS Customization Studio HTML and original pages stay cleanly separated",
   const worldHtml = await fs.readFile(path.join(__dirname, "world.html"), "utf8");
 
   assert.match(studioHtml, /id="create-website-btn"/);
-  assert.match(studioHtml, /CREATE WEBSITE/);
-  assert.match(studioHtml, /Website Created Successfully/);
-  assert.match(studioHtml, /Customer Website Link/);
+  assert.match(studioHtml, /GENERATE WEBSITE/);
+  assert.match(studioHtml, /Website Generated Successfully/);
+  assert.match(studioHtml, /Public Customer Website Link/);
   assert.match(studioHtml, /Secret Edit Link/);
-  assert.match(studioHtml, /Open Website/);
+  assert.match(studioHtml, /Open Public Website/);
 
   // Original birthday website remains clean without SaaS builder controls
   assert.doesNotMatch(entryHtml, /studio\.js/);
@@ -368,9 +369,7 @@ test("Global Card Theme presets and derivation produce readable contrast across 
 });
 
 test("Single global Card Theme saves per customer cleanly and applies across all 3 cards", async () => {
-  const repo = new MockCustomerRepository({ persistenceDir: null });
-  const service = new CustomizationService(repo);
-  const handler = createRequestHandler(service);
+  const { handler } = createTestEnv();
 
   const badThemeRes = await callHandler(handler, "POST", "/api/customers", {
     personName: "Asha",
@@ -475,9 +474,7 @@ test("Stage 03 Final Proposal customization saves per customer, falls back clean
   assert.deepEqual(fallbackProposal, DEFAULT_PROPOSAL_CONFIG);
 
   // 3. Two customers save completely distinct Stage 03 proposal messages and update cleanly via secret edit link
-  const repo = new MockCustomerRepository({ persistenceDir: null });
-  const service = new CustomizationService(repo);
-  const handler = createRequestHandler(service);
+  const { handler } = createTestEnv();
 
   const resA = await callHandler(handler, "POST", "/api/customers", {
     personName: "Elena",
@@ -600,20 +597,23 @@ test("Stage 03 Final Proposal customization saves per customer, falls back clean
   assert.equal(nodes["final-birthday-message"].children[2].textContent, "Second promise line.");
 });
 
-test("Main domain always opens Customization Dashboard while /site/{slug} opens Entry Page and supports full 10-slot media & refresh persistence", async () => {
-  const repo = new MockCustomerRepository({ persistenceDir: null });
-  const service = new CustomizationService(repo);
-  const handler = createRequestHandler(service);
+test("Main domain always opens Customization Dashboard without login while /site/{slug} opens Entry Page and supports full 10-slot media & refresh persistence", async () => {
+  const { handler } = createTestEnv();
 
-  // 1. Main domain '/' and '/studio' serve Customization Studio, never birthday experience
+  // 1. Main domain '/' and '/studio' serve Customer License Gate + Studio, never birthday experience; '/admin' serves Admin Console
   for (const studioRoute of ["/", "/studio", "/studio.html", "/edit/sample-1234"]) {
     const res = await callHandler(handler, "GET", studioRoute);
     assert.equal(res.statusCode, 200, `Expected 200 on ${studioRoute}`);
     const html = Buffer.from(res.body).toString("utf8");
     assert.match(html, /Our Little World Personalization/);
+    assert.match(html, /id="license-gate-panel"/);
+    assert.match(html, /id="studio-workspace"/);
     assert.match(html, /id="create-website-btn"/);
     assert.doesNotMatch(html, /id="heart-button"/);
   }
+  const adminRes = await callHandler(handler, "GET", "/admin");
+  assert.equal(adminRes.statusCode, 200);
+  assert.match(Buffer.from(adminRes.body).toString("utf8"), /License &amp; Generation Studio/);
 
   // 2. Customer website '/site/{slug}' serves Entry Page with glossy red heart & zero studio controls
   const entryRes = await callHandler(handler, "GET", "/site/maya-1234");

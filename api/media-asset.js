@@ -1,4 +1,5 @@
 import { getCustomizationService, sendBinaryWithRange } from "../repositoryFactory.js";
+import { getSaasService } from "../saasFactory.js";
 
 export default async function handler(req, res) {
   if ((req.method || "GET").toUpperCase() !== "GET") {
@@ -12,6 +13,14 @@ export default async function handler(req, res) {
     const slug = url.searchParams.get("slug") || req.query?.slug || parts[2] || "";
     const assetKey = url.searchParams.get("assetKey") || req.query?.assetKey || parts[3] || "";
 
+    const saasService = getSaasService();
+    const saasMedia = await saasService.getPublishedMediaAsset(slug, assetKey);
+    if (saasMedia) {
+      const mime = String(saasMedia.mimeType || "application/octet-stream");
+      const supportsRange = mime.startsWith("audio/") || mime.startsWith("video/");
+      return sendBinaryWithRange(req, res, saasMedia.bytes, mime, supportsRange);
+    }
+
     const service = getCustomizationService();
     const media = await service.getCustomerMediaAsset(slug, assetKey);
     if (!media) {
@@ -19,8 +28,9 @@ export default async function handler(req, res) {
       res.end("Not Found");
       return;
     }
-    const isAudio = String(media.mimeType || "").startsWith("audio/");
-    return sendBinaryWithRange(req, res, media.bytes, media.mimeType || "application/octet-stream", isAudio);
+    const mime = String(media.mimeType || "application/octet-stream");
+    const supportsRange = mime.startsWith("audio/") || mime.startsWith("video/");
+    return sendBinaryWithRange(req, res, media.bytes, mime, supportsRange);
   } catch (err) {
     console.error("Media asset delivery failed:", err);
     res.writeHead(500);

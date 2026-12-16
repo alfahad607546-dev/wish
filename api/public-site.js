@@ -1,4 +1,5 @@
 import { getCustomizationService, sendJson } from "../repositoryFactory.js";
+import { getSaasService } from "../saasFactory.js";
 
 export default async function handler(req, res) {
   if ((req.method || "GET").toUpperCase() !== "GET") {
@@ -12,6 +13,12 @@ export default async function handler(req, res) {
       req.query?.slug ||
       (pathParts[pathParts.length - 1] !== "public-site" ? pathParts[pathParts.length - 1] : "") ||
       "";
+
+    const saasService = getSaasService();
+    const saasData = await saasService.getPublishedSite(slug);
+    if (saasData) {
+      return sendJson(res, 200, saasData);
+    }
 
     const service = getCustomizationService();
     const publicData = await service.getPublicWebsite(slug, { baseUrl: "" });

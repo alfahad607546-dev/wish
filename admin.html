@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#08080b" />
+  <title>Admin Console — Customer License Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./studio.css?v=7" />
+</head>
+
+<body>
+  <header class="studio-topbar">
+    <div class="studio-brand">
+      <span class="brand-emblem" aria-hidden="true">✦</span>
+      <div>
+        <span class="brand-kicker">ADMINISTRATOR CONTROL PANEL</span>
+        <strong class="brand-name">Customer License &amp; Generation Studio</strong>
+      </div>
+    </div>
+
+    <div class="studio-topbar-actions">
+      <span class="mode-pill" id="admin-status-pill">Admin Sign In</span>
+      <button type="button" id="admin-logout-btn" class="btn-ghost-white" hidden>Sign Out</button>
+      <a href="/" class="topbar-link">Customer Portal ↗</a>
+    </div>
+  </header>
+
+  <main class="studio-shell">
+    <!-- Admin Login Gate -->
+    <section class="saas-gate-wrap" id="admin-login-section">
+      <div class="saas-gate-card">
+        <p class="eyebrow-gold">RESTRICTED ADMINISTRATIVE ACCESS</p>
+        <h1>Sign In to License Console</h1>
+        <p class="saas-gate-sub">
+          Enter your server administrator passcode to generate unique customer customization links, access codes,
+          and monitor permanent generation usage.
+        </p>
+
+        <form id="admin-login-form" class="saas-form-stack" novalidate>
+          <label class="field-label">
+            <span>Administrator Passcode <em class="req">*</em></span>
+            <input
+              type="password"
+              id="admin-passcode-input"
+              required
+              autocomplete="current-password"
+              placeholder="Enter ADMIN_ACCESS_SECRET"
+            />
+          </label>
+          <button type="submit" id="admin-login-btn" class="btn-gold btn-gold--lg">
+            Unlock Admin Console
+          </button>
+        </form>
+        <div class="form-error-banner" id="admin-login-error" hidden></div>
+      </div>
+    </section>
+
+    <!-- Admin Dashboard Workspace -->
+    <section class="admin-dashboard-grid" id="admin-workspace" hidden>
+      <!-- 01. Simplified Customer License Generation Form -->
+      <section class="panel-card">
+        <div class="panel-head">
+          <span class="panel-num">01</span>
+          <div>
+            <h2>Generate Customer Link &amp; Access Code</h2>
+            <p class="panel-sub">Issue a unique customization URL and random secret access code for a customer.</p>
+          </div>
+        </div>
+
+        <form id="create-license-form" class="admin-create-form" novalidate>
+          <div class="field-grid-2">
+            <label class="field-label">
+              <span>Customer Name <em class="req">*</em></span>
+              <input
+                type="text"
+                id="lic-customer-name"
+                maxlength="80"
+                required
+                placeholder="e.g., Rahul"
+              />
+            </label>
+            <label class="field-label">
+              <span>Maximum Website Generations <em class="req">*</em></span>
+              <input
+                type="number"
+                id="lic-max-gen"
+                min="1"
+                max="100"
+                required
+                value="3"
+              />
+            </label>
+          </div>
+
+          <div class="btn-row">
+            <button type="submit" id="create-license-btn" class="btn-gold">Generate Customer Link</button>
+          </div>
+        </form>
+
+        <div class="form-error-banner" id="create-license-error" hidden></div>
+
+        <!-- Generated Result Card (Displayed ONLY after confirmed backend database save) -->
+        <div class="issued-result-card" id="newly-issued-banner" hidden>
+          <div class="issued-result-header">
+            <span class="status-badge status-badge--active">SAVED IN DATABASE</span>
+            <strong id="result-banner-title">Customer license generated successfully</strong>
+          </div>
+
+          <div class="issued-result-grid">
+            <div class="issued-field">
+              <span class="issued-field-label">CUSTOMER NAME</span>
+              <strong id="issued-customer-name" class="issued-field-value">—</strong>
+            </div>
+
+            <div class="issued-field issued-field--wide">
+              <span class="issued-field-label">CUSTOMER WEBSITE LINK</span>
+              <div class="link-copy-row">
+                <input type="text" id="issued-customer-url" readonly aria-label="Customer Website Link" />
+                <button type="button" id="copy-new-link-btn" class="btn-outline-gold">Copy Link</button>
+              </div>
+            </div>
+
+            <div class="issued-field issued-field--wide">
+              <span class="issued-field-label">CUSTOMER ACCESS CODE</span>
+              <div class="link-copy-row">
+                <input type="text" id="issued-access-code" readonly class="saas-license-input" aria-label="Customer Access Code" />
+                <button type="button" id="copy-new-code-btn" class="btn-outline-gold">Copy Code</button>
+              </div>
+              <small class="panel-sub" style="margin-top:4px;display:block;">
+                Access codes are hashed in the database and shown only upon creation or replacement.
+              </small>
+            </div>
+
+            <div class="issued-field">
+              <span class="issued-field-label">MAXIMUM GENERATIONS</span>
+              <strong id="issued-max-gen" class="issued-field-value">0</strong>
+            </div>
+            <div class="issued-field">
+              <span class="issued-field-label">USED GENERATIONS</span>
+              <strong id="issued-used-gen" class="issued-field-value">0</strong>
+            </div>
+            <div class="issued-field">
+              <span class="issued-field-label">REMAINING GENERATIONS</span>
+              <strong id="issued-rem-gen" class="issued-field-value">0</strong>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 02. Admin License Table -->
+      <section class="panel-card">
+        <div class="panel-head panel-head--split">
+          <div class="panel-head-left">
+            <span class="panel-num">02</span>
+            <div>
+              <h2>Customer Licenses</h2>
+              <p class="panel-sub">Search customers, copy customization links, issue replacement codes, inspect generations, or revoke access.</p>
+            </div>
+          </div>
+          <div class="admin-filter-controls">
+            <input type="search" id="admin-search-input" placeholder="Search customer or link…" />
+            <button type="button" id="admin-refresh-btn" class="btn-outline-gold">Refresh</button>
+          </div>
+        </div>
+
+        <div class="admin-table-wrap">
+          <table class="admin-table" aria-label="Issued Customer Licenses">
+            <thead>
+              <tr>
+                <th>Customer</th>
+                <th>Access Link</th>
+                <th>Max Generations</th>
+                <th>Used</th>
+                <th>Remaining</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="licenses-table-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <script type="module" src="./admin.js?v=2"></script>
+</body>
+
+</html>

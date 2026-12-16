@@ -5,6 +5,7 @@
 
 export const PHOTO_SLOT_COUNT = 10;
 export const MAX_PHOTO_BYTES = 8 * 1024 * 1024; // 8 MB
+export const MAX_VIDEO_BYTES = 20 * 1024 * 1024; // 20 MB
 export const MAX_AUDIO_BYTES = 15 * 1024 * 1024; // 15 MB
 
 export const ALLOWED_PHOTO_MIME_EXT = Object.freeze({
@@ -12,6 +13,11 @@ export const ALLOWED_PHOTO_MIME_EXT = Object.freeze({
   "image/jpg": ".jpg",
   "image/png": ".png",
   "image/webp": ".webp",
+});
+
+export const ALLOWED_VIDEO_MIME_EXT = Object.freeze({
+  "video/mp4": ".mp4",
+  "video/webm": ".webm",
 });
 
 export const ALLOWED_AUDIO_MIME_EXT = Object.freeze({
@@ -151,6 +157,73 @@ export function validatePhotoInput({ fileName = "", mimeType = "", size = 0, byt
     safeName: sanitizeFilename(fileName, ext),
     size: byteSize,
   };
+}
+
+export function detectVideoSignature(bytes) {
+  if (!bytes || bytes.length < 12) return null;
+  // MP4 ISO Base Media ftyp box
+  if (bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
+    return "video/mp4";
+  }
+  // WebM EBML header (0x1A 0x45 0xDF 0xA3)
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return "video/webm";
+  }
+  return null;
+}
+
+export function validateVideoInput({ fileName = "", mimeType = "", size = 0, bytes = null } = {}) {
+  if (UNSAFE_NAME_RE.test(String(fileName))) {
+    return { valid: false, error: "Unsafe video filename rejected." };
+  }
+  const normalizedMime = String(mimeType || "").toLowerCase().trim();
+  const extFromMime = ALLOWED_VIDEO_MIME_EXT[normalizedMime];
+  const lowerName = String(fileName || "").toLowerCase();
+  const extValid = /\.(mp4|webm)$/.test(lowerName);
+
+  if (!extFromMime && !extValid) {
+    return { valid: false, error: "Unsupported video format. Use MP4 or WEBM." };
+  }
+  const byteSize = bytes ? bytes.length : Number(size || 0);
+  if (!Number.isFinite(byteSize) || byteSize <= 0) {
+    return { valid: false, error: "Video file is empty." };
+  }
+  if (byteSize > MAX_VIDEO_BYTES) {
+    return { valid: false, error: "Video exceeds the 20 MB size limit." };
+  }
+  if (bytes) {
+    const detected = detectVideoSignature(bytes);
+    if (!detected) {
+      return { valid: false, error: "Invalid video file header (corrupted or unsupported binary)." };
+    }
+    return {
+      valid: true,
+      mediaKind: "video",
+      mimeType: detected,
+      ext: ALLOWED_VIDEO_MIME_EXT[detected],
+      safeName: sanitizeFilename(fileName, ALLOWED_VIDEO_MIME_EXT[detected]),
+      size: byteSize,
+    };
+  }
+  const ext = extFromMime || (lowerName.endsWith(".webm") ? ".webm" : ".mp4");
+  return {
+    valid: true,
+    mediaKind: "video",
+    mimeType: extFromMime ? normalizedMime : ext === ".webm" ? "video/webm" : "video/mp4",
+    ext,
+    safeName: sanitizeFilename(fileName, ext),
+    size: byteSize,
+  };
+}
+
+export function validateHallMediaInput(input = {}) {
+  const mime = String(input.mimeType || "").toLowerCase();
+  const lowerName = String(input.fileName || "").toLowerCase();
+  if (mime.startsWith("video/") || /\.(mp4|webm)$/.test(lowerName)) {
+    return validateVideoInput(input);
+  }
+  const res = validatePhotoInput(input);
+  return res.valid ? { ...res, mediaKind: "image" } : res;
 }
 
 export function validateAudioInput({ fileName = "", mimeType = "", size = 0, bytes = null } = {}) {

@@ -1,0 +1,852 @@
+/**
+ * Multi-Customer SaaS Repository Layer
+ * Connects to Supabase PostgreSQL + private `customer-media` Storage whenever
+ * SUPABASE_URL + (SUPABASE_SERVICE_ROLE_KEY or SUPABASE_ANON_KEY) are configured.
+ * Uses MockSaasRepository in unit tests and offline dev when no Supabase config exists.
+ */
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { createClient } from "@supabase/supabase-js";
+import { isSafeIdentifier } from "./mediaValidation.js";
+
+export const SAAS_STORAGE_BUCKET = "customer-media";
+
+export function isSupabaseSaasConfigured(env = process.env) {
+  const hasUrl = typeof env?.SUPABASE_URL === "string" && env.SUPABASE_URL.startsWith("https://");
+  const hasService =
+    typeof env?.SUPABASE_SERVICE_ROLE_KEY === "string" && env.SUPABASE_SERVICE_ROLE_KEY.length >= 20;
+  const hasAnon = typeof env?.SUPABASE_ANON_KEY === "string" && env.SUPABASE_ANON_KEY.length >= 20;
+  return Boolean(hasUrl && (hasService || hasAnon));
+}
+
+export function buildSaasStoragePath(licenseId, websiteId, slotKey, ext = "") {
+  const safeExt = /^[a-z0-9.]{0,10}$/i.test(ext) ? ext : "";
+  return `${licenseId}/${websiteId}/${slotKey}${safeExt}`;
+}
+
+export class MockSaasRepository {
+  constructor({ persistenceDir = null } = {}) {
+    this.persistenceDir = persistenceDir;
+    this.licensesById = new Map();
+    this.licenseIdByCodeHash = new Map();
+    this.sessionsByTokenHash = new Map();
+    this.websitesById = new Map();
+    this.linkBySlug = new Map();
+    this.linkByWebsiteId = new Map();
+    this.reservations = new Map();
+    this.mediaByKey = new Map();
+    this._loaded = false;
+  }
+
+  async ensureLoaded() {
+    if (this._loaded || !this.persistenceDir) {
+      this._loaded = true;
+      return;
+    }
+    this._loaded = true;
+    try {
+      const file = path.join(this.persistenceDir, "saas.json");
+      const raw = await fs.readFile(file, "utf8");
+      const parsed = JSON.parse(raw);
+      for (const lic of parsed.licenses || []) {
+        this.licensesById.set(lic.id, lic);
+        this.licenseIdByCodeHash.set(lic.codeHash, lic.id);
+      }
+      for (const sess of parsed.sessions || []) {
+        this.sessionsByTokenHash.set(sess.sessionTokenHash, sess);
+      }
+      for (const site of parsed.websites || []) {
+        this.websitesById.set(site.id, site);
+      }
+      for (const link of parsed.links || []) {
+        this.linkBySlug.set(link.publicSlug, link);
+        this.linkByWebsiteId.set(link.websiteId, link);
+      }
+      for (const m of parsed.media || []) {
+        this.mediaByKey.set(`${m.websiteId}/${m.slotKey}`, { meta: m, bytes: null });
+      }
+    } catch {
+      // Fresh empty mock repository
+    }
+  }
+
+  async _persist() {
+    if (!this.persistenceDir) return;
+    await fs.mkdir(this.persistenceDir, { recursive: true });
+    const file = path.join(this.persistenceDir, "saas.json");
+    const mediaMeta = Array.from(this.mediaByKey.values()).map((v) => v.meta);
+    await fs.writeFile(
+      file,
+      JSON.stringify(
+        {
+          devMock: true,
+          licenses: Array.from(this.licensesById.values()),
+          sessions: Array.from(this.sessionsByTokenHash.values()),
+          websites: Array.from(this.websitesById.values()),
+          links: Array.from(this.linkBySlug.values()),
+          media: mediaMeta,
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+  }
+
+  async createLicense(record) {
+    await this.ensureLoaded();
+    if (this.licenseIdByCodeHash.has(record.codeHash)) {
+      throw new Error("Duplicate license code hash.");
+    }
+    const stored = structuredClone(record);
+    delete stored.codeCiphertext;
+    this.licensesById.set(stored.id, stored);
+    this.licenseIdByCodeHash.set(stored.codeHash, stored.id);
+    await this._persist();
+    return structuredClone(stored);
+  }
+
+  async listLicensesWithWebsites() {
+    await this.ensureLoaded();
+    const list = Array.from(this.licensesById.values()).map((lic) => {
+      const websites = [];
+      for (const w of this.websitesById.values()) {
+        if (w.licenseId === lic.id) {
+          const link = this.linkByWebsiteId.get(w.id);
+          websites.push({
+            websiteId: w.id,
+            generationNumber: w.generationNumber,
+            displayName: w.displayName,
+            partnerName: w.partnerName,
+            publicSlug: link?.publicSlug || null,
+            publicUrl: link?.publicSlug ? `/site/${link.publicSlug}` : null,
+            isActive: link?.isActive !== false,
+            viewCount: link?.viewCount || 0,
+            createdAt: w.createdAt,
+          });
+        }
+      }
+      websites.sort((a, b) => a.generationNumber - b.generationNumber);
+      return { ...structuredClone(lic), websites };
+    });
+    list.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    return list;
+  }
+
+  async findLicenseByCodeHash(codeHash, expectedLicenseId = null) {
+    await this.ensureLoaded();
+    const id = this.licenseIdByCodeHash.get(codeHash);
+    if (!id) return null;
+    if (expectedLicenseId && id !== expectedLicenseId) return null;
+    const lic = this.licensesById.get(id);
+    return lic ? structuredClone(lic) : null;
+  }
+
+  async findLicenseById(licenseId) {
+    await this.ensureLoaded();
+    const lic = this.licensesById.get(licenseId);
+    return lic ? structuredClone(lic) : null;
+  }
+
+  async updateLicenseStatus(licenseId, activationStatus) {
+    await this.ensureLoaded();
+    const lic = this.licensesById.get(licenseId);
+    if (!lic) return null;
+    lic.activationStatus = activationStatus;
+    lic.revokedAt = activationStatus === "revoked" ? new Date().toISOString() : null;
+    lic.updatedAt = new Date().toISOString();
+    if (activationStatus === "disabled" || activationStatus === "revoked") {
+      for (const sess of this.sessionsByTokenHash.values()) {
+        if (sess.licenseId === licenseId && sess.isActive) {
+          sess.isActive = false;
+          sess.revokedAt = new Date().toISOString();
+        }
+      }
+    }
+    await this._persist();
+    return structuredClone(lic);
+  }
+
+  async reissueLicenseCode(licenseId, newCodeHash, newCodePrefix) {
+    await this.ensureLoaded();
+    const lic = this.licensesById.get(licenseId);
+    if (!lic) return null;
+    this.licenseIdByCodeHash.delete(lic.codeHash);
+    lic.codeHash = newCodeHash;
+    lic.codePrefix = newCodePrefix;
+    if (lic.activationStatus === "revoked") {
+      lic.activationStatus = "issued";
+      lic.revokedAt = null;
+    }
+    lic.updatedAt = new Date().toISOString();
+    this.licenseIdByCodeHash.set(newCodeHash, lic.id);
+    for (const sess of this.sessionsByTokenHash.values()) {
+      if (sess.licenseId === licenseId && sess.isActive) {
+        sess.isActive = false;
+        sess.revokedAt = new Date().toISOString();
+      }
+    }
+    await this._persist();
+    return structuredClone(lic);
+  }
+
+  async activateLicenseWithSession({
+    codeHash,
+    expectedLicenseId = null,
+    sessionRecord,
+  }) {
+    await this.ensureLoaded();
+    const lic = await this.findLicenseByCodeHash(codeHash, expectedLicenseId);
+    if (!lic) {
+      return { ok: false, errorCode: "INVALID_LICENSE", errorMessage: "Invalid customer access code for this link." };
+    }
+    if (lic.activationStatus === "disabled" || lic.activationStatus === "revoked") {
+      return {
+        ok: false,
+        errorCode: `LICENSE_${lic.activationStatus.toUpperCase()}`,
+        errorMessage: `This license has been ${lic.activationStatus}. Contact administrator.`,
+      };
+    }
+    const storedLic = this.licensesById.get(lic.id);
+    if (storedLic.activationStatus === "issued") {
+      storedLic.activationStatus = "active";
+      storedLic.activatedAt = storedLic.activatedAt || new Date().toISOString();
+      storedLic.updatedAt = new Date().toISOString();
+    }
+    const storedSess = structuredClone(sessionRecord);
+    storedSess.licenseId = storedLic.id;
+    this.sessionsByTokenHash.set(storedSess.sessionTokenHash, storedSess);
+    await this._persist();
+
+    const websites = await this.listWebsitesForLicense(storedLic.id);
+    return {
+      ok: true,
+      license: structuredClone(storedLic),
+      session: storedSess,
+      websites,
+    };
+  }
+
+  async findValidSessionByTokenHash(sessionTokenHash) {
+    await this.ensureLoaded();
+    const sess = this.sessionsByTokenHash.get(sessionTokenHash);
+    if (!sess || !sess.isActive) return null;
+    if (new Date(sess.expiresAt).getTime() <= Date.now()) return null;
+    const lic = this.licensesById.get(sess.licenseId);
+    if (!lic || lic.activationStatus === "disabled" || lic.activationStatus === "revoked") return null;
+
+    sess.lastSeenAt = new Date().toISOString();
+    await this._persist();
+    const websites = await this.listWebsitesForLicense(lic.id);
+    return {
+      session: structuredClone(sess),
+      license: structuredClone(lic),
+      websites,
+    };
+  }
+
+  async recoverSessionWithCode({ licenseId = null, codeHash, recoveryCodeHash, newSession }) {
+    await this.ensureLoaded();
+    const lic = await this.findLicenseByCodeHash(codeHash, licenseId);
+    if (!lic || lic.activationStatus === "disabled" || lic.activationStatus === "revoked") return null;
+
+    let matched = false;
+    for (const sess of this.sessionsByTokenHash.values()) {
+      if (sess.licenseId === lic.id && sess.recoveryCodeHash === recoveryCodeHash) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return null;
+
+    for (const sess of this.sessionsByTokenHash.values()) {
+      if (sess.licenseId === lic.id && sess.isActive) {
+        sess.isActive = false;
+        sess.revokedAt = new Date().toISOString();
+      }
+    }
+    const stored = structuredClone({ ...newSession, licenseId: lic.id });
+    this.sessionsByTokenHash.set(stored.sessionTokenHash, stored);
+    await this._persist();
+    const websites = await this.listWebsitesForLicense(lic.id);
+    return { session: stored, license: lic, websites };
+  }
+
+  async revokeSessionByTokenHash(sessionTokenHash) {
+    await this.ensureLoaded();
+    const sess = this.sessionsByTokenHash.get(sessionTokenHash);
+    if (!sess) return false;
+    sess.isActive = false;
+    sess.revokedAt = new Date().toISOString();
+    await this._persist();
+    return true;
+  }
+
+  async listWebsitesForLicense(licenseId) {
+    await this.ensureLoaded();
+    const results = [];
+    for (const w of this.websitesById.values()) {
+      if (w.licenseId === licenseId) {
+        const link = this.linkByWebsiteId.get(w.id);
+        results.push({
+          websiteId: w.id,
+          generationNumber: w.generationNumber,
+          displayName: w.displayName,
+          partnerName: w.partnerName,
+          publicSlug: link?.publicSlug || null,
+          publicUrl: link?.publicSlug ? `/site/${link.publicSlug}` : null,
+          worldUrl: link?.publicSlug ? `/site/${link.publicSlug}/world.html` : null,
+          createdAt: w.createdAt,
+        });
+      }
+    }
+    results.sort((a, b) => a.generationNumber - b.generationNumber);
+    return results;
+  }
+
+  async reserveGenerationSlot({ licenseId, websiteId }) {
+    await this.ensureLoaded();
+    const lic = this.licensesById.get(licenseId);
+    if (!lic) {
+      return { ok: false, errorCode: "LICENSE_NOT_FOUND", errorMessage: "License record not found." };
+    }
+    if (lic.activationStatus === "disabled" || lic.activationStatus === "revoked") {
+      return {
+        ok: false,
+        errorCode: `LICENSE_${lic.activationStatus.toUpperCase()}`,
+        errorMessage: `License is ${lic.activationStatus}.`,
+      };
+    }
+    if (lic.generationsUsed >= lic.maxGenerations) {
+      return {
+        ok: false,
+        errorCode: "GENERATION_LIMIT_REACHED",
+        errorMessage: `Maximum limit of ${lic.maxGenerations} public website generations reached.`,
+        maxGenerations: lic.maxGenerations,
+        generationsUsed: lic.generationsUsed,
+        generationsRemaining: 0,
+      };
+    }
+
+    const nextGen = lic.generationsUsed + 1;
+    lic.generationsUsed = nextGen;
+    if (lic.activationStatus === "issued") {
+      lic.activationStatus = "active";
+      lic.activatedAt = lic.activatedAt || new Date().toISOString();
+    }
+    lic.updatedAt = new Date().toISOString();
+    this.reservations.set(websiteId, {
+      websiteId,
+      licenseId,
+      generationNumber: nextGen,
+      status: "reserved",
+      createdAt: new Date().toISOString(),
+    });
+    await this._persist();
+
+    return {
+      ok: true,
+      generationNumber: nextGen,
+      maxGenerations: lic.maxGenerations,
+      generationsUsed: nextGen,
+      generationsRemaining: Math.max(0, lic.maxGenerations - nextGen),
+    };
+  }
+
+  async uploadPermanentMedia({ licenseId, websiteId, slotKey, mediaKind, ext = "", mimeType, fileName, bytes }) {
+    await this.ensureLoaded();
+    const storagePath = buildSaasStoragePath(licenseId, websiteId, slotKey, ext);
+    const buf = Buffer.isBuffer(bytes) ? Buffer.from(bytes) : Buffer.from(bytes);
+    const meta = {
+      id: crypto.randomUUID(),
+      websiteId,
+      licenseId,
+      slotKey,
+      mediaKind,
+      storageBucket: SAAS_STORAGE_BUCKET,
+      storagePath,
+      mimeType,
+      fileName,
+      byteSize: buf.length,
+      createdAt: new Date().toISOString(),
+    };
+    if (this.persistenceDir) {
+      const diskPath = path.join(this.persistenceDir, SAAS_STORAGE_BUCKET, storagePath);
+      await fs.mkdir(path.dirname(diskPath), { recursive: true });
+      await fs.writeFile(diskPath, buf);
+    }
+    this.mediaByKey.set(`${websiteId}/${slotKey}`, { meta, bytes: buf });
+    return { ...meta };
+  }
+
+  async deletePermanentMediaPrefix({ licenseId, websiteId }) {
+    await this.ensureLoaded();
+    for (const [k, v] of this.mediaByKey.entries()) {
+      if (v.meta.websiteId === websiteId && v.meta.licenseId === licenseId) {
+        this.mediaByKey.delete(k);
+      }
+    }
+    if (this.persistenceDir) {
+      const dirPath = path.join(this.persistenceDir, SAAS_STORAGE_BUCKET, licenseId, websiteId);
+      await fs.rm(dirPath, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async commitGeneration({ websiteId, licenseId, displayName, partnerName, snapshotConfig, publicSlug, mediaItems = [] }) {
+    await this.ensureLoaded();
+    const res = this.reservations.get(websiteId);
+    const lic = this.licensesById.get(licenseId);
+    if (!res || res.licenseId !== licenseId || res.status !== "reserved" || !lic) {
+      return { ok: false, errorCode: "RESERVATION_INVALID", errorMessage: "Generation reservation invalid." };
+    }
+    if (lic.activationStatus === "disabled" || lic.activationStatus === "revoked") {
+      return { ok: false, errorCode: "LICENSE_INACTIVE", errorMessage: "License is no longer active." };
+    }
+    const website = {
+      id: websiteId,
+      licenseId,
+      generationNumber: res.generationNumber,
+      displayName,
+      partnerName,
+      snapshotConfig: structuredClone(snapshotConfig),
+      status: "published",
+      createdAt: new Date().toISOString(),
+    };
+    const link = {
+      id: crypto.randomUUID(),
+      websiteId,
+      licenseId,
+      publicSlug,
+      isActive: true,
+      viewCount: 0,
+      lastViewedAt: null,
+      createdAt: new Date().toISOString(),
+    };
+    this.websitesById.set(websiteId, website);
+    this.linkBySlug.set(publicSlug, link);
+    this.linkByWebsiteId.set(websiteId, link);
+    for (const m of mediaItems) {
+      const key = `${websiteId}/${m.slotKey}`;
+      const existing = this.mediaByKey.get(key);
+      if (existing) existing.meta = { ...existing.meta, ...m };
+    }
+    res.status = "committed";
+    await this._persist();
+
+    return {
+      ok: true,
+      websiteId,
+      publicSlug,
+      generationNumber: res.generationNumber,
+      maxGenerations: lic.maxGenerations,
+      generationsUsed: lic.generationsUsed,
+      generationsRemaining: Math.max(0, lic.maxGenerations - lic.generationsUsed),
+    };
+  }
+
+  async abortGeneration({ websiteId, licenseId }) {
+    await this.ensureLoaded();
+    const res = this.reservations.get(websiteId);
+    const lic = this.licensesById.get(licenseId);
+    if (!lic || !res || res.licenseId !== licenseId || res.status !== "reserved") {
+      return {
+        rolledBack: false,
+        generationsUsed: lic?.generationsUsed || 0,
+        generationsRemaining: lic ? Math.max(0, lic.maxGenerations - lic.generationsUsed) : 0,
+      };
+    }
+    res.status = "rolled_back";
+    lic.generationsUsed = Math.max(0, lic.generationsUsed - 1);
+    lic.updatedAt = new Date().toISOString();
+    await this._persist();
+    return {
+      rolledBack: true,
+      generationsUsed: lic.generationsUsed,
+      generationsRemaining: Math.max(0, lic.maxGenerations - lic.generationsUsed),
+    };
+  }
+
+  async getPublishedWebsiteBySlug(publicSlug) {
+    await this.ensureLoaded();
+    const link = this.linkBySlug.get(String(publicSlug || "").trim());
+    if (!link || !link.isActive) return null;
+    const site = this.websitesById.get(link.websiteId);
+    if (!site || site.status !== "published") return null;
+    link.viewCount = Number(link.viewCount || 0) + 1;
+    link.lastViewedAt = new Date().toISOString();
+    return {
+      websiteId: site.id,
+      publicSlug: link.publicSlug,
+      generationNumber: site.generationNumber,
+      displayName: site.displayName,
+      partnerName: site.partnerName,
+      snapshot: structuredClone(site.snapshotConfig),
+      createdAt: site.createdAt,
+    };
+  }
+
+  async readPermanentMedia({ publicSlug, slotKey }) {
+    await this.ensureLoaded();
+    const link = this.linkBySlug.get(String(publicSlug || "").trim());
+    if (!link || !link.isActive) return null;
+    const site = this.websitesById.get(link.websiteId);
+    if (!site || site.status !== "published") return null;
+    const rec = this.mediaByKey.get(`${site.id}/${slotKey}`);
+    if (!rec) return null;
+    let bytes = rec.bytes;
+    if (!bytes && this.persistenceDir && rec.meta?.storagePath) {
+      try {
+        bytes = await fs.readFile(path.join(this.persistenceDir, SAAS_STORAGE_BUCKET, rec.meta.storagePath));
+      } catch {
+        return null;
+      }
+    }
+    if (!bytes) return null;
+    return {
+      slotKey,
+      mimeType: rec.meta.mimeType || "application/octet-stream",
+      bytes,
+    };
+  }
+}
+
+export class SupabaseSaasRepository {
+  constructor({ supabaseUrl, apiKey, serviceRoleKey = "", bucketName = SAAS_STORAGE_BUCKET, fetchImpl = null } = {}) {
+    this.baseUrl = String(supabaseUrl || "").replace(/\/$/, "");
+    this.apiKey = String(serviceRoleKey || apiKey || "");
+    this.bucketName = bucketName;
+    this.fetch = fetchImpl || null;
+    this.client = this._makeClient();
+  }
+
+  _makeClient(extraHeaders = {}) {
+    return createClient(this.baseUrl, this.apiKey, {
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+      global: {
+        ...(this.fetch ? { fetch: this.fetch } : {}),
+        headers: extraHeaders,
+      },
+    });
+  }
+
+  _diag(stage, error) {
+    const msg = String(error?.message || "Supabase error");
+    const code = error?.code || null;
+    let publicMessage = `${stage}: ${msg}`;
+    if (code === "PGRST202" || code === "PGRST205" || code === "42P01") {
+      publicMessage = `${stage}: Database SQL migration required — execute supabase-saas-migration.sql in Supabase SQL Editor (${msg}).`;
+    }
+    const err = new Error(publicMessage);
+    err.code = code;
+    err.publicMessage = publicMessage;
+    err.statusCode = 500;
+    return err;
+  }
+
+  _rowToLicense(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      codePrefix: row.code_prefix,
+      customerLabel: row.customer_label || "",
+      activationStatus: row.activation_status,
+      maxGenerations: Number(row.max_generations || 3),
+      generationsUsed: Number(row.generations_used || 0),
+      activatedAt: row.activated_at || null,
+      revokedAt: row.revoked_at || null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at || row.created_at,
+      websites: Array.isArray(row.websites) ? row.websites : [],
+    };
+  }
+
+  async createLicense(rec) {
+    const { data, error } = await this.client.rpc("saas_admin_create_license", {
+      p_id: rec.id,
+      p_code_hash: rec.codeHash,
+      p_code_prefix: rec.codePrefix,
+      p_customer_label: rec.customerLabel || "Customer",
+      p_max_generations: rec.maxGenerations || 3,
+    });
+    if (error) throw this._diag("Supabase license creation failed", error);
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row) throw this._diag("Supabase license creation failed", { message: "Empty response from saas_admin_create_license" });
+    return this._rowToLicense(row);
+  }
+
+  async listLicensesWithWebsites() {
+    const { data, error } = await this.client.rpc("saas_admin_list_licenses");
+    if (error) throw this._diag("Supabase license list failed", error);
+    return (Array.isArray(data) ? data : []).map((row) => this._rowToLicense(row));
+  }
+
+  async findLicenseById(licenseId) {
+    if (!isSafeIdentifier(licenseId)) return null;
+    const { data, error } = await this.client.rpc("saas_lookup_license_public", {
+      p_license_id: licenseId,
+    });
+    if (error) throw this._diag("Supabase license lookup failed", error);
+    const row = Array.isArray(data) ? data[0] : data;
+    return row ? this._rowToLicense(row) : null;
+  }
+
+  async updateLicenseStatus(licenseId, activationStatus) {
+    const { data, error } = await this.client.rpc("saas_admin_set_status", {
+      p_license_id: licenseId,
+      p_activation_status: activationStatus,
+    });
+    if (error) throw this._diag("Supabase license status update failed", error);
+    const row = Array.isArray(data) ? data[0] : data;
+    return row ? this._rowToLicense(row) : null;
+  }
+
+  async reissueLicenseCode(licenseId, newCodeHash, newCodePrefix) {
+    const { data, error } = await this.client.rpc("saas_admin_reissue_code", {
+      p_license_id: licenseId,
+      p_new_code_hash: newCodeHash,
+      p_new_code_prefix: newCodePrefix,
+    });
+    if (error) throw this._diag("Supabase replacement code update failed", error);
+    const row = Array.isArray(data) ? data[0] : data;
+    return row ? this._rowToLicense(row) : null;
+  }
+
+  async activateLicenseWithSession({ codeHash, expectedLicenseId = null, sessionRecord }) {
+    const { data, error } = await this.client.rpc("saas_activate_license", {
+      p_code_hash: codeHash,
+      p_session_token_hash: sessionRecord.sessionTokenHash,
+      p_recovery_code_hash: sessionRecord.recoveryCodeHash,
+      p_license_id: expectedLicenseId || null,
+      p_device_label: sessionRecord.deviceLabel || "Authorized Browser",
+      p_user_agent_hash: sessionRecord.userAgentHash || "",
+    });
+    if (error) throw this._diag("Supabase license activation failed", error);
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || !row.ok) {
+      return {
+        ok: false,
+        errorCode: row?.error_code || "INVALID_LICENSE",
+        errorMessage: row?.error_message || "Invalid customer access code for this link.",
+      };
+    }
+    return {
+      ok: true,
+      license: {
+        id: row.license_id,
+        codePrefix: row.code_prefix,
+        customerLabel: row.customer_label || "",
+        activationStatus: row.activation_status,
+        maxGenerations: Number(row.max_generations || 3),
+        generationsUsed: Number(row.generations_used || 0),
+      },
+      session: sessionRecord,
+      websites: Array.isArray(row.websites) ? row.websites : [],
+    };
+  }
+
+  async findValidSessionByTokenHash(sessionTokenHash) {
+    const { data, error } = await this.client.rpc("saas_validate_session", {
+      p_session_token_hash: sessionTokenHash,
+    });
+    if (error || !data) return null;
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || !row.valid) return null;
+    return {
+      session: {
+        licenseId: row.license_id,
+        deviceLabel: row.device_label || "Authorized Browser",
+      },
+      license: {
+        id: row.license_id,
+        codePrefix: row.code_prefix,
+        customerLabel: row.customer_label || "",
+        activationStatus: row.activation_status,
+        maxGenerations: Number(row.max_generations || 3),
+        generationsUsed: Number(row.generations_used || 0),
+      },
+      websites: Array.isArray(row.websites) ? row.websites : [],
+    };
+  }
+
+  async recoverSessionWithCode({ licenseId = null, codeHash, recoveryCodeHash, newSession }) {
+    const { data, error } = await this.client.rpc("saas_recover_session", {
+      p_code_hash: codeHash,
+      p_recovery_code_hash: recoveryCodeHash,
+      p_new_session_token_hash: newSession.sessionTokenHash,
+      p_new_recovery_code_hash: newSession.recoveryCodeHash,
+      p_license_id: licenseId || null,
+      p_device_label: newSession.deviceLabel || "Recovered Browser",
+      p_user_agent_hash: newSession.userAgentHash || "",
+    });
+    if (error || !data) return null;
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || !row.ok) return null;
+    return {
+      session: newSession,
+      license: {
+        id: row.license_id,
+        codePrefix: row.code_prefix,
+        customerLabel: row.customer_label || "",
+        activationStatus: row.activation_status,
+        maxGenerations: Number(row.max_generations || 3),
+        generationsUsed: Number(row.generations_used || 0),
+      },
+      websites: Array.isArray(row.websites) ? row.websites : [],
+    };
+  }
+
+  async revokeSessionByTokenHash(sessionTokenHash) {
+    const { error } = await this.client.rpc("saas_revoke_session", {
+      p_session_token_hash: sessionTokenHash,
+    });
+    return !error;
+  }
+
+  async listWebsitesForLicense(licenseId) {
+    const list = await this.listLicensesWithWebsites();
+    const found = list.find((l) => l.id === licenseId);
+    return found?.websites || [];
+  }
+
+  async reserveGenerationSlot({ licenseId, websiteId }) {
+    const { data, error } = await this.client.rpc("saas_reserve_generation_slot", {
+      p_license_id: licenseId,
+      p_website_id: websiteId,
+    });
+    if (error) throw this._diag("Reserve generation slot failed", error);
+    const row = Array.isArray(data) ? data[0] : data;
+    return {
+      ok: Boolean(row?.ok),
+      errorCode: row?.error_code || "RESERVE_FAILED",
+      errorMessage: row?.error_message || "Could not reserve generation credit.",
+      generationNumber: row?.generation_number || null,
+      maxGenerations: Number(row?.max_generations || 3),
+      generationsUsed: Number(row?.generations_used || 0),
+      generationsRemaining: Number(row?.generations_remaining || 0),
+    };
+  }
+
+  async uploadPermanentMedia({ licenseId, websiteId, slotKey, mediaKind, ext = "", mimeType, fileName, bytes, sessionTokenHash = "" }) {
+    const storagePath = buildSaasStoragePath(licenseId, websiteId, slotKey, ext);
+    const buf = Buffer.isBuffer(bytes) ? Buffer.from(bytes) : Buffer.from(bytes);
+    const scopedClient = sessionTokenHash
+      ? this._makeClient({ "x-saas-session-hash": sessionTokenHash })
+      : this.client;
+    const { error } = await scopedClient.storage.from(this.bucketName).upload(storagePath, buf, {
+      contentType: mimeType || "application/octet-stream",
+      upsert: true,
+    });
+    if (error) throw this._diag("Supabase Storage upload failed", error);
+    return {
+      websiteId,
+      licenseId,
+      slotKey,
+      mediaKind,
+      storageBucket: this.bucketName,
+      storagePath,
+      mimeType,
+      fileName,
+      byteSize: buf.length,
+    };
+  }
+
+  async deletePermanentMediaPrefix({ licenseId, websiteId, sessionTokenHash = "" }) {
+    const scopedClient = sessionTokenHash
+      ? this._makeClient({ "x-saas-session-hash": sessionTokenHash })
+      : this.client;
+    const folder = `${licenseId}/${websiteId}`;
+    const { data: listed } = await scopedClient.storage.from(this.bucketName).list(folder);
+    if (Array.isArray(listed) && listed.length > 0) {
+      const paths = listed.map((item) => `${folder}/${item.name}`);
+      await scopedClient.storage.from(this.bucketName).remove(paths);
+    }
+  }
+
+  async commitGeneration({ websiteId, licenseId, displayName, partnerName, snapshotConfig, publicSlug, mediaItems = [] }) {
+    const sqlMedia = mediaItems.map((m) => ({
+      slot_key: m.slotKey,
+      media_kind: m.mediaKind,
+      storage_bucket: m.storageBucket || this.bucketName,
+      storage_path: m.storagePath,
+      mime_type: m.mimeType,
+      file_name: m.fileName,
+      byte_size: m.byteSize,
+    }));
+    const { data, error } = await this.client.rpc("saas_commit_generation", {
+      p_website_id: websiteId,
+      p_license_id: licenseId,
+      p_display_name: displayName,
+      p_partner_name: partnerName,
+      p_snapshot_config: snapshotConfig,
+      p_public_slug: publicSlug,
+      p_media_items: sqlMedia,
+    });
+    if (error) throw this._diag("Commit website generation failed", error);
+    const row = Array.isArray(data) ? data[0] : data;
+    return {
+      ok: Boolean(row?.ok),
+      errorCode: row?.error_code || "COMMIT_FAILED",
+      errorMessage: row?.error_message || "Failed to save website snapshot.",
+      websiteId: row?.website_id || websiteId,
+      publicSlug: row?.public_slug || publicSlug,
+      generationNumber: Number(row?.generation_number || 1),
+      maxGenerations: Number(row?.max_generations || 3),
+      generationsUsed: Number(row?.generations_used || 0),
+      generationsRemaining: Number(row?.generations_remaining || 0),
+    };
+  }
+
+  async abortGeneration({ websiteId, licenseId }) {
+    const { data, error } = await this.client.rpc("saas_abort_generation", {
+      p_website_id: websiteId,
+      p_license_id: licenseId,
+    });
+    if (error) return { rolledBack: false, generationsUsed: 0, generationsRemaining: 0 };
+    const row = Array.isArray(data) ? data[0] : data;
+    return {
+      rolledBack: Boolean(row?.rolled_back),
+      generationsUsed: Number(row?.generations_used || 0),
+      generationsRemaining: Number(row?.generations_remaining || 0),
+    };
+  }
+
+  async getPublishedWebsiteBySlug(publicSlug) {
+    if (!isSafeIdentifier(publicSlug)) return null;
+    const { data, error } = await this.client.rpc("saas_get_published_site", { p_slug: publicSlug });
+    if (error || !data) return null;
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row) return null;
+    return {
+      websiteId: row.website_id,
+      publicSlug: row.public_slug,
+      generationNumber: row.generation_number,
+      displayName: row.display_name,
+      partnerName: row.partner_name,
+      snapshot: row.snapshot_config,
+      createdAt: row.created_at,
+    };
+  }
+
+  async readPermanentMedia({ publicSlug, slotKey }) {
+    if (!isSafeIdentifier(publicSlug) || !isSafeIdentifier(slotKey)) return null;
+    const { data: metaRows, error: metaErr } = await this.client.rpc("saas_read_media_meta", {
+      p_slug: publicSlug,
+      p_slot_key: slotKey,
+    });
+    if (metaErr || !metaRows) return null;
+    const mediaRow = Array.isArray(metaRows) ? metaRows[0] : metaRows;
+    if (!mediaRow) return null;
+
+    const { data, error } = await this.client.storage
+      .from(mediaRow.storage_bucket || this.bucketName)
+      .download(mediaRow.storage_path);
+    if (error || !data) return null;
+    const arr = await data.arrayBuffer();
+    return {
+      slotKey,
+      mimeType: mediaRow.mime_type || data.type || "application/octet-stream",
+      bytes: Buffer.from(arr),
+    };
+  }
+}

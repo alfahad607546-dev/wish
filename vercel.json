@@ -1,7 +1,14 @@
 {
   "rewrites": [
+    { "source": "/api/admin/licenses", "destination": "/api/admin-licenses" },
+    { "source": "/api/license/:action", "destination": "/api/license-session?action=:action" },
+    { "source": "/api/websites/generate", "destination": "/api/generate-website" },
     { "source": "/api/public/sites/:slug", "destination": "/api/public-site?slug=:slug" },
     { "source": "/api/media/:slug/:assetKey", "destination": "/api/media-asset?slug=:slug&assetKey=:assetKey" },
+    { "source": "/review/world.html", "destination": "/world.html" },
+    { "source": "/review", "destination": "/entry.html" },
+    { "source": "/admin", "destination": "/admin.html" },
+    { "source": "/customer", "destination": "/index.html" },
     { "source": "/site/:slug/world.html", "destination": "/world.html" },
     { "source": "/site/:slug/:file([^/]+\\.[a-zA-Z0-9]+)", "destination": "/:file" },
     { "source": "/site/:file([^/]+\\.[a-zA-Z0-9]+)", "destination": "/:file" },

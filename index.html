@@ -12,7 +12,7 @@
     href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="./studio.css" />
+  <link rel="stylesheet" href="./studio.css?v=6" />
 </head>
 
 <body>
@@ -26,7 +26,8 @@
     </div>
 
     <div class="studio-topbar-actions">
-      <span class="mode-pill" id="studio-mode-pill">New Creation</span>
+      <span class="mode-pill" id="studio-mode-pill">Verifying License</span>
+      <button type="button" id="studio-logout-btn" class="btn-ghost-white" hidden>Switch License</button>
       <a href="/entry.html" class="topbar-link" target="_blank" rel="noopener">Preview Original Site ↗</a>
     </div>
   </header>
@@ -57,8 +58,111 @@
       </a>
     </div>
 
-    <!-- Main Customization Workspace -->
-    <section class="studio-workspace" id="studio-workspace">
+    <!-- Customer License Activation & Session Recovery Gate -->
+    <section class="saas-gate-wrap" id="license-gate-panel">
+      <div class="saas-gate-card">
+        <p class="eyebrow-gold">CUSTOMER LICENSE ACCESS</p>
+        <h2 id="license-gate-heading">Enter Your Birthday Website License</h2>
+        <p class="saas-gate-sub" id="license-gate-sub">
+          Enter the unique access code issued by your administrator (for example, <strong>BDAY-X82K-P91Q</strong>).
+        </p>
+
+        <div class="saas-gate-tabs" role="tablist">
+          <button type="button" class="saas-gate-tab is-active" id="gate-tab-activate">Activate License Code</button>
+          <button type="button" class="saas-gate-tab" id="gate-tab-recover">Recover Session</button>
+        </div>
+
+        <form id="license-activate-form" class="saas-form-stack" novalidate>
+          <label class="field-label">
+            <span>License Access Code <em class="req">*</em></span>
+            <input
+              type="text"
+              id="license-code-input"
+              class="saas-license-input"
+              maxlength="32"
+              required
+              autocomplete="off"
+              placeholder="BDAY-XXXX-YYYY"
+            />
+          </label>
+          <button type="submit" id="license-activate-btn" class="btn-gold btn-gold--lg">
+            Activate &amp; Open Studio
+          </button>
+        </form>
+
+        <form id="license-recover-form" class="saas-form-stack" hidden novalidate>
+          <label class="field-label">
+            <span>License Access Code <em class="req">*</em></span>
+            <input
+              type="text"
+              id="recover-license-input"
+              class="saas-license-input"
+              maxlength="32"
+              required
+              autocomplete="off"
+              placeholder="BDAY-XXXX-YYYY"
+            />
+          </label>
+          <label class="field-label">
+            <span>Session Recovery Key <em class="req">*</em></span>
+            <input
+              type="text"
+              id="recover-key-input"
+              class="saas-license-input"
+              maxlength="32"
+              required
+              autocomplete="off"
+              placeholder="SRK-XXXXXXXXXXXX"
+            />
+          </label>
+          <button type="submit" id="license-recover-btn" class="btn-gold btn-gold--lg">
+            Recover Studio Session
+          </button>
+        </form>
+
+        <div class="form-error-banner" id="license-gate-error" hidden></div>
+      </div>
+    </section>
+
+    <!-- One-time Recovery Key Reminder (shown after activation) -->
+    <div class="recovery-key-banner" id="recovery-key-banner" hidden>
+      <div>
+        <strong>Save Your Backup Session Recovery Key:</strong>
+        <code id="recovery-key-value">SRK-XXXX</code>
+        <span>(Keep private in case browser storage or cookies are cleared.)</span>
+      </div>
+      <div class="btn-row">
+        <button type="button" id="copy-recovery-key-btn" class="btn-outline-gold">Copy Key</button>
+        <button type="button" id="dismiss-recovery-btn" class="btn-ghost-white">Dismiss</button>
+      </div>
+    </div>
+
+    <!-- Active License Credits & History Bar -->
+    <section class="saas-credits-bar" id="saas-credits-bar" hidden>
+      <div class="saas-credits-meta">
+        <span class="status-badge status-badge--active" id="saas-license-badge">ACTIVE</span>
+        <strong id="saas-license-prefix">BDAY-****</strong>
+        <span class="usage-pill" id="saas-credits-pill">3 of 3 Credits Remaining</span>
+      </div>
+      <div class="saas-credits-actions">
+        <button type="button" id="open-live-review-top-btn" class="btn-outline-gold">Live Review Website ↗</button>
+      </div>
+    </section>
+
+    <!-- Independent Generated Websites Snapshot History -->
+    <section class="panel-card" id="generated-websites-card" hidden style="margin-bottom: 18px;">
+      <div class="panel-head" style="margin-bottom: 10px;">
+        <span class="panel-num">✦</span>
+        <div>
+          <h2>Your Generated Public Websites</h2>
+          <p class="panel-sub">Each generated link is an independent snapshot. Editing your draft never alters existing links.</p>
+        </div>
+      </div>
+      <div id="generated-websites-list" class="license-websites-box" style="margin-top: 0; border-top: none; padding-top: 0;"></div>
+    </section>
+
+    <!-- Main Customization Workspace (revealed ONLY after server-validated license session) -->
+    <section class="studio-workspace" id="studio-workspace" hidden>
       <form id="customization-form" class="studio-form" novalidate>
         <div class="section-intro">
           <p class="eyebrow-gold">BESPOKE 3D MEMORY HALL &amp; LETTERS</p>
@@ -325,8 +429,8 @@ Never change the wonderful person you are.</textarea>
           <div class="panel-head">
             <span class="step-num">05</span>
             <div>
-              <h2 id="sec-photos-title">Memory Hall — 10 Photo Frames</h2>
-              <p>Upload up to 10 personal photos (JPG, PNG, or WEBP, max 8 MB each). Frame positions stay gallery-aligned.</p>
+              <h2 id="sec-photos-title">Memory Hall — 10 Photo &amp; Video Frames</h2>
+              <p>Upload up to 10 photos (JPG/PNG/WEBP, max 8 MB) or videos (MP4/WEBM, max 20 MB). Previewed via browser memory until generated.</p>
             </div>
           </div>
 
@@ -403,11 +507,16 @@ Never change the wonderful person you are.</textarea>
         <div class="form-error-banner" id="form-error-banner" hidden></div>
 
         <div class="submit-bar">
-          <button type="submit" id="create-website-btn" class="btn-gold btn-gold--lg">
-            CREATE WEBSITE
-          </button>
-          <p class="submit-note">
-            Creates an isolated public birthday website URL and a private secret editing URL (no account required).
+          <div class="btn-row">
+            <button type="button" id="open-live-review-btn" class="btn-outline-gold">
+              Live Review Website (0 Credits) ↗
+            </button>
+            <button type="submit" id="create-website-btn" class="btn-gold btn-gold--lg">
+              GENERATE WEBSITE
+            </button>
+          </div>
+          <p class="submit-note" id="submit-credits-note">
+            Live Review uses temporary browser memory only. Clicking Generate permanently uploads media and creates a public link (uses 1 credit).
           </p>
         </div>
       </form>
@@ -514,16 +623,16 @@ Never change the wonderful person you are.</textarea>
     <section class="success-screen" id="success-screen" hidden>
       <div class="success-card">
         <div class="success-icon" aria-hidden="true">✓</div>
-        <p class="eyebrow-gold">DEPLOYMENT READY</p>
-        <h2 id="success-heading">Website Created Successfully</h2>
-        <p class="success-lead">
-          Your customized birthday website is ready with isolated media and private owner credentials.
+        <p class="eyebrow-gold">PUBLISHED SNAPSHOT READY</p>
+        <h2 id="success-heading">Website Generated Successfully</h2>
+        <p class="success-lead" id="result-credits-text">
+          Your customized birthday website is permanently saved as an independent public snapshot.
         </p>
 
         <div class="link-result-box">
           <div class="link-result-header">
-            <span>Customer Website Link</span>
-            <small>Share this public link with your recipient</small>
+            <span>Public Customer Website Link (Read-Only)</span>
+            <small>Share this unguessable public link with your recipient — no license code required to view</small>
           </div>
           <div class="link-copy-row">
             <input type="text" id="result-public-url" readonly aria-label="Customer Website Link" />
@@ -531,7 +640,7 @@ Never change the wonderful person you are.</textarea>
           </div>
         </div>
 
-        <div class="link-result-box link-result-box--secret">
+        <div class="link-result-box link-result-box--secret" id="result-edit-box" hidden>
           <div class="link-result-header">
             <span>Secret Edit Link</span>
             <small class="secret-warning">Treat like a password — keep private for future updates</small>
@@ -544,13 +653,13 @@ Never change the wonderful person you are.</textarea>
 
         <div class="success-actions">
           <a href="#" id="open-website-btn" class="btn-gold" target="_blank" rel="noopener">
-            Open Website ↗
+            Open Public Website ↗
           </a>
           <button type="button" id="continue-editing-btn" class="btn-outline-gold">
-            Edit Customization
+            Edit Draft &amp; Generate Next Version
           </button>
           <button type="button" id="create-another-btn" class="btn-ghost-white">
-            Create Another Website
+            Start Fresh Draft
           </button>
         </div>
       </div>
@@ -558,10 +667,10 @@ Never change the wonderful person you are.</textarea>
   </main>
 
   <footer class="studio-footer">
-    <span>Development Mock Storage Active · Versioned Schema &amp; Database-Ready API</span>
+    <span>Multi-Customer Birthday Website SaaS · Server-Validated License Sessions &amp; Isolated Storage</span>
   </footer>
 
-  <script type="module" src="./studio.js"></script>
+  <script type="module" src="./studio.js?v=7"></script>
 </body>
 
 </html>
