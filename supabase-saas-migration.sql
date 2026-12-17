@@ -14,6 +14,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 -- 1. Customer Licenses Table (No Expiry Required, Hash-Only Access Code)
 CREATE TABLE IF NOT EXISTS public.licenses (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  url_token_hash TEXT UNIQUE,
+  url_token_prefix TEXT NOT NULL DEFAULT '',
   code_hash TEXT NOT NULL UNIQUE,
   code_prefix TEXT NOT NULL,
   customer_label TEXT NOT NULL DEFAULT '',
@@ -25,6 +27,7 @@ CREATE TABLE IF NOT EXISTS public.licenses (
     CHECK (generations_used >= 0),
   activated_at TIMESTAMPTZ,
   revoked_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT licenses_usage_within_max CHECK (generations_used <= max_generations)
@@ -32,13 +35,16 @@ CREATE TABLE IF NOT EXISTS public.licenses (
 
 -- Ensure columns exist cleanly if an earlier version of this migration was applied
 ALTER TABLE IF EXISTS public.licenses
+  ADD COLUMN IF NOT EXISTS url_token_hash TEXT;
+ALTER TABLE IF EXISTS public.licenses
+  ADD COLUMN IF NOT EXISTS url_token_prefix TEXT NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS public.licenses
   ADD COLUMN IF NOT EXISTS customer_label TEXT NOT NULL DEFAULT '';
 ALTER TABLE IF EXISTS public.licenses
-  DROP COLUMN IF EXISTS code_ciphertext;
-ALTER TABLE IF EXISTS public.licenses
-  DROP COLUMN IF EXISTS expires_at;
-ALTER TABLE IF EXISTS public.licenses
-  DROP COLUMN IF EXISTS notes;
+  ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+CREATE UNIQUE INDEX IF NOT EXISTS licenses_url_token_hash_uidx
+  ON public.licenses(url_token_hash)
+  WHERE url_token_hash IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS licenses_status_created_idx
   ON public.licenses(activation_status, created_at DESC);
@@ -137,6 +143,8 @@ REVOKE ALL ON TABLE public.website_media FROM anon, authenticated;
 REVOKE ALL ON TABLE public.generation_reservations FROM anon, authenticated;
 
 -- 8. Private Storage Bucket `customer-media` & Header-Scoped Policies
+-- Guarded with exception handling so managed Supabase storage.objects ownership
+-- never rolls back public.licenses or RPC creation when executed in SQL Editor.
 INSERT INTO storage.buckets (id, name, public)
 VALUES ('customer-media', 'customer-media', false)
 ON CONFLICT (id) DO UPDATE SET public = false;
@@ -199,88 +207,67 @@ BEGIN
 END;
 $$;
 
-DROP POLICY IF EXISTS "customer_media_service_role_all" ON storage.objects;
-DROP POLICY IF EXISTS "customer_media_session_write" ON storage.objects;
-DROP POLICY IF EXISTS "customer_media_session_update" ON storage.objects;
-DROP POLICY IF EXISTS "customer_media_session_delete" ON storage.objects;
-DROP POLICY IF EXISTS "customer_media_published_read" ON storage.objects;
-
-CREATE POLICY "customer_media_service_role_all"
-ON storage.objects FOR ALL
-TO service_role
-USING (bucket_id = 'customer-media')
-WITH CHECK (bucket_id = 'customer-media');
-
-CREATE POLICY "customer_media_published_read"
-ON storage.objects FOR SELECT
-TO anon, authenticated
-USING (
-  bucket_id = 'customer-media'
-  AND public.saas_is_published_media(name)
-);
-
-CREATE POLICY "customer_media_session_write"
-ON storage.objects FOR INSERT
-TO anon, authenticated
-WITH CHECK (
-  bucket_id = 'customer-media'
-  AND public.saas_verify_storage_session(name)
-);
-
-CREATE POLICY "customer_media_session_update"
-ON storage.objects FOR UPDATE
-TO anon, authenticated
-USING (
-  bucket_id = 'customer-media'
-  AND public.saas_verify_storage_session(name)
-)
-WITH CHECK (
-  bucket_id = 'customer-media'
-  AND public.saas_verify_storage_session(name)
-);
-
-CREATE POLICY "customer_media_session_delete"
-ON storage.objects FOR DELETE
-TO anon, authenticated
-USING (
-  bucket_id = 'customer-media'
-  AND public.saas_verify_storage_session(name)
-);
-
--- 9. Cleanly Recreate SaaS RPCs
 DO $$
-DECLARE
-  fn RECORD;
 BEGIN
-  FOR fn IN
-    SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid) AS args
-    FROM pg_proc p
-    JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = 'public'
-      AND p.proname IN (
-        'saas_admin_create_license',
-        'saas_admin_list_licenses',
-        'saas_admin_set_status',
-        'saas_admin_reissue_code',
-        'saas_lookup_license_public',
-        'saas_activate_license',
-        'saas_validate_session',
-        'saas_recover_session',
-        'saas_revoke_session',
-        'saas_reserve_generation_slot',
-        'saas_commit_generation',
-        'saas_abort_generation',
-        'saas_get_published_site',
-        'saas_read_media_meta'
-      )
-  LOOP
-    EXECUTE format('DROP FUNCTION IF EXISTS %I.%I(%s) CASCADE', fn.nspname, fn.proname, fn.args);
-  END LOOP;
+  DROP POLICY IF EXISTS "customer_media_service_role_all" ON storage.objects;
+  DROP POLICY IF EXISTS "customer_media_session_write" ON storage.objects;
+  DROP POLICY IF EXISTS "customer_media_session_update" ON storage.objects;
+  DROP POLICY IF EXISTS "customer_media_session_delete" ON storage.objects;
+  DROP POLICY IF EXISTS "customer_media_published_read" ON storage.objects;
+
+  CREATE POLICY "customer_media_service_role_all"
+  ON storage.objects FOR ALL
+  TO service_role
+  USING (bucket_id = 'customer-media')
+  WITH CHECK (bucket_id = 'customer-media');
+
+  CREATE POLICY "customer_media_published_read"
+  ON storage.objects FOR SELECT
+  TO anon, authenticated
+  USING (
+    bucket_id = 'customer-media'
+    AND public.saas_is_published_media(name)
+  );
+
+  CREATE POLICY "customer_media_session_write"
+  ON storage.objects FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (
+    bucket_id = 'customer-media'
+    AND public.saas_verify_storage_session(name)
+  );
+
+  CREATE POLICY "customer_media_session_update"
+  ON storage.objects FOR UPDATE
+  TO anon, authenticated
+  USING (
+    bucket_id = 'customer-media'
+    AND public.saas_verify_storage_session(name)
+  )
+  WITH CHECK (
+    bucket_id = 'customer-media'
+    AND public.saas_verify_storage_session(name)
+  );
+
+  CREATE POLICY "customer_media_session_delete"
+  ON storage.objects FOR DELETE
+  TO anon, authenticated
+  USING (
+    bucket_id = 'customer-media'
+    AND public.saas_verify_storage_session(name)
+  );
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    RAISE NOTICE 'Skipping storage.objects policy updates due to table ownership; configure customer-media Storage policies in Supabase Dashboard -> Storage -> Policies if needed.';
 END $$;
 
--- Admin: Create License (stores SHA-256 code_hash only, returns created row)
+-- 9. Cleanly Create or Replace SaaS RPCs (Non-destructive; no CASCADE drops)
+
+-- Admin: Create License (stores SHA-256 url_token_hash + code_hash only, requires authenticated admin in public.admin_users)
 CREATE OR REPLACE FUNCTION public.saas_admin_create_license(
   p_id UUID,
+  p_url_token_hash TEXT,
+  p_url_token_prefix TEXT,
   p_code_hash TEXT,
   p_code_prefix TEXT,
   p_customer_label TEXT,
@@ -288,6 +275,7 @@ CREATE OR REPLACE FUNCTION public.saas_admin_create_license(
 )
 RETURNS TABLE (
   id UUID,
+  url_token_prefix TEXT,
   code_prefix TEXT,
   customer_label TEXT,
   activation_status TEXT,
@@ -300,18 +288,35 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, auth
 AS $$
 BEGIN
+  IF COALESCE(auth.role(), '') <> 'service_role' THEN
+    IF auth.uid() IS NULL OR NOT EXISTS (
+      SELECT 1
+      FROM public.admin_users au
+      WHERE au.user_id = auth.uid()
+        AND au.role IN ('admin', 'superadmin')
+    ) THEN
+      RAISE EXCEPTION 'Unauthorized: administrator registration in public.admin_users is required'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF p_url_token_hash IS NULL OR length(p_url_token_hash) <> 64 THEN
+    RAISE EXCEPTION 'Invalid customer URL token hash';
+  END IF;
   IF p_code_hash IS NULL OR length(p_code_hash) <> 64 THEN
     RAISE EXCEPTION 'Invalid access code hash';
   END IF;
 
   RETURN QUERY
   INSERT INTO public.licenses (
-    id, code_hash, code_prefix, customer_label, activation_status, max_generations, generations_used
+    id, url_token_hash, url_token_prefix, code_hash, code_prefix, customer_label, activation_status, max_generations, generations_used
   ) VALUES (
     COALESCE(p_id, gen_random_uuid()),
+    p_url_token_hash,
+    COALESCE(NULLIF(trim(p_url_token_prefix), ''), 'tok'),
     p_code_hash,
     COALESCE(p_code_prefix, 'BDAY-****'),
     LEFT(COALESCE(NULLIF(trim(p_customer_label), ''), 'Customer'), 80),
@@ -320,7 +325,7 @@ BEGIN
     0
   )
   RETURNING
-    licenses.id, licenses.code_prefix, licenses.customer_label, licenses.activation_status,
+    licenses.id, licenses.url_token_prefix, licenses.code_prefix, licenses.customer_label, licenses.activation_status,
     licenses.max_generations, licenses.generations_used, licenses.activated_at,
     licenses.revoked_at, licenses.created_at, licenses.updated_at;
 END;
@@ -330,6 +335,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.saas_admin_list_licenses()
 RETURNS TABLE (
   id UUID,
+  url_token_prefix TEXT,
   code_prefix TEXT,
   customer_label TEXT,
   activation_status TEXT,
@@ -342,12 +348,25 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, auth
 AS $$
 BEGIN
+  IF COALESCE(auth.role(), '') <> 'service_role' THEN
+    IF auth.uid() IS NULL OR NOT EXISTS (
+      SELECT 1
+      FROM public.admin_users au
+      WHERE au.user_id = auth.uid()
+        AND au.role IN ('admin', 'superadmin')
+    ) THEN
+      RAISE EXCEPTION 'Unauthorized: administrator registration in public.admin_users is required'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
   RETURN QUERY
   SELECT
     l.id,
+    l.url_token_prefix,
     l.code_prefix,
     l.customer_label,
     l.activation_status,
@@ -365,7 +384,7 @@ BEGIN
             'displayName', cw.display_name,
             'partnerName', cw.partner_name,
             'publicSlug', gl.public_slug,
-            'publicUrl', '/site/' || gl.public_slug,
+            'publicUrl', '/website/' || gl.public_slug,
             'isActive', gl.is_active,
             'viewCount', gl.view_count,
             'createdAt', cw.created_at
@@ -399,9 +418,21 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, auth
 AS $$
 BEGIN
+  IF COALESCE(auth.role(), '') <> 'service_role' THEN
+    IF auth.uid() IS NULL OR NOT EXISTS (
+      SELECT 1
+      FROM public.admin_users au
+      WHERE au.user_id = auth.uid()
+        AND au.role IN ('admin', 'superadmin')
+    ) THEN
+      RAISE EXCEPTION 'Unauthorized: administrator registration in public.admin_users is required'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
   IF p_activation_status NOT IN ('issued', 'active', 'disabled', 'revoked') THEN
     RAISE EXCEPTION 'Invalid license status';
   END IF;
@@ -432,6 +463,7 @@ CREATE OR REPLACE FUNCTION public.saas_admin_reissue_code(
 )
 RETURNS TABLE (
   id UUID,
+  url_token_prefix TEXT,
   code_prefix TEXT,
   customer_label TEXT,
   activation_status TEXT,
@@ -440,9 +472,21 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, auth
 AS $$
 BEGIN
+  IF COALESCE(auth.role(), '') <> 'service_role' THEN
+    IF auth.uid() IS NULL OR NOT EXISTS (
+      SELECT 1
+      FROM public.admin_users au
+      WHERE au.user_id = auth.uid()
+        AND au.role IN ('admin', 'superadmin')
+    ) THEN
+      RAISE EXCEPTION 'Unauthorized: administrator registration in public.admin_users is required'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
   IF p_new_code_hash IS NULL OR length(p_new_code_hash) <> 64 THEN
     RAISE EXCEPTION 'Invalid replacement access code hash';
   END IF;
@@ -460,18 +504,20 @@ BEGIN
     revoked_at = NULL,
     updated_at = NOW()
   WHERE l.id = p_license_id
-  RETURNING l.id, l.code_prefix, l.customer_label, l.activation_status,
+  RETURNING l.id, l.url_token_prefix, l.code_prefix, l.customer_label, l.activation_status,
     l.max_generations, l.generations_used;
 END;
 $$;
 
--- Public License Prompt Metadata (never exposes code_hash or websites)
+-- Public License Prompt Metadata (never exposes code_hash, url_token_hash, or websites)
 CREATE OR REPLACE FUNCTION public.saas_lookup_license_public(
-  p_license_id UUID
+  p_token_hash TEXT DEFAULT NULL,
+  p_license_id UUID DEFAULT NULL
 )
 RETURNS TABLE (
   id UUID,
   customer_label TEXT,
+  url_token_prefix TEXT,
   code_prefix TEXT,
   activation_status TEXT
 )
@@ -481,9 +527,10 @@ SET search_path = public
 AS $$
 BEGIN
   RETURN QUERY
-  SELECT l.id, l.customer_label, l.code_prefix, l.activation_status
+  SELECT l.id, l.customer_label, l.url_token_prefix, l.code_prefix, l.activation_status
   FROM public.licenses l
-  WHERE l.id = p_license_id
+  WHERE (p_token_hash IS NOT NULL AND l.url_token_hash = p_token_hash)
+     OR (p_token_hash IS NULL AND p_license_id IS NOT NULL AND l.id = p_license_id)
   LIMIT 1;
 END;
 $$;
@@ -493,6 +540,7 @@ CREATE OR REPLACE FUNCTION public.saas_activate_license(
   p_code_hash TEXT,
   p_session_token_hash TEXT,
   p_recovery_code_hash TEXT,
+  p_url_token_hash TEXT DEFAULT NULL,
   p_license_id UUID DEFAULT NULL,
   p_device_label TEXT DEFAULT 'Authorized Browser',
   p_user_agent_hash TEXT DEFAULT ''
@@ -502,6 +550,7 @@ RETURNS TABLE (
   error_code TEXT,
   error_message TEXT,
   license_id UUID,
+  url_token_prefix TEXT,
   code_prefix TEXT,
   customer_label TEXT,
   activation_status TEXT,
@@ -519,26 +568,27 @@ DECLARE
 BEGIN
   IF p_code_hash IS NULL OR length(p_code_hash) <> 64 THEN
     RETURN QUERY SELECT FALSE, 'INVALID_LICENSE'::TEXT, 'Invalid customer access code.'::TEXT,
-      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
     RETURN;
   END IF;
 
   SELECT * INTO v_lic
   FROM public.licenses l
   WHERE l.code_hash = p_code_hash
+    AND (p_url_token_hash IS NULL OR l.url_token_hash = p_url_token_hash)
     AND (p_license_id IS NULL OR l.id = p_license_id)
   LIMIT 1;
 
   IF NOT FOUND THEN
     RETURN QUERY SELECT FALSE, 'INVALID_LICENSE'::TEXT, 'Invalid customer access code for this link.'::TEXT,
-      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
     RETURN;
   END IF;
 
   IF v_lic.activation_status IN ('disabled', 'revoked') THEN
     RETURN QUERY SELECT FALSE, ('LICENSE_' || upper(v_lic.activation_status))::TEXT,
       ('This license has been ' || v_lic.activation_status || '. Contact administrator.')::TEXT,
-      v_lic.id, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
+      v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
       v_lic.max_generations, v_lic.generations_used, '[]'::jsonb;
     RETURN;
   END IF;
@@ -568,8 +618,8 @@ BEGIN
         'displayName', cw.display_name,
         'partnerName', cw.partner_name,
         'publicSlug', gl.public_slug,
-        'publicUrl', '/site/' || gl.public_slug,
-        'worldUrl', '/site/' || gl.public_slug || '/world.html',
+        'publicUrl', '/website/' || gl.public_slug,
+        'worldUrl', '/website/' || gl.public_slug || '/world.html',
         'createdAt', cw.created_at
       )
       ORDER BY cw.generation_number ASC
@@ -582,18 +632,21 @@ BEGIN
 
   RETURN QUERY SELECT
     TRUE, 'ACTIVATED'::TEXT, 'License verified.'::TEXT,
-    v_lic.id, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
+    v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
     v_lic.max_generations, v_lic.generations_used, v_sites;
 END;
 $$;
 
--- Customer: Validate Active Session Token
+-- Customer: Validate Active Session Token (optionally scoped to URL token or license ID)
 CREATE OR REPLACE FUNCTION public.saas_validate_session(
-  p_session_token_hash TEXT
+  p_session_token_hash TEXT,
+  p_expected_url_token_hash TEXT DEFAULT NULL,
+  p_expected_license_id UUID DEFAULT NULL
 )
 RETURNS TABLE (
   valid BOOLEAN,
   license_id UUID,
+  url_token_prefix TEXT,
   code_prefix TEXT,
   customer_label TEXT,
   activation_status TEXT,
@@ -612,7 +665,7 @@ DECLARE
   v_sites JSONB;
 BEGIN
   IF p_session_token_hash IS NULL OR length(p_session_token_hash) <> 64 THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
     RETURN;
   END IF;
 
@@ -624,13 +677,23 @@ BEGIN
   LIMIT 1;
 
   IF NOT FOUND THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
     RETURN;
   END IF;
 
   SELECT * INTO v_lic FROM public.licenses l WHERE l.id = v_sess.license_id;
   IF NOT FOUND OR v_lic.activation_status IN ('disabled', 'revoked') THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
+    RETURN;
+  END IF;
+
+  IF p_expected_url_token_hash IS NOT NULL AND v_lic.url_token_hash IS DISTINCT FROM p_expected_url_token_hash THEN
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
+    RETURN;
+  END IF;
+
+  IF p_expected_license_id IS NOT NULL AND v_lic.id IS DISTINCT FROM p_expected_license_id THEN
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
     RETURN;
   END IF;
 
@@ -644,8 +707,8 @@ BEGIN
         'displayName', cw.display_name,
         'partnerName', cw.partner_name,
         'publicSlug', gl.public_slug,
-        'publicUrl', '/site/' || gl.public_slug,
-        'worldUrl', '/site/' || gl.public_slug || '/world.html',
+        'publicUrl', '/website/' || gl.public_slug,
+        'worldUrl', '/website/' || gl.public_slug || '/world.html',
         'createdAt', cw.created_at
       )
       ORDER BY cw.generation_number ASC
@@ -657,7 +720,7 @@ BEGIN
   WHERE cw.license_id = v_lic.id;
 
   RETURN QUERY SELECT
-    TRUE, v_lic.id, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
+    TRUE, v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
     v_lic.max_generations, v_lic.generations_used, v_sess.device_label, v_sites;
 END;
 $$;
@@ -668,6 +731,7 @@ CREATE OR REPLACE FUNCTION public.saas_recover_session(
   p_recovery_code_hash TEXT,
   p_new_session_token_hash TEXT,
   p_new_recovery_code_hash TEXT,
+  p_url_token_hash TEXT DEFAULT NULL,
   p_license_id UUID DEFAULT NULL,
   p_device_label TEXT DEFAULT 'Recovered Browser',
   p_user_agent_hash TEXT DEFAULT ''
@@ -675,6 +739,7 @@ CREATE OR REPLACE FUNCTION public.saas_recover_session(
 RETURNS TABLE (
   ok BOOLEAN,
   license_id UUID,
+  url_token_prefix TEXT,
   code_prefix TEXT,
   customer_label TEXT,
   activation_status TEXT,
@@ -693,11 +758,12 @@ BEGIN
   SELECT * INTO v_lic
   FROM public.licenses l
   WHERE l.code_hash = p_code_hash
+    AND (p_url_token_hash IS NULL OR l.url_token_hash = p_url_token_hash)
     AND (p_license_id IS NULL OR l.id = p_license_id)
   LIMIT 1;
 
   IF NOT FOUND OR v_lic.activation_status IN ('disabled', 'revoked') THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
     RETURN;
   END IF;
 
@@ -705,7 +771,7 @@ BEGIN
     SELECT 1 FROM public.customer_sessions s
     WHERE s.license_id = v_lic.id AND s.recovery_code_hash = p_recovery_code_hash
   ) THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
     RETURN;
   END IF;
 
@@ -729,8 +795,8 @@ BEGIN
         'displayName', cw.display_name,
         'partnerName', cw.partner_name,
         'publicSlug', gl.public_slug,
-        'publicUrl', '/site/' || gl.public_slug,
-        'worldUrl', '/site/' || gl.public_slug || '/world.html',
+        'publicUrl', '/website/' || gl.public_slug,
+        'worldUrl', '/website/' || gl.public_slug || '/world.html',
         'createdAt', cw.created_at
       )
       ORDER BY cw.generation_number ASC
@@ -742,7 +808,7 @@ BEGIN
   WHERE cw.license_id = v_lic.id;
 
   RETURN QUERY SELECT
-    TRUE, v_lic.id, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
+    TRUE, v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
     v_lic.max_generations, v_lic.generations_used, v_sites;
 END;
 $$;
@@ -1050,15 +1116,74 @@ BEGIN
 END;
 $$;
 
--- Privileges (works cleanly with both `service_role` AND server-mediated `anon` calls)
-GRANT EXECUTE ON FUNCTION public.saas_admin_create_license(UUID, TEXT, TEXT, TEXT, INTEGER) TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.saas_admin_list_licenses() TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.saas_admin_set_status(UUID, TEXT) TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.saas_admin_reissue_code(UUID, TEXT, TEXT) TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.saas_lookup_license_public(UUID) TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.saas_activate_license(TEXT, TEXT, TEXT, UUID, TEXT, TEXT) TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.saas_validate_session(TEXT) TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.saas_recover_session(TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT) TO service_role, anon, authenticated;
+-- 10. Database-Level Admin Role Registry & JWT Role Verification
+CREATE TABLE IF NOT EXISTS public.admin_users (
+  user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'superadmin')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.admin_users FROM anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.saas_verify_admin_user()
+RETURNS TABLE (
+  is_admin BOOLEAN,
+  role TEXT,
+  user_id UUID,
+  email TEXT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+DECLARE
+  v_uid UUID;
+  v_email TEXT;
+  v_table_role TEXT;
+  v_table_email TEXT;
+BEGIN
+  v_uid := auth.uid();
+  v_email := lower(trim(COALESCE(auth.jwt() ->> 'email', '')));
+  IF v_uid IS NULL THEN
+    RETURN QUERY SELECT FALSE, NULL::TEXT, NULL::UUID, NULL::TEXT;
+    RETURN;
+  END IF;
+
+  SELECT au.role, au.email
+  INTO v_table_role, v_table_email
+  FROM public.admin_users au
+  WHERE au.user_id = v_uid
+  LIMIT 1;
+
+  IF v_table_role IS NOT NULL THEN
+    RETURN QUERY SELECT TRUE, v_table_role, v_uid, COALESCE(NULLIF(v_table_email, ''), v_email);
+    RETURN;
+  END IF;
+
+  RETURN QUERY SELECT FALSE, NULL::TEXT, v_uid, v_email;
+END;
+$$;
+
+-- Privileges: Admin functions restricted strictly to authenticated users (+ internal public.admin_users check);
+-- customer/public runtime functions support server-mediated calls cleanly.
+REVOKE ALL ON FUNCTION public.saas_admin_create_license(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.saas_admin_list_licenses() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.saas_admin_set_status(UUID, TEXT) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.saas_admin_reissue_code(UUID, TEXT, TEXT) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.saas_verify_admin_user() FROM PUBLIC, anon;
+
+GRANT EXECUTE ON FUNCTION public.saas_admin_create_license(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.saas_admin_list_licenses() TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.saas_admin_set_status(UUID, TEXT) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.saas_admin_reissue_code(UUID, TEXT, TEXT) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.saas_verify_admin_user() TO authenticated, service_role;
+
+GRANT EXECUTE ON FUNCTION public.saas_lookup_license_public(TEXT, UUID) TO service_role, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.saas_activate_license(TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT) TO service_role, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.saas_validate_session(TEXT, TEXT, UUID) TO service_role, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.saas_recover_session(TEXT, TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT) TO service_role, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.saas_revoke_session(TEXT) TO service_role, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.saas_reserve_generation_slot(UUID, UUID) TO service_role, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.saas_commit_generation(UUID, UUID, TEXT, TEXT, JSONB, TEXT, JSONB) TO service_role, anon, authenticated;

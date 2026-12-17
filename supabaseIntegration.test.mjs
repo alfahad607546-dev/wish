@@ -323,9 +323,21 @@ test("Supabase works with ONLY SUPABASE_URL + SUPABASE_ANON_KEY, @supabase/supab
   assert.equal(JSON.parse((await callHandler(handler, "GET", `/api/public/sites/${createdB.publicSlug}`)).body).personName, "Deepa");
 });
 
-test("Clean /site/{slug}, /site/{slug}/world.html, and /edit/{slug} routes and relative assets serve HTTP 200", async () => {
+test("Clean /website/{slug}, /customer/{token}/studio, /site/{slug}, and /edit/{slug} routes and relative assets serve HTTP 200", async () => {
   const handler = createRequestHandler();
   const routes = [
+    "/website/kayal-1234",
+    "/website/styles.css",
+    "/website/emerald-heart.png",
+    "/website/main.js",
+    "/website/kayal-1234/world.html",
+    "/website/kayal-1234/world.css",
+    "/website/kayal-1234/worldMain.js",
+    "/website/kayal-1234/three.module.js",
+    "/customer/token12345678",
+    "/customer/token12345678/studio",
+    "/customer/studio.css",
+    "/customer/studio.js",
     "/site/kayal-1234",
     "/site/styles.css",
     "/site/emerald-heart.png",
@@ -347,6 +359,13 @@ test("Clean /site/{slug}, /site/{slug}/world.html, and /edit/{slug} routes and r
 test("Zero service role keys or database internals appear in frontend files or backend code", async () => {
   const frontendFiles = [
     "index.html",
+    "admin.html",
+    "adminAuthClient.js",
+    "adminLogin.js",
+    "admin.js",
+    "customer.html",
+    "customerVerify.js",
+    "studio.html",
     "entry.html",
     "world.html",
     "main.js",
@@ -390,6 +409,10 @@ test("Flat api/ folder contains no nested subfolders and exposes clean Vercel re
   const vercelCfg = JSON.parse(vercelRaw);
   assert.equal(vercelCfg.outputDirectory, undefined);
   assert.equal(vercelCfg.functions, undefined);
+  assert.ok(vercelCfg.rewrites.some((r) => r.source === "/website/:slug/world.html" && r.destination === "/world.html"));
+  assert.ok(vercelCfg.rewrites.some((r) => r.source === "/website/:slug" && r.destination === "/entry.html"));
+  assert.ok(vercelCfg.rewrites.some((r) => r.source === "/customer/:token/studio" && r.destination === "/studio.html"));
+  assert.ok(vercelCfg.rewrites.some((r) => r.source === "/customer/:token" && r.destination === "/customer.html"));
   assert.ok(vercelCfg.rewrites.some((r) => r.source === "/site/:slug/world.html" && r.destination === "/world.html"));
   assert.ok(vercelCfg.rewrites.some((r) => r.source === "/site/:slug" && r.destination === "/entry.html"));
   assert.ok(vercelCfg.rewrites.some((r) => r.destination.includes("/api/public-site?slug=:slug")));

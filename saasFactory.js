@@ -70,7 +70,9 @@ export function getSaasService({ rootDir = __dirname, persistenceDir = null, env
           }
         : () => getResolvedAdminSecret(env);
 
-  const service = new SaasService(repository, { adminSecret: secretResolver });
+  const service = new SaasService(repository, {
+    adminSecret: secretResolver,
+  });
 
   if (env === process.env && adminSecret === null) {
     cachedSaasService = service;

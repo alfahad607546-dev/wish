@@ -179,7 +179,7 @@ export function extractPublicSiteSlug(loc = typeof window !== "undefined" ? wind
     if (qSlug && /^[a-zA-Z0-9_-]{3,80}$/.test(qSlug)) {
       return qSlug;
     }
-    const pathMatch = /^\/site\/([a-zA-Z0-9_-]{3,80})(?:\/|$)/.exec(loc.pathname || "");
+    const pathMatch = /^\/(?:website|site)\/([a-zA-Z0-9_-]{3,80})(?:\/|$)/.exec(loc.pathname || "");
     if (pathMatch) {
       return pathMatch[1];
     }
@@ -366,9 +366,12 @@ export function applyCustomerToWorldDocument(doc, publicData) {
   }
 
   // 3. Preserve Stage 01 & Replay links scoped cleanly to review mode or this customer's public URL
+  const isWebsitePrefix =
+    publicData.publicUrl?.startsWith("/website/") ||
+    (typeof window !== "undefined" && String(window.location?.pathname || "").startsWith("/website/"));
   const publicSiteHref = publicData.isReviewDraft
     ? "/review"
-    : `/site/${encodeURIComponent(publicData.publicSlug)}`;
+    : publicData.publicUrl || `${isWebsitePrefix ? "/website" : "/site"}/${encodeURIComponent(publicData.publicSlug)}`;
   doc.querySelectorAll('a[href="./entry.html"], a[href="./index.html"]').forEach((link) => {
     link.setAttribute("href", publicSiteHref);
   });

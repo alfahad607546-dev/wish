@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#08080b" />
+  <title>Customer License Verification — Our Little World</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/studio.css?v=8" />
+</head>
+
+<body>
+  <header class="studio-topbar">
+    <div class="studio-brand">
+      <span class="brand-emblem" aria-hidden="true">✦</span>
+      <div>
+        <span class="brand-kicker">PRIVATE CUSTOMER ACCESS</span>
+        <strong class="brand-name">Our Little World Personalization</strong>
+      </div>
+    </div>
+
+    <div class="studio-topbar-actions">
+      <span class="mode-pill" id="verify-mode-pill">Verifying Link…</span>
+    </div>
+  </header>
+
+  <main class="studio-shell">
+    <!-- Customer Access-Code Verification Page (NO customization editor rendered here) -->
+    <section class="saas-gate-wrap" id="license-gate-panel">
+      <div class="saas-gate-card">
+        <p class="eyebrow-gold">CUSTOMER ACCESS VERIFICATION</p>
+        <h1 id="license-gate-heading">Verify Your Customer Access Code</h1>
+        <p class="saas-gate-sub" id="license-gate-sub">
+          Checking your private customer link…
+        </p>
+
+        <div id="verify-forms-wrap" hidden>
+          <div class="saas-gate-tabs" role="tablist">
+            <button type="button" class="saas-gate-tab is-active" id="gate-tab-activate">Enter Access Code</button>
+            <button type="button" class="saas-gate-tab" id="gate-tab-recover">Recover Session</button>
+          </div>
+
+          <form id="license-activate-form" class="saas-form-stack" novalidate>
+            <label class="field-label">
+              <span>Customer Access Code <em class="req">*</em></span>
+              <input
+                type="text"
+                id="license-code-input"
+                class="saas-license-input"
+                maxlength="32"
+                required
+                autocomplete="off"
+                placeholder="BDAY-XXXX-YYYY"
+              />
+            </label>
+            <button type="submit" id="license-activate-btn" class="btn-gold btn-gold--lg">
+              Verify &amp; Open Studio
+            </button>
+          </form>
+
+          <form id="license-recover-form" class="saas-form-stack" hidden novalidate>
+            <label class="field-label">
+              <span>Customer Access Code <em class="req">*</em></span>
+              <input
+                type="text"
+                id="recover-license-input"
+                class="saas-license-input"
+                maxlength="32"
+                required
+                autocomplete="off"
+                placeholder="BDAY-XXXX-YYYY"
+              />
+            </label>
+            <label class="field-label">
+              <span>Session Recovery Key <em class="req">*</em></span>
+              <input
+                type="text"
+                id="recover-key-input"
+                class="saas-license-input"
+                maxlength="32"
+                required
+                autocomplete="off"
+                placeholder="SRK-XXXXXXXXXXXX"
+              />
+            </label>
+            <button type="submit" id="license-recover-btn" class="btn-gold btn-gold--lg">
+              Recover Studio Session
+            </button>
+          </form>
+        </div>
+
+        <div class="form-error-banner" id="license-gate-error" hidden></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="studio-footer">
+    <span>Server-Verified Customer Access · Private License Required</span>
+  </footer>
+
+  <script type="module" src="/customerVerify.js?v=1"></script>
+</body>
+
+</html>

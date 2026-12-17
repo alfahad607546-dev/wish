@@ -12,7 +12,7 @@
     href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="./studio.css?v=7" />
+  <link rel="stylesheet" href="/studio.css?v=8" />
 </head>
 
 <body>
@@ -26,38 +26,23 @@
     </div>
 
     <div class="studio-topbar-actions">
-      <span class="mode-pill" id="admin-status-pill">Admin Sign In</span>
+      <span class="mode-pill" id="admin-status-pill">Verifying Admin…</span>
       <button type="button" id="admin-logout-btn" class="btn-ghost-white" hidden>Sign Out</button>
-      <a href="/" class="topbar-link">Customer Portal ↗</a>
     </div>
   </header>
 
   <main class="studio-shell">
-    <!-- Admin Login Gate -->
+    <!-- Session Check Gate (Redirects unauthenticated visitors straight to / Admin Login) -->
     <section class="saas-gate-wrap" id="admin-login-section">
       <div class="saas-gate-card">
         <p class="eyebrow-gold">RESTRICTED ADMINISTRATIVE ACCESS</p>
-        <h1>Sign In to License Console</h1>
+        <h1>Verifying Administrator Session…</h1>
         <p class="saas-gate-sub">
-          Enter your server administrator passcode to generate unique customer customization links, access codes,
-          and monitor permanent generation usage.
+          Only authenticated administrators can view this dashboard. Unauthenticated visitors are redirected to Admin Sign In.
         </p>
-
-        <form id="admin-login-form" class="saas-form-stack" novalidate>
-          <label class="field-label">
-            <span>Administrator Passcode <em class="req">*</em></span>
-            <input
-              type="password"
-              id="admin-passcode-input"
-              required
-              autocomplete="current-password"
-              placeholder="Enter ADMIN_ACCESS_SECRET"
-            />
-          </label>
-          <button type="submit" id="admin-login-btn" class="btn-gold btn-gold--lg">
-            Unlock Admin Console
-          </button>
-        </form>
+        <div class="btn-row" style="margin-top: 14px;">
+          <a href="/" class="btn-gold">Go to Admin Login</a>
+        </div>
         <div class="form-error-banner" id="admin-login-error" hidden></div>
       </div>
     </section>
@@ -190,7 +175,8 @@
     </section>
   </main>
 
-  <script type="module" src="./admin.js?v=2"></script>
+  <script src="/supabase.umd.js"></script>
+  <script type="module" src="/admin.js?v=6"></script>
 </body>
 
 </html>

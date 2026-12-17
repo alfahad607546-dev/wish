@@ -29,6 +29,7 @@ export class MockSaasRepository {
   constructor({ persistenceDir = null } = {}) {
     this.persistenceDir = persistenceDir;
     this.licensesById = new Map();
+    this.licenseIdByUrlTokenHash = new Map();
     this.licenseIdByCodeHash = new Map();
     this.sessionsByTokenHash = new Map();
     this.websitesById = new Map();
@@ -51,6 +52,7 @@ export class MockSaasRepository {
       const parsed = JSON.parse(raw);
       for (const lic of parsed.licenses || []) {
         this.licensesById.set(lic.id, lic);
+        if (lic.urlTokenHash) this.licenseIdByUrlTokenHash.set(lic.urlTokenHash, lic.id);
         this.licenseIdByCodeHash.set(lic.codeHash, lic.id);
       }
       for (const sess of parsed.sessions || []) {
@@ -99,9 +101,14 @@ export class MockSaasRepository {
     if (this.licenseIdByCodeHash.has(record.codeHash)) {
       throw new Error("Duplicate license code hash.");
     }
+    if (record.urlTokenHash && this.licenseIdByUrlTokenHash.has(record.urlTokenHash)) {
+      throw new Error("Duplicate customer token hash.");
+    }
     const stored = structuredClone(record);
     delete stored.codeCiphertext;
+    delete stored.rawUrlToken;
     this.licensesById.set(stored.id, stored);
+    if (stored.urlTokenHash) this.licenseIdByUrlTokenHash.set(stored.urlTokenHash, stored.id);
     this.licenseIdByCodeHash.set(stored.codeHash, stored.id);
     await this._persist();
     return structuredClone(stored);
@@ -120,7 +127,7 @@ export class MockSaasRepository {
             displayName: w.displayName,
             partnerName: w.partnerName,
             publicSlug: link?.publicSlug || null,
-            publicUrl: link?.publicSlug ? `/site/${link.publicSlug}` : null,
+            publicUrl: link?.publicSlug ? `/website/${link.publicSlug}` : null,
             isActive: link?.isActive !== false,
             viewCount: link?.viewCount || 0,
             createdAt: w.createdAt,
@@ -134,11 +141,21 @@ export class MockSaasRepository {
     return list;
   }
 
-  async findLicenseByCodeHash(codeHash, expectedLicenseId = null) {
+  async findLicenseByCodeHash(codeHash, expectedLicenseId = null, expectedUrlTokenHash = null) {
     await this.ensureLoaded();
     const id = this.licenseIdByCodeHash.get(codeHash);
     if (!id) return null;
     if (expectedLicenseId && id !== expectedLicenseId) return null;
+    const lic = this.licensesById.get(id);
+    if (!lic) return null;
+    if (expectedUrlTokenHash && lic.urlTokenHash !== expectedUrlTokenHash) return null;
+    return structuredClone(lic);
+  }
+
+  async findLicenseByTokenHash(urlTokenHash) {
+    await this.ensureLoaded();
+    const id = this.licenseIdByUrlTokenHash.get(urlTokenHash);
+    if (!id) return null;
     const lic = this.licensesById.get(id);
     return lic ? structuredClone(lic) : null;
   }
@@ -194,10 +211,11 @@ export class MockSaasRepository {
   async activateLicenseWithSession({
     codeHash,
     expectedLicenseId = null,
+    expectedUrlTokenHash = null,
     sessionRecord,
   }) {
     await this.ensureLoaded();
-    const lic = await this.findLicenseByCodeHash(codeHash, expectedLicenseId);
+    const lic = await this.findLicenseByCodeHash(codeHash, expectedLicenseId, expectedUrlTokenHash);
     if (!lic) {
       return { ok: false, errorCode: "INVALID_LICENSE", errorMessage: "Invalid customer access code for this link." };
     }
@@ -228,13 +246,15 @@ export class MockSaasRepository {
     };
   }
 
-  async findValidSessionByTokenHash(sessionTokenHash) {
+  async findValidSessionByTokenHash(sessionTokenHash, { expectedUrlTokenHash = null, expectedLicenseId = null } = {}) {
     await this.ensureLoaded();
     const sess = this.sessionsByTokenHash.get(sessionTokenHash);
     if (!sess || !sess.isActive) return null;
     if (new Date(sess.expiresAt).getTime() <= Date.now()) return null;
     const lic = this.licensesById.get(sess.licenseId);
     if (!lic || lic.activationStatus === "disabled" || lic.activationStatus === "revoked") return null;
+    if (expectedUrlTokenHash && lic.urlTokenHash !== expectedUrlTokenHash) return null;
+    if (expectedLicenseId && lic.id !== expectedLicenseId) return null;
 
     sess.lastSeenAt = new Date().toISOString();
     await this._persist();
@@ -246,9 +266,9 @@ export class MockSaasRepository {
     };
   }
 
-  async recoverSessionWithCode({ licenseId = null, codeHash, recoveryCodeHash, newSession }) {
+  async recoverSessionWithCode({ licenseId = null, expectedUrlTokenHash = null, codeHash, recoveryCodeHash, newSession }) {
     await this.ensureLoaded();
-    const lic = await this.findLicenseByCodeHash(codeHash, licenseId);
+    const lic = await this.findLicenseByCodeHash(codeHash, licenseId, expectedUrlTokenHash);
     if (!lic || lic.activationStatus === "disabled" || lic.activationStatus === "revoked") return null;
 
     let matched = false;
@@ -295,8 +315,8 @@ export class MockSaasRepository {
           displayName: w.displayName,
           partnerName: w.partnerName,
           publicSlug: link?.publicSlug || null,
-          publicUrl: link?.publicSlug ? `/site/${link.publicSlug}` : null,
-          worldUrl: link?.publicSlug ? `/site/${link.publicSlug}/world.html` : null,
+          publicUrl: link?.publicSlug ? `/website/${link.publicSlug}` : null,
+          worldUrl: link?.publicSlug ? `/website/${link.publicSlug}/world.html` : null,
           createdAt: w.createdAt,
         });
       }
@@ -514,10 +534,136 @@ export class MockSaasRepository {
 export class SupabaseSaasRepository {
   constructor({ supabaseUrl, apiKey, serviceRoleKey = "", bucketName = SAAS_STORAGE_BUCKET, fetchImpl = null } = {}) {
     this.baseUrl = String(supabaseUrl || "").replace(/\/$/, "");
+    this.anonKey = String(apiKey || serviceRoleKey || "");
     this.apiKey = String(serviceRoleKey || apiKey || "");
     this.bucketName = bucketName;
     this.fetch = fetchImpl || null;
     this.client = this._makeClient();
+  }
+
+  getPublicAuthConfig() {
+    if (!this.baseUrl || !this.anonKey) return null;
+    return {
+      supabaseUrl: this.baseUrl,
+      supabaseAnonKey: this.anonKey,
+    };
+  }
+
+  async verifySupabaseAdminJwt(accessToken) {
+    const token = String(accessToken || "").trim();
+    if (!token || !this.baseUrl || !this.anonKey) {
+      return { ok: false, status: 401, code: "INVALID_TOKEN", errors: ["Missing authentication token."] };
+    }
+    const doFetch = this.fetch || fetch;
+
+    let user = null;
+    try {
+      const userRes = await doFetch(`${this.baseUrl}/auth/v1/user`, {
+        method: "GET",
+        headers: {
+          apikey: this.anonKey,
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!userRes.ok) {
+        return {
+          ok: false,
+          status: 401,
+          code: "INVALID_SESSION",
+          errors: ["Supabase session is invalid or expired. Please sign in again."],
+        };
+      }
+      user = await userRes.json();
+    } catch (err) {
+      return {
+        ok: false,
+        status: 503,
+        code: "AUTH_UNREACHABLE",
+        errors: [`Unable to verify session with Supabase Auth: ${err?.message || "network error"}`],
+      };
+    }
+
+    if (!user?.id || !user?.email) {
+      return { ok: false, status: 401, code: "INVALID_USER", errors: ["Authenticated user details missing."] };
+    }
+
+    // Verify admin privileges strictly against public.admin_users by authenticated user ID (via SECURITY DEFINER RPC)
+    let rpcDiag = "";
+    let shouldTryTableQuery = false;
+    try {
+      const rpcRes = await doFetch(`${this.baseUrl}/rest/v1/rpc/saas_verify_admin_user`, {
+        method: "POST",
+        headers: {
+          apikey: this.anonKey,
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      });
+      if (rpcRes.ok) {
+        const rows = await rpcRes.json();
+        const row = Array.isArray(rows) ? rows[0] : rows;
+        const verifiedUidMatch = !row?.user_id || String(row.user_id) === String(user.id);
+        if (row?.is_admin === true && verifiedUidMatch) {
+          return {
+            ok: true,
+            user: {
+              id: user.id,
+              email: user.email,
+              role: row.role || "admin",
+            },
+          };
+        }
+      } else {
+        const errBody = await rpcRes.json().catch(() => null);
+        if (errBody?.code === "PGRST202") {
+          shouldTryTableQuery = true;
+          rpcDiag = " Execute supabase-saas-migration.sql in Supabase SQL Editor to install saas_verify_admin_user().";
+        }
+      }
+    } catch {
+      // Fall through to strict rejection / fallback check
+    }
+
+    // Non-bypassing RLS table fallback ONLY when saas_verify_admin_user() RPC isn't installed yet
+    if (shouldTryTableQuery) {
+      try {
+        const tblRes = await doFetch(
+          `${this.baseUrl}/rest/v1/admin_users?user_id=eq.${encodeURIComponent(user.id)}&select=user_id,email,role&limit=1`,
+          {
+            method: "GET",
+            headers: {
+              apikey: this.anonKey,
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        );
+        if (tblRes.ok) {
+          const rows = await tblRes.json();
+          const row = Array.isArray(rows) ? rows[0] : null;
+          const validRole = ["admin", "superadmin"].includes(String(row?.role || "").toLowerCase());
+          if (row && String(row.user_id) === String(user.id) && validRole) {
+            return {
+              ok: true,
+              user: {
+                id: user.id,
+                email: user.email,
+                role: row.role,
+              },
+            };
+          }
+        }
+      } catch {
+        // Reject cleanly below
+      }
+    }
+
+    return {
+      ok: false,
+      status: 403,
+      code: "ADMIN_ROLE_REQUIRED",
+      errors: [`Access denied: ${user.email} is not registered in public.admin_users.${rpcDiag}`],
+    };
   }
 
   _makeClient(extraHeaders = {}) {
@@ -528,6 +674,10 @@ export class SupabaseSaasRepository {
         headers: extraHeaders,
       },
     });
+  }
+
+  _adminRpcClient(adminJwt = null) {
+    return adminJwt ? this._makeClient({ Authorization: `Bearer ${adminJwt}` }) : this.client;
   }
 
   _diag(stage, error) {
@@ -548,6 +698,7 @@ export class SupabaseSaasRepository {
     if (!row) return null;
     return {
       id: row.id,
+      urlTokenPrefix: row.url_token_prefix || "",
       codePrefix: row.code_prefix,
       customerLabel: row.customer_label || "",
       activationStatus: row.activation_status,
@@ -561,9 +712,12 @@ export class SupabaseSaasRepository {
     };
   }
 
-  async createLicense(rec) {
-    const { data, error } = await this.client.rpc("saas_admin_create_license", {
+  async createLicense(rec, { adminJwt = null } = {}) {
+    const client = this._adminRpcClient(adminJwt);
+    const { data, error } = await client.rpc("saas_admin_create_license", {
       p_id: rec.id,
+      p_url_token_hash: rec.urlTokenHash,
+      p_url_token_prefix: rec.urlTokenPrefix || "",
       p_code_hash: rec.codeHash,
       p_code_prefix: rec.codePrefix,
       p_customer_label: rec.customerLabel || "Customer",
@@ -575,24 +729,40 @@ export class SupabaseSaasRepository {
     return this._rowToLicense(row);
   }
 
-  async listLicensesWithWebsites() {
-    const { data, error } = await this.client.rpc("saas_admin_list_licenses");
+  async listLicensesWithWebsites({ adminJwt = null } = {}) {
+    const client = this._adminRpcClient(adminJwt);
+    const { data, error } = await client.rpc("saas_admin_list_licenses");
     if (error) throw this._diag("Supabase license list failed", error);
     return (Array.isArray(data) ? data : []).map((row) => this._rowToLicense(row));
   }
 
   async findLicenseById(licenseId) {
-    if (!isSafeIdentifier(licenseId)) return null;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(licenseId || "").trim())) {
+      return null;
+    }
     const { data, error } = await this.client.rpc("saas_lookup_license_public", {
-      p_license_id: licenseId,
+      p_token_hash: null,
+      p_license_id: String(licenseId).trim(),
     });
     if (error) throw this._diag("Supabase license lookup failed", error);
     const row = Array.isArray(data) ? data[0] : data;
     return row ? this._rowToLicense(row) : null;
   }
 
-  async updateLicenseStatus(licenseId, activationStatus) {
-    const { data, error } = await this.client.rpc("saas_admin_set_status", {
+  async findLicenseByTokenHash(urlTokenHash) {
+    if (!/^[0-9a-f]{64}$/i.test(String(urlTokenHash || "").trim())) return null;
+    const { data, error } = await this.client.rpc("saas_lookup_license_public", {
+      p_token_hash: String(urlTokenHash).trim(),
+      p_license_id: null,
+    });
+    if (error) throw this._diag("Supabase license token lookup failed", error);
+    const row = Array.isArray(data) ? data[0] : data;
+    return row ? this._rowToLicense(row) : null;
+  }
+
+  async updateLicenseStatus(licenseId, activationStatus, { adminJwt = null } = {}) {
+    const client = this._adminRpcClient(adminJwt);
+    const { data, error } = await client.rpc("saas_admin_set_status", {
       p_license_id: licenseId,
       p_activation_status: activationStatus,
     });
@@ -601,8 +771,9 @@ export class SupabaseSaasRepository {
     return row ? this._rowToLicense(row) : null;
   }
 
-  async reissueLicenseCode(licenseId, newCodeHash, newCodePrefix) {
-    const { data, error } = await this.client.rpc("saas_admin_reissue_code", {
+  async reissueLicenseCode(licenseId, newCodeHash, newCodePrefix, { adminJwt = null } = {}) {
+    const client = this._adminRpcClient(adminJwt);
+    const { data, error } = await client.rpc("saas_admin_reissue_code", {
       p_license_id: licenseId,
       p_new_code_hash: newCodeHash,
       p_new_code_prefix: newCodePrefix,
@@ -612,11 +783,12 @@ export class SupabaseSaasRepository {
     return row ? this._rowToLicense(row) : null;
   }
 
-  async activateLicenseWithSession({ codeHash, expectedLicenseId = null, sessionRecord }) {
+  async activateLicenseWithSession({ codeHash, expectedLicenseId = null, expectedUrlTokenHash = null, sessionRecord }) {
     const { data, error } = await this.client.rpc("saas_activate_license", {
       p_code_hash: codeHash,
       p_session_token_hash: sessionRecord.sessionTokenHash,
       p_recovery_code_hash: sessionRecord.recoveryCodeHash,
+      p_url_token_hash: expectedUrlTokenHash || null,
       p_license_id: expectedLicenseId || null,
       p_device_label: sessionRecord.deviceLabel || "Authorized Browser",
       p_user_agent_hash: sessionRecord.userAgentHash || "",
@@ -634,6 +806,7 @@ export class SupabaseSaasRepository {
       ok: true,
       license: {
         id: row.license_id,
+        urlTokenPrefix: row.url_token_prefix || "",
         codePrefix: row.code_prefix,
         customerLabel: row.customer_label || "",
         activationStatus: row.activation_status,
@@ -645,9 +818,11 @@ export class SupabaseSaasRepository {
     };
   }
 
-  async findValidSessionByTokenHash(sessionTokenHash) {
+  async findValidSessionByTokenHash(sessionTokenHash, { expectedUrlTokenHash = null, expectedLicenseId = null } = {}) {
     const { data, error } = await this.client.rpc("saas_validate_session", {
       p_session_token_hash: sessionTokenHash,
+      p_expected_url_token_hash: expectedUrlTokenHash || null,
+      p_expected_license_id: expectedLicenseId || null,
     });
     if (error || !data) return null;
     const row = Array.isArray(data) ? data[0] : data;
@@ -659,6 +834,7 @@ export class SupabaseSaasRepository {
       },
       license: {
         id: row.license_id,
+        urlTokenPrefix: row.url_token_prefix || "",
         codePrefix: row.code_prefix,
         customerLabel: row.customer_label || "",
         activationStatus: row.activation_status,
@@ -669,12 +845,13 @@ export class SupabaseSaasRepository {
     };
   }
 
-  async recoverSessionWithCode({ licenseId = null, codeHash, recoveryCodeHash, newSession }) {
+  async recoverSessionWithCode({ licenseId = null, expectedUrlTokenHash = null, codeHash, recoveryCodeHash, newSession }) {
     const { data, error } = await this.client.rpc("saas_recover_session", {
       p_code_hash: codeHash,
       p_recovery_code_hash: recoveryCodeHash,
       p_new_session_token_hash: newSession.sessionTokenHash,
       p_new_recovery_code_hash: newSession.recoveryCodeHash,
+      p_url_token_hash: expectedUrlTokenHash || null,
       p_license_id: licenseId || null,
       p_device_label: newSession.deviceLabel || "Recovered Browser",
       p_user_agent_hash: newSession.userAgentHash || "",
@@ -686,6 +863,7 @@ export class SupabaseSaasRepository {
       session: newSession,
       license: {
         id: row.license_id,
+        urlTokenPrefix: row.url_token_prefix || "",
         codePrefix: row.code_prefix,
         customerLabel: row.customer_label || "",
         activationStatus: row.activation_status,
@@ -703,8 +881,12 @@ export class SupabaseSaasRepository {
     return !error;
   }
 
-  async listWebsitesForLicense(licenseId) {
-    const list = await this.listLicensesWithWebsites();
+  async listWebsitesForLicense(licenseId, { sessionTokenHash = null, adminJwt = null } = {}) {
+    if (sessionTokenHash) {
+      const sess = await this.findValidSessionByTokenHash(sessionTokenHash);
+      return sess?.websites || [];
+    }
+    const list = await this.listLicensesWithWebsites({ adminJwt });
     const found = list.find((l) => l.id === licenseId);
     return found?.websites || [];
   }

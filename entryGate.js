@@ -17,9 +17,9 @@ export function resolveEntryContext(loc = typeof window !== "undefined" ? window
     if (path === "/review" || path === "/review/world.html" || params.get("review") === "draft") {
       isReview = true;
     }
-    const pathMatch = /^\/site\/([a-zA-Z0-9_-]{3,80})(?:\/|$)/.exec(path);
+    const pathMatch = /^\/(website|site)\/([a-zA-Z0-9_-]{3,80})(?:\/|$)/.exec(path);
     if (pathMatch) {
-      slug = pathMatch[1];
+      slug = pathMatch[2];
     } else {
       const qSlug = params.get("site");
       if (qSlug && /^[a-zA-Z0-9_-]{3,80}$/.test(qSlug)) {
@@ -30,10 +30,12 @@ export function resolveEntryContext(loc = typeof window !== "undefined" ? window
     slug = null;
   }
 
+  const routeMatch = /^\/(website|site)\//.exec(path);
+  const entryPrefix = routeMatch ? `/${routeMatch[1]}` : "/site";
   return {
     slug,
     expectedKey: isReview ? "__review__" : slug || "__demo__",
-    entryUrl: isReview ? "/review" : slug ? `/site/${encodeURIComponent(slug)}` : "./entry.html",
+    entryUrl: isReview ? "/review" : slug ? `${entryPrefix}/${encodeURIComponent(slug)}` : "./entry.html",
   };
 }
 

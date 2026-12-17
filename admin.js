@@ -1,9 +1,19 @@
+import {
+  getAdminAuthHeaders,
+  logoutAdminSession,
+  subscribeAdminAuthState,
+  verifyAdminServerSession,
+} from "./adminAuthClient.js";
+
 class AdminConsoleController {
   constructor() {
     this.licenses = [];
+    this.sessionUrls = new Map();
     this.searchTerm = "";
     this.expandedHistoryIds = new Set();
     this.isCreating = false;
+    this.isLoadingSession = true;
+    this.isRedirecting = false;
     this.cacheDom();
     this.bindEvents();
     this.checkSession();
@@ -41,9 +51,42 @@ class AdminConsoleController {
     this.tableBody = document.getElementById("licenses-table-body");
   }
 
+  async adminFetch(url, options = {}) {
+    const authHeaders = await getAdminAuthHeaders();
+    return fetch(url, {
+      credentials: "same-origin",
+      cache: "no-store",
+      ...options,
+      headers: {
+        ...authHeaders,
+        ...(options.headers || {}),
+      },
+    });
+  }
   async copyText(text, btnEl) {
     if (!text) return;
-    await navigator.clipboard?.writeText(text).catch(() => {});
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied && typeof document !== "undefined") {
+      try {
+        const tmp = document.createElement("textarea");
+        tmp.value = text;
+        tmp.setAttribute("readonly", "");
+        tmp.style.position = "fixed";
+        tmp.style.opacity = "0";
+        document.body.appendChild(tmp);
+        tmp.select();
+        document.execCommand("copy");
+        tmp.remove();
+      } catch {}
+    }
     if (btnEl) {
       const prev = btnEl.textContent;
       btnEl.textContent = "Copied ✓";
@@ -83,7 +126,8 @@ class AdminConsoleController {
     });
 
     this.logoutBtn?.addEventListener("click", async () => {
-      await fetch("/api/admin/licenses?action=logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+      this.logoutBtn.disabled = true;
+      await logoutAdminSession();
       this.showLogin();
     });
 
@@ -113,10 +157,8 @@ class AdminConsoleController {
       try {
         const clientRequestId =
           typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
-        const res = await fetch("/api/admin/licenses", {
+        const res = await this.adminFetch("/api/admin/licenses", {
           method: "POST",
-          credentials: "same-origin",
-          cache: "no-store",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             customerName,
@@ -132,7 +174,8 @@ class AdminConsoleController {
           json = null;
         }
 
-        if (res.status === 401) {
+        if (res.status === 401 || res.status === 403) {
+          await logoutAdminSession();
           this.showLogin();
           return;
         }
@@ -143,9 +186,12 @@ class AdminConsoleController {
           return;
         }
 
+        this.sessionUrls.set(json.license.id, json.license.customerUrl);
+        this.licenses = [json.license, ...this.licenses.filter((l) => l.id !== json.license.id)];
+        this.renderTable();
         this.displayIssuedCard(json.license, "Customer license generated and saved successfully");
         this.customerNameInput.value = "";
-        await this.refreshLicenses();
+        await this.refreshLicenses().catch(() => {});
       } catch (err) {
         this.createError.textContent = `Network or server error: ${err?.message || "Could not reach backend."}`;
         this.createError.hidden = false;
@@ -189,17 +235,17 @@ class AdminConsoleController {
       const reissueBtn = e.target.closest("[data-reissue-id]");
       if (reissueBtn) {
         const licenseId = reissueBtn.getAttribute("data-reissue-id");
+        this.createError.hidden = true;
         reissueBtn.disabled = true;
         try {
-          const res = await fetch("/api/admin/licenses?action=reissue", {
+          const res = await this.adminFetch("/api/admin/licenses?action=reissue", {
             method: "POST",
-            credentials: "same-origin",
-            cache: "no-store",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ licenseId }),
           });
-          const json = await res.json();
-          if (res.status === 401) {
+          const json = await res.json().catch(() => ({}));
+          if (res.status === 401 || res.status === 403) {
+            await logoutAdminSession();
             this.showLogin();
             return;
           }
@@ -209,7 +255,10 @@ class AdminConsoleController {
             return;
           }
           this.displayIssuedCard(json.license, "Replacement access code issued (previous code invalidated)");
-          await this.refreshLicenses();
+          await this.refreshLicenses().catch(() => {});
+        } catch (err) {
+          this.createError.textContent = `Could not issue replacement code: ${err?.message || "network error"}`;
+          this.createError.hidden = false;
         } finally {
           reissueBtn.disabled = false;
         }
@@ -220,20 +269,29 @@ class AdminConsoleController {
       if (actionBtn) {
         const licenseId = actionBtn.getAttribute("data-license-id");
         const activationStatus = actionBtn.getAttribute("data-license-action");
+        this.createError.hidden = true;
         actionBtn.disabled = true;
         try {
-          const res = await fetch("/api/admin/licenses", {
+          const res = await this.adminFetch("/api/admin/licenses", {
             method: "PATCH",
-            credentials: "same-origin",
-            cache: "no-store",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ licenseId, activationStatus }),
           });
-          if (res.status === 401) {
+          const json = await res.json().catch(() => ({}));
+          if (res.status === 401 || res.status === 403) {
+            await logoutAdminSession();
             this.showLogin();
             return;
           }
-          await this.refreshLicenses();
+          if (!res.ok || !json.ok) {
+            this.createError.textContent = (json.errors || ["Could not update license status."]).join(" ");
+            this.createError.hidden = false;
+            return;
+          }
+          await this.refreshLicenses().catch(() => {});
+        } catch (err) {
+          this.createError.textContent = `Could not update license status: ${err?.message || "network error"}`;
+          this.createError.hidden = false;
         } finally {
           actionBtn.disabled = false;
         }
@@ -244,8 +302,9 @@ class AdminConsoleController {
   displayIssuedCard(license, headline) {
     this.resultBannerTitle.textContent = headline;
     this.issuedCustomerName.textContent = license.customerName || license.customerLabel || "Customer";
-    this.issuedCustomerUrl.value = license.customerUrl;
-    this.issuedAccessCode.value = license.accessCode;
+    this.issuedCustomerUrl.value =
+      license.customerUrl || this.sessionUrls.get(license.id) || license.customerUrlHint || "";
+    this.issuedAccessCode.value = license.accessCode || "";
     this.issuedMaxGen.textContent = String(license.maxGenerations);
     this.issuedUsedGen.textContent = String(license.generationsUsed);
     this.issuedRemGen.textContent = String(license.generationsRemaining);
@@ -254,34 +313,79 @@ class AdminConsoleController {
   }
 
   async checkSession() {
+    this.isLoadingSession = true;
+    if (this.statusPill) this.statusPill.textContent = "Verifying Admin…";
     try {
-      const res = await fetch("/api/admin/licenses", { credentials: "same-origin", cache: "no-store" });
-      const json = await res.json();
-      if (json.authenticated) {
-        this.showAuthenticated(json.licenses || []);
-      } else {
+      const state = await verifyAdminServerSession();
+      if (state.authenticated) {
+        this.showAuthenticated(state.licenses || [], state.dbWarning || null);
+        await subscribeAdminAuthState(async (event) => {
+          if (this.isLoadingSession || this.isRedirecting) return;
+          if (event === "SIGNED_OUT") {
+            await fetch("/api/admin/licenses?action=logout", {
+              method: "POST",
+              credentials: "same-origin",
+              cache: "no-store",
+            }).catch(() => {});
+            this.showLogin();
+          }
+        });
+        return;
+      }
+
+      if (state.ok && !state.authenticated) {
+        await logoutAdminSession();
         this.showLogin();
+        return;
+      }
+
+      if (this.loginError) {
+        this.loginError.textContent = state.error || "Unable to verify administrator session.";
+        this.loginError.hidden = false;
       }
     } catch {
-      this.showLogin();
+      if (this.loginError) {
+        this.loginError.textContent = "Unable to connect to authentication server.";
+        this.loginError.hidden = false;
+      }
+    } finally {
+      this.isLoadingSession = false;
     }
   }
 
   async refreshLicenses() {
-    const res = await fetch("/api/admin/licenses", { credentials: "same-origin", cache: "no-store" });
-    const json = await res.json();
-    if (!json.authenticated) {
+    const res = await this.adminFetch("/api/admin/licenses");
+    if (res.status === 401 || res.status === 403) {
+      await logoutAdminSession();
       this.showLogin();
       return;
     }
-    this.showAuthenticated(json.licenses || []);
+    const json = await res.json();
+    if (res.ok && json && json.authenticated === false) {
+      await logoutAdminSession();
+      this.showLogin();
+      return;
+    }
+    if (!res.ok || !json?.authenticated) {
+      if (this.createError) {
+        this.createError.textContent = (json?.errors || ["Could not refresh customer licenses."]).join(" ");
+        this.createError.hidden = false;
+      }
+      return;
+    }
+    this.showAuthenticated(json.licenses || [], json.dbWarning || null);
   }
 
   showLogin() {
-    this.statusPill.textContent = "Admin Sign In";
+    if (this.isRedirecting) return;
+    this.statusPill.textContent = "Redirecting…";
     this.logoutBtn.hidden = true;
     this.workspaceSection.hidden = true;
     this.loginSection.hidden = false;
+    if (window.location.pathname !== "/") {
+      this.isRedirecting = true;
+      window.location.replace("/");
+    }
   }
 
   showAuthenticated(licenses, dbWarning = null) {
@@ -332,15 +436,19 @@ class AdminConsoleController {
       tdCustomer.querySelector(".license-meta-line").textContent = `${lic.codePrefix} · ${new Date(lic.createdAt).toLocaleDateString()}`;
 
       const tdLink = document.createElement("td");
+      const activeUrl = lic.customerUrl || this.sessionUrls.get(lic.id) || null;
       const linkCode = document.createElement("code");
       linkCode.className = "table-url-preview";
-      linkCode.textContent = lic.customerUrl;
-      const copyLinkBtn = document.createElement("button");
-      copyLinkBtn.type = "button";
-      copyLinkBtn.className = "btn-mini btn-mini--gold";
-      copyLinkBtn.setAttribute("data-copy-url", lic.customerUrl);
-      copyLinkBtn.textContent = "Copy Link";
-      tdLink.append(linkCode, " ", copyLinkBtn);
+      linkCode.textContent = activeUrl || lic.customerUrlHint || "Issued (hashed)";
+      tdLink.append(linkCode);
+      if (activeUrl) {
+        const copyLinkBtn = document.createElement("button");
+        copyLinkBtn.type = "button";
+        copyLinkBtn.className = "btn-mini btn-mini--gold";
+        copyLinkBtn.setAttribute("data-copy-url", activeUrl);
+        copyLinkBtn.textContent = "Copy Link";
+        tdLink.append(" ", copyLinkBtn);
+      }
 
       const tdMax = document.createElement("td");
       tdMax.textContent = String(lic.maxGenerations);

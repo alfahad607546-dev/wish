@@ -12,6 +12,7 @@ import { getSaasService } from "./saasFactory.js";
 import {
   buildAdminSessionCookies,
   buildCustomerSessionCookies,
+  extractAdminBearerOrCookieJwt,
   extractCustomerSessionToken,
   resolveProductionBaseUrl,
 } from "./saasService.js";
@@ -68,11 +69,29 @@ export function createRequestHandler(
         const saasBaseUrl = resolveProductionBaseUrl(req);
         const action = (reqUrl.searchParams.get("action") || "").toLowerCase();
         if (method === "GET") {
-          if (!activeSaas.verifyAdminRequest(req)) {
-            return sendJson(res, 200, { ok: true, authenticated: false });
+          if (action === "config") {
+            return sendJson(res, 200, { ok: true, ...activeSaas.getPublicAuthConfig() });
           }
-          const licenses = await activeSaas.adminListLicenses({ baseUrl: saasBaseUrl });
-          return sendJson(res, 200, { ok: true, authenticated: true, licenses });
+          const auth = await activeSaas.authenticateAdminRequest(req);
+          if (!auth.authenticated) {
+            return sendJson(
+              res,
+              200,
+              { ok: true, authenticated: false, code: auth.code || null, error: auth.code === "ADMIN_ROLE_REQUIRED" ? auth.errors?.[0] : null },
+              auth.clearCookies ? { "Set-Cookie": buildAdminSessionCookies({ req, clear: true }) } : {}
+            );
+          }
+          let licenses = [];
+          let dbWarning = null;
+          try {
+            licenses = await activeSaas.adminListLicenses({ baseUrl: saasBaseUrl, adminJwt: auth.jwtToken || null });
+          } catch (dbErr) {
+            dbWarning = dbErr?.publicMessage || dbErr?.message || "Database error loading licenses.";
+          }
+          const resHeaders = auth.method === "supabase" && auth.jwtToken && auth.source === "header"
+            ? { "Set-Cookie": buildAdminSessionCookies({ req, token: activeSaas.adminSecret ? activeSaas.signAdminSession() : null, jwtToken: auth.jwtToken }) }
+            : {};
+          return sendJson(res, 200, { ok: true, authenticated: true, user: auth.user || null, licenses, dbWarning }, resHeaders);
         }
         if (method === "POST") {
           const body = await readJsonBody(req).catch(() => ({}));
@@ -84,15 +103,44 @@ export function createRequestHandler(
                 errors: [`Too many admin login attempts. Wait ${rl.retryAfterSec}s before retrying.`],
               });
             }
+
+            const { token: headerJwt } = extractAdminBearerOrCookieJwt(req);
+            const jwtToken = String(body.accessToken || headerJwt || "").trim();
+            if (jwtToken) {
+              const check = await activeSaas.verifyAdminAccessToken(jwtToken);
+              if (!check.ok) {
+                return sendJson(
+                  res,
+                  check.status || 403,
+                  { ok: false, code: check.code, errors: check.errors || ["Administrator authorization denied."] },
+                  { "Set-Cookie": buildAdminSessionCookies({ req, clear: true }) }
+                );
+              }
+              const hmacToken = activeSaas.adminSecret ? activeSaas.signAdminSession() : null;
+              let licenses = [];
+              let dbWarning = null;
+              try {
+                licenses = await activeSaas.adminListLicenses({ baseUrl: saasBaseUrl, adminJwt: jwtToken });
+              } catch (dbErr) {
+                dbWarning = dbErr?.publicMessage || dbErr?.message || "Database error loading licenses.";
+              }
+              return sendJson(
+                res,
+                200,
+                { ok: true, authenticated: true, user: check.user, licenses, dbWarning },
+                { "Set-Cookie": buildAdminSessionCookies({ req, token: hmacToken, jwtToken }) }
+              );
+            }
+
             const check = activeSaas.verifyAdminPasscode(body.secret ?? body.passcode ?? "");
             if (!check.configured) {
               return sendJson(res, 503, {
                 ok: false,
-                errors: ["ADMIN_ACCESS_SECRET is not configured."],
+                errors: ["Sign in with your Supabase Administrator email and password."],
               });
             }
             if (!check.ok) {
-              return sendJson(res, 401, { ok: false, errors: ["Invalid administrator passcode."] });
+              return sendJson(res, 401, { ok: false, errors: ["Invalid administrator credentials."] });
             }
             const token = activeSaas.signAdminSession();
             let licenses = [];
@@ -117,13 +165,15 @@ export function createRequestHandler(
               { "Set-Cookie": buildAdminSessionCookies({ req, clear: true }) }
             );
           }
-          if (!activeSaas.verifyAdminRequest(req)) {
-            return sendJson(res, 401, { ok: false, errors: ["Administrator authentication required."] });
+          const auth = await activeSaas.authenticateAdminRequest(req);
+          if (!auth.authenticated) {
+            return sendJson(res, auth.status || 401, { ok: false, errors: auth.errors || ["Administrator authentication required."] });
           }
           if (action === "reissue") {
             const reissued = await activeSaas.adminReissueAccessCode({
               licenseId: body.licenseId,
               baseUrl: saasBaseUrl,
+              adminJwt: auth.jwtToken || null,
             });
             return sendJson(res, reissued.status || (reissued.ok ? 200 : 400), reissued);
           }
@@ -132,24 +182,28 @@ export function createRequestHandler(
             maxGenerations: body.maxGenerations,
             clientRequestId: body.clientRequestId || "",
             baseUrl: saasBaseUrl,
+            adminJwt: auth.jwtToken || null,
           });
           return sendJson(res, created.status || (created.ok ? 201 : 400), created);
         }
         if (method === "PATCH" || method === "PUT") {
-          if (!activeSaas.verifyAdminRequest(req)) {
-            return sendJson(res, 401, { ok: false, errors: ["Administrator authentication required."] });
+          const auth = await activeSaas.authenticateAdminRequest(req);
+          if (!auth.authenticated) {
+            return sendJson(res, auth.status || 401, { ok: false, errors: auth.errors || ["Administrator authentication required."] });
           }
           const body = await readJsonBody(req).catch(() => ({}));
           if (String(body.action || "").toLowerCase() === "reissue") {
             const reissued = await activeSaas.adminReissueAccessCode({
               licenseId: body.licenseId,
               baseUrl: saasBaseUrl,
+              adminJwt: auth.jwtToken || null,
             });
             return sendJson(res, reissued.status || (reissued.ok ? 200 : 400), reissued);
           }
           const updated = await activeSaas.adminSetLicenseStatus({
             licenseId: body.licenseId,
             activationStatus: body.activationStatus,
+            adminJwt: auth.jwtToken || null,
           });
           return sendJson(res, updated.status || (updated.ok ? 200 : 400), updated);
         }
@@ -165,18 +219,31 @@ export function createRequestHandler(
             : relPath.slice("/api/license/".length).split("/")[0].toLowerCase();
 
         if (method === "GET") {
+          const requestedToken = reqUrl.searchParams.get("token") || null;
           const requestedLicenseId = reqUrl.searchParams.get("license") || null;
           const token = extractCustomerSessionToken(req);
-          const valid = await activeSaas.validateCustomerSession(token);
-          if (!valid || (requestedLicenseId && valid.license.id !== requestedLicenseId)) {
-            const targetLicense = requestedLicenseId
-              ? await activeSaas.lookupLicensePromptInfo(requestedLicenseId).catch(() => null)
-              : null;
+          const valid = await activeSaas.validateCustomerSession(token, {
+            expectedUrlToken: requestedToken,
+            expectedLicenseId: requestedLicenseId,
+          });
+          if (!valid) {
+            let targetLicense = null;
+            let lookupError = null;
+            if (requestedToken || requestedLicenseId) {
+              try {
+                targetLicense = await activeSaas.lookupLicensePromptInfo({
+                  urlToken: requestedToken,
+                  licenseId: requestedLicenseId,
+                });
+              } catch (err) {
+                lookupError = err?.publicMessage || err?.message || "License verification error.";
+              }
+            }
             return sendJson(
               res,
               200,
-              { ok: true, authenticated: false, targetLicense },
-              token && !valid ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) } : {}
+              { ok: true, authenticated: false, targetLicense, ...(lookupError ? { lookupError } : {}) },
+              token && !requestedToken && !requestedLicenseId ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) } : {}
             );
           }
           return sendJson(res, 200, {
@@ -207,6 +274,7 @@ export function createRequestHandler(
           }
           if (action === "recover") {
             const rec = await activeSaas.recoverSession({
+              urlToken: body.urlToken || body.token || null,
               licenseId: body.licenseId || null,
               licenseCode: body.licenseCode,
               recoveryCode: body.recoveryCode,
@@ -228,6 +296,7 @@ export function createRequestHandler(
             );
           }
           const act = await activeSaas.activateLicense({
+            urlToken: body.urlToken || body.token || null,
             licenseId: body.licenseId || null,
             licenseCode: body.licenseCode,
             deviceLabel: body.deviceLabel || "Authorized Browser",
@@ -385,28 +454,36 @@ export function createRequestHandler(
       let m;
       if (relPath === "/") {
         relPath = "/index.html";
-      } else if ((m = /^\/site\/[^/]+\/world\.html$/.exec(relPath))) {
+      } else if ((m = /^\/website\/[^/]+\/world\.html$/.exec(relPath)) || (m = /^\/site\/[^/]+\/world\.html$/.exec(relPath))) {
         relPath = "/world.html";
-      } else if ((m = /^\/site\/[^/]+\/([^/]+\.[^/]+)$/.exec(relPath))) {
+      } else if ((m = /^\/(?:website|site)\/[^/]+\/([^/]+\.[^/]+)$/.exec(relPath))) {
         relPath = `/${m[1]}`;
-      } else if ((m = /^\/site\/([^/]+\.[^/]+)$/.exec(relPath))) {
+      } else if ((m = /^\/(?:website|site)\/([^/]+\.[^/]+)$/.exec(relPath))) {
         relPath = `/${m[1]}`;
-      } else if (/^\/site\/[a-zA-Z0-9_-]{3,80}\/?$/.test(relPath) || relPath === "/demo" || relPath === "/entry") {
+      } else if (/^\/(?:website|site)\/[a-zA-Z0-9_-]{3,80}\/?$/.test(relPath) || relPath === "/demo" || relPath === "/entry") {
         relPath = "/entry.html";
+      } else if (/^\/customer\/[^/]+\/studio\/?$/.test(relPath)) {
+        relPath = "/studio.html";
+      } else if ((m = /^\/customer\/[^/]+\/([^/]+\.[^/]+)$/.exec(relPath))) {
+        relPath = `/${m[1]}`;
+      } else if ((m = /^\/customer\/([^/]+\.[^/]+)$/.exec(relPath))) {
+        relPath = `/${m[1]}`;
+      } else if (/^\/customer\/[^/]+\/?$/.test(relPath) || relPath === "/customer" || relPath === "/customer/") {
+        relPath = "/customer.html";
       } else if ((m = /^\/edit\/[^/]+\/([^/]+\.[^/]+)$/.exec(relPath))) {
         relPath = `/${m[1]}`;
       } else if ((m = /^\/edit\/([^/]+\.[^/]+)$/.exec(relPath))) {
         relPath = `/${m[1]}`;
       } else if (/^\/edit\/[a-zA-Z0-9_-]{3,80}\/?$/.test(relPath)) {
-        relPath = "/index.html";
+        relPath = "/studio.html";
       } else if (relPath === "/review") {
         relPath = "/entry.html";
       } else if (relPath === "/review/world.html") {
         relPath = "/world.html";
       } else if (relPath === "/admin" || relPath === "/admin/") {
         relPath = "/admin.html";
-      } else if (relPath === "/customer" || relPath === "/customer/" || relPath === "/edit" || relPath === "/studio" || relPath === "/studio.html") {
-        relPath = "/index.html";
+      } else if (relPath === "/edit" || relPath === "/studio" || relPath === "/studio.html") {
+        relPath = "/studio.html";
       }
 
       // ── Static File Resolution ────────────────────────────────────────────

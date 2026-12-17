@@ -40,6 +40,7 @@ class StudioController {
   constructor() {
     this.editToken = null;
     this.editSlug = null;
+    this.requestedUrlToken = null;
     this.requestedLicenseId = null;
     this.isGenerating = false;
     this.activeLicense = null;
@@ -269,19 +270,17 @@ class StudioController {
     });
 
     this.logoutBtn?.addEventListener("click", async () => {
-      await fetch("/api/license/logout", { method: "POST" }).catch(() => {});
+      await fetch("/api/license/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
       this.activeLicense = null;
       this.generatedWebsites = [];
       this.revokeAllDraftObjectUrls();
       sessionStorage?.removeItem?.(TEMP_REVIEW_TEXT_KEY);
-      this.workspaceEl.hidden = true;
-      this.creditsBarEl.hidden = true;
-      this.generatedSitesCard.hidden = true;
-      this.recoveryBannerEl.hidden = true;
-      this.successScreenEl.hidden = true;
-      this.logoutBtn.hidden = true;
-      this.licenseGateEl.hidden = false;
-      this.modePill.textContent = "License Required";
+      const target = this.requestedUrlToken
+        ? `/customer/${encodeURIComponent(this.requestedUrlToken)}`
+        : this.requestedLicenseId
+          ? `/customer?license=${encodeURIComponent(this.requestedLicenseId)}`
+          : "/";
+      window.location.replace(target);
     });
 
     document.getElementById("copy-recovery-key-btn")?.addEventListener("click", async (e) => {
@@ -312,7 +311,7 @@ class StudioController {
   applyAuthenticatedLicenseSession(session) {
     this.activeLicense = session.license || null;
     this.generatedWebsites = Array.isArray(session.websites) ? session.websites : [];
-    this.licenseGateEl.hidden = true;
+    if (this.licenseGateEl) this.licenseGateEl.hidden = true;
     this.authErrorEl.hidden = true;
     this.workspaceEl.hidden = false;
     this.creditsBarEl.hidden = false;
@@ -505,6 +504,7 @@ class StudioController {
   async initModeFromUrl() {
     const params = new URLSearchParams(window.location.search || "");
     const editMatch = /^\/edit\/([a-zA-Z0-9_-]{3,120})(?:\/|$)/.exec(window.location.pathname || "");
+    const customerStudioMatch = /^\/customer\/([a-zA-Z0-9_-]{8,120})\/studio\/?$/.exec(window.location.pathname || "");
     let token = (params.get("token") || "").trim();
     let slug = (params.get("slug") || "").trim() || null;
 
@@ -519,7 +519,7 @@ class StudioController {
     if (token || editMatch) {
       if (!token) {
         this.workspaceEl.hidden = true;
-        this.licenseGateEl.hidden = true;
+        if (this.licenseGateEl) this.licenseGateEl.hidden = true;
         this.authErrorEl.hidden = false;
         this.modePill.textContent = "Access Denied";
         return;
@@ -533,14 +533,14 @@ class StudioController {
         const res = await fetch(`/api/edit?${q.join("&")}`, { cache: "no-store" });
         if (!res.ok) {
           this.workspaceEl.hidden = true;
-          this.licenseGateEl.hidden = true;
+          if (this.licenseGateEl) this.licenseGateEl.hidden = true;
           this.authErrorEl.hidden = false;
           this.modePill.textContent = "Access Denied";
           return;
         }
         const { editableData } = await res.json();
         if (editableData?.publicSlug) this.editSlug = editableData.publicSlug;
-        this.licenseGateEl.hidden = true;
+        if (this.licenseGateEl) this.licenseGateEl.hidden = true;
         this.workspaceEl.hidden = false;
         this.authErrorEl.hidden = true;
         this.hydrateEditForm(editableData);
@@ -553,38 +553,55 @@ class StudioController {
       }
     }
 
-    // Check server-validated customer license session (bound to ?license=UUID when present)
+    // Strict Protected Customer Studio (/customer/:uniqueToken/studio)
+    this.requestedUrlToken = customerStudioMatch?.[1] || null;
     this.requestedLicenseId = (params.get("license") || "").trim() || null;
     this.modePill.textContent = "Checking Session…";
+
+    const redirectToVerify = () => {
+      this.workspaceEl.hidden = true;
+      this.creditsBarEl.hidden = true;
+      if (this.requestedUrlToken) {
+        window.location.replace(`/customer/${encodeURIComponent(this.requestedUrlToken)}`);
+      } else if (this.requestedLicenseId) {
+        window.location.replace(`/customer?license=${encodeURIComponent(this.requestedLicenseId)}`);
+      } else {
+        window.location.replace("/");
+      }
+    };
+
     try {
-      const sessQuery = this.requestedLicenseId
-        ? `?license=${encodeURIComponent(this.requestedLicenseId)}`
-        : "";
-      const res = await fetch(`/api/license/session${sessQuery}`, { cache: "no-store" });
+      const sessQuery = this.requestedUrlToken
+        ? `?token=${encodeURIComponent(this.requestedUrlToken)}`
+        : this.requestedLicenseId
+          ? `?license=${encodeURIComponent(this.requestedLicenseId)}`
+          : "";
+      const res = await fetch(`/api/license/session${sessQuery}`, {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
       const json = await res.json();
       if (json?.authenticated && json?.license) {
-        this.applyAuthenticatedLicenseSession(json);
+        let pendingRecovery = null;
+        try {
+          pendingRecovery = sessionStorage.getItem("olw_pending_recovery_key");
+          if (pendingRecovery) sessionStorage.removeItem("olw_pending_recovery_key");
+        } catch {}
+        this.applyAuthenticatedLicenseSession({
+          ...json,
+          recoveryCode: json.recoveryCode || pendingRecovery,
+        });
       } else {
-        this.workspaceEl.hidden = true;
-        this.creditsBarEl.hidden = true;
-        this.licenseGateEl.hidden = false;
-        this.modePill.textContent = "License Required";
-        const headingEl = document.getElementById("license-gate-heading");
-        const subEl = document.getElementById("license-gate-sub");
-        if (json?.targetLicense) {
-          if (headingEl) headingEl.textContent = `Welcome, ${json.targetLicense.customerName || "Customer"}`;
-          if (subEl) {
-            subEl.textContent = `Enter your unique customer access code (${json.targetLicense.codePrefix}) to unlock your personalization studio.`;
-          }
-        } else if (this.requestedLicenseId) {
-          if (headingEl) headingEl.textContent = "License Not Found";
-          if (subEl) subEl.textContent = "This customer link is invalid or removed. Contact your administrator.";
-        }
+        redirectToVerify();
       }
     } catch {
       this.workspaceEl.hidden = true;
-      this.licenseGateEl.hidden = false;
-      this.modePill.textContent = "Server Offline";
+      this.authErrorEl.hidden = false;
+      this.modePill.textContent = "Verification Required";
+      const actLink = document.getElementById("auth-error-action-link");
+      if (actLink && this.requestedUrlToken) {
+        actLink.href = `/customer/${encodeURIComponent(this.requestedUrlToken)}`;
+      }
     }
   }
 
@@ -1135,7 +1152,9 @@ class StudioController {
       this.renderLicenseStatusUi();
     });
     document.getElementById("create-another-btn")?.addEventListener("click", () => {
-      window.location.href = "/";
+      this.successScreenEl.hidden = true;
+      this.workspaceEl.hidden = false;
+      this.renderLicenseStatusUi();
     });
   }
 
@@ -1351,6 +1370,7 @@ class StudioController {
       if (serialized.length <= VERCEL_SAFE_CHUNK_BYTES || !hasMedia) {
         const res = await fetch("/api/websites/generate", {
           method: "POST",
+          credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: serialized,
         });
@@ -1363,6 +1383,7 @@ class StudioController {
       } else {
         const beginRes = await fetch("/api/websites/generate?phase=begin", {
           method: "POST",
+          credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(textCheck.cleaned),
         });
@@ -1384,6 +1405,7 @@ class StudioController {
           for (const op of ops) {
             const upRes = await fetch("/api/websites/generate?phase=upload", {
               method: "POST",
+              credentials: "same-origin",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ websiteId, item: op }),
             });
@@ -1396,6 +1418,7 @@ class StudioController {
 
           const commitRes = await fetch("/api/websites/generate?phase=commit", {
             method: "POST",
+            credentials: "same-origin",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ websiteId, payload: textCheck.cleaned, uploadedMedia }),
           });
@@ -1406,6 +1429,7 @@ class StudioController {
         } catch (chunkErr) {
           await fetch("/api/websites/generate?phase=abort", {
             method: "POST",
+            credentials: "same-origin",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ websiteId }),
           }).catch(() => {});

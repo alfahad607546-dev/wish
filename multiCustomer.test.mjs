@@ -332,7 +332,7 @@ test("Public hydrator applies customer names, cards, photos, and music without e
 });
 
 test("SaaS Customization Studio HTML and original pages stay cleanly separated", async () => {
-  const studioHtml = await fs.readFile(path.join(__dirname, "index.html"), "utf8");
+  const studioHtml = await fs.readFile(path.join(__dirname, "studio.html"), "utf8");
   const entryHtml = await fs.readFile(path.join(__dirname, "entry.html"), "utf8");
   const worldHtml = await fs.readFile(path.join(__dirname, "world.html"), "utf8");
 
@@ -447,7 +447,7 @@ test("Single global Card Theme saves per customer cleanly and applies across all
 
 test("Stage 03 Final Proposal customization saves per customer, falls back cleanly when empty, and hydrates world.html", async () => {
   // 1. Studio markup exposes "03 – Final Proposal Message" & all 6 customizable fields + preview tabs
-  const studioHtml = await fs.readFile(path.join(__dirname, "index.html"), "utf8");
+  const studioHtml = await fs.readFile(path.join(__dirname, "studio.html"), "utf8");
   assert.match(studioHtml, /03 – Final Proposal Message/);
   for (const id of [
     "proposal-question-input",
@@ -597,31 +597,57 @@ test("Stage 03 Final Proposal customization saves per customer, falls back clean
   assert.equal(nodes["final-birthday-message"].children[2].textContent, "Second promise line.");
 });
 
-test("Main domain always opens Customization Dashboard without login while /site/{slug} opens Entry Page and supports full 10-slot media & refresh persistence", async () => {
+test("Strict Admin-First root '/', protected '/admin', isolated '/customer/:token', '/studio', and '/website/:slug' Entry Page flow", async () => {
   const { handler } = createTestEnv();
 
-  // 1. Main domain '/' and '/studio' serve Customer License Gate + Studio, never birthday experience; '/admin' serves Admin Console
-  for (const studioRoute of ["/", "/studio", "/studio.html", "/edit/sample-1234"]) {
+  // 1. Root '/' MUST display ONLY Admin Login (no customer license gate, no customization studio, no birthday experience)
+  const rootRes = await callHandler(handler, "GET", "/");
+  assert.equal(rootRes.statusCode, 200);
+  const rootHtml = Buffer.from(rootRes.body).toString("utf8");
+  assert.match(rootHtml, /id="admin-login-form"/);
+  assert.match(rootHtml, /id="admin-email-input"/);
+  assert.match(rootHtml, /id="admin-password-input"/);
+  assert.doesNotMatch(rootHtml, /id="license-gate-panel"/);
+  assert.doesNotMatch(rootHtml, /id="studio-workspace"/);
+  assert.doesNotMatch(rootHtml, /id="create-website-btn"/);
+  assert.doesNotMatch(rootHtml, /id="heart-button"/);
+
+  // '/admin' serves protected Admin Dashboard (workspace hidden until server auth, zero customer portal link)
+  const adminRes = await callHandler(handler, "GET", "/admin");
+  assert.equal(adminRes.statusCode, 200);
+  const adminHtml = Buffer.from(adminRes.body).toString("utf8");
+  assert.match(adminHtml, /License &amp; Generation Studio/);
+  assert.doesNotMatch(adminHtml, /Customer Portal/);
+
+  // '/customer/:token' serves ONLY Customer Code Verification (zero studio editor DOM)
+  const custVerifyRes = await callHandler(handler, "GET", "/customer/sampleToken12345");
+  assert.equal(custVerifyRes.statusCode, 200);
+  const custVerifyHtml = Buffer.from(custVerifyRes.body).toString("utf8");
+  assert.match(custVerifyHtml, /id="license-gate-panel"/);
+  assert.match(custVerifyHtml, /customerVerify\.js/);
+  assert.doesNotMatch(custVerifyHtml, /id="studio-workspace"/);
+  assert.doesNotMatch(custVerifyHtml, /id="create-website-btn"/);
+
+  // '/customer/:token/studio', '/studio', and '/edit/:slug' serve Protected Studio HTML
+  for (const studioRoute of ["/customer/sampleToken12345/studio", "/studio", "/studio.html", "/edit/sample-1234"]) {
     const res = await callHandler(handler, "GET", studioRoute);
     assert.equal(res.statusCode, 200, `Expected 200 on ${studioRoute}`);
     const html = Buffer.from(res.body).toString("utf8");
     assert.match(html, /Our Little World Personalization/);
-    assert.match(html, /id="license-gate-panel"/);
     assert.match(html, /id="studio-workspace"/);
     assert.match(html, /id="create-website-btn"/);
     assert.doesNotMatch(html, /id="heart-button"/);
   }
-  const adminRes = await callHandler(handler, "GET", "/admin");
-  assert.equal(adminRes.statusCode, 200);
-  assert.match(Buffer.from(adminRes.body).toString("utf8"), /License &amp; Generation Studio/);
 
-  // 2. Customer website '/site/{slug}' serves Entry Page with glossy red heart & zero studio controls
-  const entryRes = await callHandler(handler, "GET", "/site/maya-1234");
-  assert.equal(entryRes.statusCode, 200);
-  const entryHtml = Buffer.from(entryRes.body).toString("utf8");
-  assert.match(entryHtml, /id="heart-button"/);
-  assert.match(entryHtml, /alt="3D glossy red heart"/);
-  assert.doesNotMatch(entryHtml, /id="create-website-btn"/);
+  // 2. Customer website '/website/{slug}' and legacy '/site/{slug}' serve Entry Page with glossy red heart & zero studio controls
+  for (const pubRoute of ["/website/maya-1234", "/site/maya-1234"]) {
+    const entryRes = await callHandler(handler, "GET", pubRoute);
+    assert.equal(entryRes.statusCode, 200);
+    const entryHtml = Buffer.from(entryRes.body).toString("utf8");
+    assert.match(entryHtml, /id="heart-button"/);
+    assert.match(entryHtml, /alt="3D glossy red heart"/);
+    assert.doesNotMatch(entryHtml, /id="create-website-btn"/);
+  }
 
   // 3. Create customer with all 10 photos, custom theme, portrait, music & custom YES/NO labels
   const all10Photos = Array.from({ length: 10 }, (_, idx) => ({

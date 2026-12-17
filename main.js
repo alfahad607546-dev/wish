@@ -59,7 +59,9 @@ export function initLoveEntry() {
     enterBtn?.setAttribute?.("href", "/review/world.html");
     fetchTemporaryReviewSite().then(applyEntryTrack);
   } else if (publicSlug) {
-    enterBtn?.setAttribute?.("href", `/site/${encodeURIComponent(publicSlug)}/world.html`);
+    const useWebsitePath = String(window.location?.pathname || "").startsWith("/website/");
+    const prefix = useWebsitePath ? "/website" : "/site";
+    enterBtn?.setAttribute?.("href", `${prefix}/${encodeURIComponent(publicSlug)}/world.html`);
     fetchPublicCustomerSite(publicSlug).then(applyEntryTrack);
   }
 

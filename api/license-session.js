@@ -12,18 +12,31 @@ export default async function handler(req, res) {
     const service = getSaasService();
 
     if (method === "GET") {
+      const requestedToken = (url.searchParams.get("token") || req.query?.token || "").trim() || null;
       const requestedLicenseId = (url.searchParams.get("license") || req.query?.license || "").trim() || null;
       const token = extractCustomerSessionToken(req);
-      const valid = await service.validateCustomerSession(token);
-      if (!valid || (requestedLicenseId && valid.license.id !== requestedLicenseId)) {
-        const targetLicense = requestedLicenseId
-          ? await service.lookupLicensePromptInfo(requestedLicenseId).catch(() => null)
-          : null;
+      const valid = await service.validateCustomerSession(token, {
+        expectedUrlToken: requestedToken,
+        expectedLicenseId: requestedLicenseId,
+      });
+      if (!valid) {
+        let targetLicense = null;
+        let lookupError = null;
+        if (requestedToken || requestedLicenseId) {
+          try {
+            targetLicense = await service.lookupLicensePromptInfo({
+              urlToken: requestedToken,
+              licenseId: requestedLicenseId,
+            });
+          } catch (err) {
+            lookupError = err?.publicMessage || err?.message || "License verification error.";
+          }
+        }
         return sendJson(
           res,
           200,
-          { ok: true, authenticated: false, targetLicense },
-          token && !valid ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) } : {}
+          { ok: true, authenticated: false, targetLicense, ...(lookupError ? { lookupError } : {}) },
+          token && !requestedToken && !requestedLicenseId ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) } : {}
         );
       }
       return sendJson(res, 200, {
@@ -59,6 +72,7 @@ export default async function handler(req, res) {
 
       if (action === "recover") {
         const rec = await service.recoverSession({
+          urlToken: body.urlToken || body.token || null,
           licenseId: body.licenseId || null,
           licenseCode: body.licenseCode,
           recoveryCode: body.recoveryCode,
@@ -82,6 +96,7 @@ export default async function handler(req, res) {
       }
 
       const activated = await service.activateLicense({
+        urlToken: body.urlToken || body.token || null,
         licenseId: body.licenseId || null,
         licenseCode: body.licenseCode,
         deviceLabel: body.deviceLabel || "Authorized Browser",

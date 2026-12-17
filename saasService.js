@@ -19,6 +19,7 @@ import {
 const LICENSE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 export const SAAS_CUSTOMER_COOKIE = "olw_saas_session";
 export const SAAS_ADMIN_COOKIE = "olw_admin_session";
+export const SAAS_ADMIN_JWT_COOKIE = "olw_admin_jwt";
 export const DEFAULT_PRODUCTION_BASE_URL = "https://birthday4-nine.vercel.app";
 
 export function generateLicenseAccessCode() {
@@ -46,6 +47,10 @@ export function generateRecoveryCode() {
 
 export function generatePublicWebsiteSlug() {
   return `w-${crypto.randomBytes(9).toString("hex")}`;
+}
+
+export function generateCustomerUrlToken() {
+  return crypto.randomBytes(24).toString("base64url");
 }
 
 export function resolveProductionBaseUrl(req = null, env = process.env) {
@@ -107,11 +112,33 @@ export function buildCustomerSessionCookies({ req = null, sessionToken = null, c
   return [buildCookieHeader(SAAS_CUSTOMER_COOKIE, sessionToken, { req, maxAge: 90 * 86400 })];
 }
 
-export function buildAdminSessionCookies({ req = null, token = null, clear = false } = {}) {
-  if (clear || !token) {
-    return [buildCookieHeader(SAAS_ADMIN_COOKIE, "", { req, maxAge: 0 })];
+export function buildAdminSessionCookies({ req = null, token = null, jwtToken = null, clear = false } = {}) {
+  const out = [];
+  if (clear) {
+    out.push(buildCookieHeader(SAAS_ADMIN_COOKIE, "", { req, maxAge: 0 }));
+    out.push(buildCookieHeader(SAAS_ADMIN_JWT_COOKIE, "", { req, maxAge: 0 }));
+    return out;
   }
-  return [buildCookieHeader(SAAS_ADMIN_COOKIE, token, { req, maxAge: 12 * 3600 })];
+  if (token) {
+    out.push(buildCookieHeader(SAAS_ADMIN_COOKIE, token, { req, maxAge: 12 * 3600 }));
+  }
+  if (jwtToken) {
+    out.push(buildCookieHeader(SAAS_ADMIN_JWT_COOKIE, jwtToken, { req, maxAge: 3600 }));
+  }
+  return out;
+}
+
+export function extractAdminBearerOrCookieJwt(req) {
+  const authHeader = String(req?.headers?.authorization || "").trim();
+  if (/^Bearer\s+/i.test(authHeader)) {
+    const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+    if (token) return { token, source: "header" };
+  }
+  const cookies = parseCookieHeader(req?.headers?.cookie || "");
+  if (cookies[SAAS_ADMIN_JWT_COOKIE]) {
+    return { token: cookies[SAAS_ADMIN_JWT_COOKIE], source: "cookie" };
+  }
+  return { token: "", source: null };
 }
 
 export function extractCustomerSessionToken(req) {
@@ -124,6 +151,55 @@ export class SaasService {
     this.repo = repo;
     this._adminSecretOrFn = adminSecret;
     this.recentCreateIdempotency = new Map();
+  }
+
+  getPublicAuthConfig() {
+    const pub = typeof this.repo?.getPublicAuthConfig === "function" ? this.repo.getPublicAuthConfig() : null;
+    if (pub?.supabaseUrl && pub?.supabaseAnonKey) {
+      return {
+        authMode: "supabase",
+        supabaseUrl: pub.supabaseUrl,
+        supabaseAnonKey: pub.supabaseAnonKey,
+      };
+    }
+    return {
+      authMode: "passcode",
+      supabaseUrl: null,
+      supabaseAnonKey: null,
+    };
+  }
+
+  async verifyAdminAccessToken(accessToken) {
+    if (typeof this.repo?.verifySupabaseAdminJwt !== "function") {
+      return {
+        ok: false,
+        status: 503,
+        code: "SUPABASE_AUTH_UNAVAILABLE",
+        errors: ["Supabase Auth verification is not configured on this server."],
+      };
+    }
+    return this.repo.verifySupabaseAdminJwt(accessToken);
+  }
+
+  async authenticateAdminRequest(req) {
+    const { token: jwtToken, source } = extractAdminBearerOrCookieJwt(req);
+    if (jwtToken) {
+      const check = await this.verifyAdminAccessToken(jwtToken);
+      if (check.ok) {
+        return { authenticated: true, method: "supabase", user: check.user, jwtToken, source };
+      }
+      return {
+        authenticated: false,
+        status: check.status || 401,
+        code: check.code || "UNAUTHORIZED",
+        errors: check.errors || ["Administrator authentication required."],
+        clearCookies: source === "cookie",
+      };
+    }
+    if (this.verifyAdminRequest(req)) {
+      return { authenticated: true, method: "passcode", user: null };
+    }
+    return { authenticated: false, status: 401, code: "UNAUTHORIZED", errors: ["Administrator authentication required."] };
   }
 
   get adminSecret() {
@@ -185,12 +261,20 @@ export class SaasService {
     return timingSafeHashMatch(sig, expectedSig);
   }
 
-  _buildCustomerLinks(licenseId, baseUrl) {
+  _buildCustomerLinks({ uniqueToken = null, urlTokenPrefix = "", baseUrl = DEFAULT_PRODUCTION_BASE_URL } = {}) {
     const cleanBase = String(baseUrl || DEFAULT_PRODUCTION_BASE_URL).replace(/\/$/, "");
-    const customerPath = `/customer?license=${encodeURIComponent(licenseId)}`;
+    if (uniqueToken) {
+      const customerPath = `/customer/${encodeURIComponent(uniqueToken)}`;
+      return {
+        customerPath,
+        customerUrl: `${cleanBase}${customerPath}`,
+      };
+    }
+    const hintPrefix = urlTokenPrefix ? `${urlTokenPrefix}…` : "issued";
     return {
-      customerPath,
-      customerUrl: `${cleanBase}${customerPath}`,
+      customerPath: null,
+      customerUrl: null,
+      customerUrlHint: `${cleanBase}/customer/${hintPrefix}`,
     };
   }
 
@@ -200,6 +284,7 @@ export class SaasService {
     maxGenerations = 3,
     clientRequestId = "",
     baseUrl = DEFAULT_PRODUCTION_BASE_URL,
+    adminJwt = null,
   } = {}) {
     const name = String(customerName || customerLabel || "").trim().slice(0, 80);
     if (!name) {
@@ -219,26 +304,49 @@ export class SaasService {
       }
     }
 
-    const accessCode = generateLicenseAccessCode();
-    const codeHash = hashSecretToken(accessCode);
-    const codePrefix = `BDAY-****-${accessCode.slice(-4)}`;
-    const now = new Date().toISOString();
+    let uniqueToken = "";
+    let accessCode = "";
+    let record = null;
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      uniqueToken = generateCustomerUrlToken();
+      accessCode = generateLicenseAccessCode();
+      const urlTokenHash = hashSecretToken(uniqueToken);
+      const urlTokenPrefix = uniqueToken.slice(0, 8);
+      const codeHash = hashSecretToken(accessCode);
+      const codePrefix = `BDAY-****-${accessCode.slice(-4)}`;
+      const now = new Date().toISOString();
 
-    const record = await this.repo.createLicense({
-      id: crypto.randomUUID(),
-      codeHash,
-      codePrefix,
-      customerLabel: name,
-      activationStatus: "issued",
-      maxGenerations: maxGen,
-      generationsUsed: 0,
-      activatedAt: null,
-      revokedAt: null,
-      createdAt: now,
-      updatedAt: now,
-    });
+      try {
+        record = await this.repo.createLicense({
+          id: crypto.randomUUID(),
+          urlTokenHash,
+          urlTokenPrefix,
+          codeHash,
+          codePrefix,
+          customerLabel: name,
+          activationStatus: "issued",
+          maxGenerations: maxGen,
+          generationsUsed: 0,
+          activatedAt: null,
+          revokedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        }, { adminJwt });
+        break;
+      } catch (err) {
+        lastError = err;
+        const msg = String(err?.message || "").toLowerCase();
+        if (!msg.includes("duplicate") && err?.code !== "23505") {
+          throw err;
+        }
+      }
+    }
+    if (!record) {
+      throw lastError || new Error("Could not create unique customer license.");
+    }
 
-    const links = this._buildCustomerLinks(record.id, baseUrl);
+    const links = this._buildCustomerLinks({ uniqueToken, baseUrl });
     const result = {
       ok: true,
       status: 201,
@@ -248,6 +356,7 @@ export class SaasService {
         customerLabel: record.customerLabel,
         customerUrl: links.customerUrl,
         customerPath: links.customerPath,
+        urlTokenPrefix: record.urlTokenPrefix || uniqueToken.slice(0, 8),
         accessCode,
         codePrefix: record.codePrefix,
         activationStatus: record.activationStatus,
@@ -265,16 +374,20 @@ export class SaasService {
     return result;
   }
 
-  async adminListLicenses({ baseUrl = DEFAULT_PRODUCTION_BASE_URL } = {}) {
-    const rows = await this.repo.listLicensesWithWebsites();
+  async adminListLicenses({ baseUrl = DEFAULT_PRODUCTION_BASE_URL, adminJwt = null } = {}) {
+    const rows = await this.repo.listLicensesWithWebsites({ adminJwt });
     return rows.map((row) => {
-      const links = this._buildCustomerLinks(row.id, baseUrl);
+      const links = this._buildCustomerLinks({
+        urlTokenPrefix: row.urlTokenPrefix || "",
+        baseUrl,
+      });
       return {
         id: row.id,
         customerName: row.customerLabel || "Customer",
         customerLabel: row.customerLabel || "Customer",
         customerUrl: links.customerUrl,
-        customerPath: links.customerPath,
+        customerUrlHint: links.customerUrlHint,
+        urlTokenPrefix: row.urlTokenPrefix || "",
         codePrefix: row.codePrefix,
         activationStatus: row.activationStatus,
         maxGenerations: row.maxGenerations,
@@ -288,11 +401,11 @@ export class SaasService {
     });
   }
 
-  async adminSetLicenseStatus({ licenseId, activationStatus }) {
+  async adminSetLicenseStatus({ licenseId, activationStatus, adminJwt = null }) {
     if (!licenseId || !["issued", "active", "disabled", "revoked"].includes(activationStatus)) {
       return { ok: false, status: 400, errors: ["Invalid license ID or status."] };
     }
-    const updated = await this.repo.updateLicenseStatus(licenseId, activationStatus);
+    const updated = await this.repo.updateLicenseStatus(licenseId, activationStatus, { adminJwt });
     if (!updated) return { ok: false, status: 404, errors: ["License not found."] };
     return {
       ok: true,
@@ -300,33 +413,44 @@ export class SaasService {
     };
   }
 
-  async adminReissueAccessCode({ licenseId, baseUrl = DEFAULT_PRODUCTION_BASE_URL }) {
+  async adminReissueAccessCode({ licenseId, baseUrl = DEFAULT_PRODUCTION_BASE_URL, adminJwt = null }) {
     if (!licenseId) return { ok: false, status: 400, errors: ["License ID is required."] };
     const newCode = generateLicenseAccessCode();
     const newHash = hashSecretToken(newCode);
     const newPrefix = `BDAY-****-${newCode.slice(-4)}`;
-    const updated = await this.repo.reissueLicenseCode(licenseId, newHash, newPrefix);
+    const updated = await this.repo.reissueLicenseCode(licenseId, newHash, newPrefix, { adminJwt });
     if (!updated) return { ok: false, status: 404, errors: ["License not found."] };
-    const links = this._buildCustomerLinks(updated.id, baseUrl);
+    const links = this._buildCustomerLinks({
+      urlTokenPrefix: updated.urlTokenPrefix || "",
+      baseUrl,
+    });
     return {
       ok: true,
       status: 200,
       license: {
         ...this._publicLicenseSummary(updated),
-        customerUrl: links.customerUrl,
-        customerPath: links.customerPath,
+        customerUrlHint: links.customerUrlHint,
         accessCode: newCode,
       },
     };
   }
 
-  async lookupLicensePromptInfo(licenseId) {
-    if (!licenseId) return null;
-    const lic = await this.repo.findLicenseById(licenseId);
+  async lookupLicensePromptInfo(target = null) {
+    if (!target) return null;
+    const isObj = typeof target === "object";
+    const urlToken = isObj ? String(target.urlToken || "").trim() : "";
+    const licenseId = isObj ? String(target.licenseId || "").trim() : String(target).trim();
+    let lic = null;
+    if (urlToken) {
+      lic = await this.repo.findLicenseByTokenHash(hashSecretToken(urlToken));
+    } else if (licenseId) {
+      lic = await this.repo.findLicenseById(licenseId);
+    }
     if (!lic) return null;
     return {
       id: lic.id,
       customerName: lic.customerLabel || "Customer",
+      urlTokenPrefix: lic.urlTokenPrefix || "",
       codePrefix: lic.codePrefix,
       activationStatus: lic.activationStatus,
     };
@@ -334,6 +458,7 @@ export class SaasService {
 
   async activateLicense({
     licenseCode,
+    urlToken = null,
     licenseId = null,
     deviceLabel = "Authorized Browser",
     userAgent = "",
@@ -343,6 +468,8 @@ export class SaasService {
       return { ok: false, status: 400, errors: ["Enter a valid customer access code (for example, BDAY-X82K-P91Q)."] };
     }
 
+    const cleanUrlToken = urlToken ? String(urlToken).trim() : "";
+    const expectedUrlTokenHash = cleanUrlToken ? hashSecretToken(cleanUrlToken) : null;
     const codeHash = hashSecretToken(clean);
     const sessionToken = generateSecureSecretToken();
     const recoveryCode = generateRecoveryCode();
@@ -352,6 +479,7 @@ export class SaasService {
 
     const actRes = await this.repo.activateLicenseWithSession({
       codeHash,
+      expectedUrlTokenHash,
       expectedLicenseId: licenseId ? String(licenseId).trim() : null,
       sessionRecord: {
         id: crypto.randomUUID(),
@@ -387,17 +515,27 @@ export class SaasService {
     };
   }
 
-  async recoverSession({ licenseCode, recoveryCode, licenseId = null, deviceLabel = "Recovered Browser", userAgent = "" } = {}) {
+  async recoverSession({
+    licenseCode,
+    recoveryCode,
+    urlToken = null,
+    licenseId = null,
+    deviceLabel = "Recovered Browser",
+    userAgent = "",
+  } = {}) {
     const cleanCode = normalizeLicenseCode(licenseCode);
     const cleanRecovery = normalizeLicenseCode(recoveryCode);
     if (!cleanCode || !cleanRecovery) {
       return { ok: false, status: 400, errors: ["Both access code and recovery key are required."] };
     }
 
+    const cleanUrlToken = urlToken ? String(urlToken).trim() : "";
+    const expectedUrlTokenHash = cleanUrlToken ? hashSecretToken(cleanUrlToken) : null;
     const newSessionToken = generateSecureSecretToken();
     const newRecoveryCode = generateRecoveryCode();
     const recovered = await this.repo.recoverSessionWithCode({
       licenseId: licenseId ? String(licenseId).trim() : null,
+      expectedUrlTokenHash,
       codeHash: hashSecretToken(cleanCode),
       recoveryCodeHash: hashSecretToken(cleanRecovery),
       newSession: {
@@ -426,9 +564,14 @@ export class SaasService {
     };
   }
 
-  async validateCustomerSession(sessionToken) {
+  async validateCustomerSession(sessionToken, { expectedUrlToken = null, expectedLicenseId = null } = {}) {
     if (!sessionToken || typeof sessionToken !== "string") return null;
-    const result = await this.repo.findValidSessionByTokenHash(hashSecretToken(sessionToken));
+    const cleanExpectedToken = expectedUrlToken ? String(expectedUrlToken).trim() : "";
+    const expectedUrlTokenHash = cleanExpectedToken ? hashSecretToken(cleanExpectedToken) : null;
+    const result = await this.repo.findValidSessionByTokenHash(hashSecretToken(sessionToken), {
+      expectedUrlTokenHash,
+      expectedLicenseId: expectedLicenseId ? String(expectedLicenseId).trim() : null,
+    });
     if (!result) return null;
     return {
       ok: true,
@@ -451,6 +594,7 @@ export class SaasService {
       id: lic.id,
       customerName: lic.customerLabel || "Customer",
       customerLabel: lic.customerLabel || "Customer",
+      urlTokenPrefix: lic.urlTokenPrefix || "",
       codePrefix: lic.codePrefix,
       activationStatus: lic.activationStatus,
       maxGenerations: max,
@@ -666,14 +810,14 @@ export class SaasService {
         return { ok: false, status: 500, errors: [committed.errorMessage || "Failed to save website snapshot."] };
       }
 
-      const websites = await this.repo.listWebsitesForLicense(licenseId);
+      const websites = await this.repo.listWebsitesForLicense(licenseId, { sessionTokenHash: auth.sessionTokenHash });
       return {
         ok: true,
         status: 201,
         websiteId: committed.websiteId,
         publicSlug: committed.publicSlug,
-        publicUrl: `/site/${committed.publicSlug}`,
-        worldUrl: `/site/${committed.publicSlug}/world.html`,
+        publicUrl: `/website/${committed.publicSlug}`,
+        worldUrl: `/website/${committed.publicSlug}/world.html`,
         generationNumber: committed.generationNumber,
         maxGenerations: committed.maxGenerations,
         generationsUsed: committed.generationsUsed,
@@ -784,14 +928,14 @@ export class SaasService {
       await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => {});
       return { ok: false, status: 500, errors: [committed.errorMessage] };
     }
-    const websites = await this.repo.listWebsitesForLicense(auth.license.id);
+    const websites = await this.repo.listWebsitesForLicense(auth.license.id, { sessionTokenHash: auth.sessionTokenHash });
     return {
       ok: true,
       status: 201,
       websiteId: committed.websiteId,
       publicSlug: committed.publicSlug,
-      publicUrl: `/site/${committed.publicSlug}`,
-      worldUrl: `/site/${committed.publicSlug}/world.html`,
+      publicUrl: `/website/${committed.publicSlug}`,
+      worldUrl: `/website/${committed.publicSlug}/world.html`,
       generationNumber: committed.generationNumber,
       maxGenerations: committed.maxGenerations,
       generationsUsed: committed.generationsUsed,
@@ -817,8 +961,8 @@ export class SaasService {
       websiteId: rec.websiteId,
       publicSlug: rec.publicSlug,
       generationNumber: rec.generationNumber,
-      publicUrl: `/site/${rec.publicSlug}`,
-      worldUrl: `/site/${rec.publicSlug}/world.html`,
+      publicUrl: `/website/${rec.publicSlug}`,
+      worldUrl: `/website/${rec.publicSlug}/world.html`,
       personName: snap.personName || rec.displayName || "",
       partnerName: snap.partnerName || rec.partnerName || "",
       personalDetails: snap.personalDetails || { personName: rec.displayName, partnerName: rec.partnerName },
