@@ -405,15 +405,15 @@ test("Simplified Admin UI & API generate unique /customer/:token URLs, hashed to
   const rahulDup = JSON.parse(createRahulDuplicate.body).license;
   assert.equal(rahul.id, rahulDup.id, "Duplicate clicks with same clientRequestId must not create duplicate licenses");
   assert.equal(rahul.customerName, "Rahul");
-  const rahulTokenMatch = /^https:\/\/birthday4-nine\.vercel\.app\/customer\/([A-Za-z0-9_-]{24,64})$/.exec(rahul.customerUrl);
+  const rahulTokenMatch = /^https:\/\/wish-rouge-tau\.vercel\.app\/customer\/([A-Za-z0-9_-]{24,64})$/.exec(rahul.customerUrl);
   assert.ok(rahulTokenMatch, `Expected cryptographic /customer/:uniqueToken URL, got ${rahul.customerUrl}`);
   const rahulUrlToken = rahulTokenMatch[1];
   assert.notEqual(rahulUrlToken, rahul.id, "URL token must be independent from DB license UUID");
-  assert.doesNotMatch(rahul.customerUrl, /localhost|127\.0\.0\.1/);
+  assert.doesNotMatch(rahul.customerUrl, /localhost|127\.0\.0\.1|birthday4-nine\.vercel\.app/);
   assert.equal(rahul.maxGenerations, 3);
   assert.equal(rahul.generationsRemaining, 3);
 
-  // Even when called from 127.0.0.1 locally, customerUrl resolves to configured production domain (never localhost)
+  // Even when called from 127.0.0.1 locally or preview hosts, customerUrl resolves to canonical wish-rouge-tau domain
   const createLocal = await callHttp(
     handler,
     "POST",
@@ -422,8 +422,8 @@ test("Simplified Admin UI & API generate unique /customer/:token URLs, hashed to
     { cookie: adminCookie }
   );
   const ananya = JSON.parse(createLocal.body).license;
-  const ananyaTokenMatch = /^https:\/\/birthday4-nine\.vercel\.app\/customer\/([A-Za-z0-9_-]{24,64})$/.exec(ananya.customerUrl);
-  assert.ok(ananyaTokenMatch, `Expected production /customer/:token URL, got ${ananya.customerUrl}`);
+  const ananyaTokenMatch = /^https:\/\/wish-rouge-tau\.vercel\.app\/customer\/([A-Za-z0-9_-]{24,64})$/.exec(ananya.customerUrl);
+  assert.ok(ananyaTokenMatch, `Expected canonical /customer/:token URL, got ${ananya.customerUrl}`);
   const ananyaUrlToken = ananyaTokenMatch[1];
   assert.notEqual(rahul.customerUrl, ananya.customerUrl);
   assert.notEqual(rahul.accessCode, ananya.accessCode);
@@ -972,4 +972,90 @@ test("Vercel /customer/:token routing, SupabaseSaasRepository public lookup, sta
   const revSess = JSON.parse((await callHttp(handler, "GET", `/api/license/session?token=${tokB}`)).body);
   assert.equal(revSess.targetLicense.activationStatus, "revoked");
   assert.equal((await callHttp(handler, "POST", "/api/license/activate", { urlToken: tokB, licenseCode: licB.accessCode })).statusCode, 403);
+});
+
+test("Multi-customer scalability (6 independent customers): canonical URL, isolated tokens, independent sites & invalid tokens", async () => {
+  const { handler } = createSaasHarness();
+  const login = await callHttp(handler, "POST", "/api/admin/licenses?action=login", { passcode: ADMIN_SECRET });
+  const adminCookie = cookiePairHeader(login.headers["Set-Cookie"]);
+
+  const themes = ["#0f4c3a", "#4f1323", "#1e3a5f", "#3b235a", "#5c3a16", "#164e63"];
+  const customers = [];
+
+  for (let i = 1; i <= 6; i += 1) {
+    const hostHint = i % 2 === 0 ? "birthday4-nine.vercel.app" : "wish-nzd6.vercel.app";
+    const created = await callHttp(
+      handler,
+      "POST",
+      "/api/admin/licenses",
+      { customerName: `Customer-${i}`, maxGenerations: 2 },
+      { cookie: adminCookie, "x-forwarded-host": hostHint, "x-forwarded-proto": "https" }
+    );
+    assert.equal(created.statusCode, 201);
+    const lic = JSON.parse(created.body).license;
+    assert.match(lic.customerUrl, /^https:\/\/wish-rouge-tau\.vercel\.app\/customer\/[A-Za-z0-9_-]{24,64}$/);
+    const token = lic.customerUrl.split("/customer/")[1];
+
+    // Dynamic /customer/:token page serves HTTP 200 and resolves ONLY this customer's prompt info
+    const gateRes = await callHttp(handler, "GET", `/customer/${token}`);
+    assert.equal(gateRes.statusCode, 200);
+    const promptRes = JSON.parse((await callHttp(handler, "GET", `/api/license/session?token=${token}`)).body);
+    assert.equal(promptRes.targetLicense.customerName, `Customer-${i}`);
+
+    // Activate & bind session strictly for Customer i
+    const actRes = await callHttp(handler, "POST", "/api/license/activate", {
+      urlToken: token,
+      licenseCode: lic.accessCode,
+    });
+    assert.equal(actRes.statusCode, 200);
+    const cookie = cookiePairHeader(actRes.headers["Set-Cookie"]);
+
+    // Studio opens and generates independent website with customer-specific theme, text, and photo
+    const studioRes = await callHttp(handler, "GET", `/customer/${token}/studio`);
+    assert.equal(studioRes.statusCode, 200);
+    const genRes = await callHttp(
+      handler,
+      "POST",
+      "/api/websites/generate",
+      sampleSitePayload(`Honoree-${i}`, {
+        partnerName: `Partner-${i}`,
+        cardTheme: { primaryColor: themes[i - 1] },
+        photos: [{ slotIndex: 0, action: "set", fileName: `cust${i}.png`, data: TINY_PNG_DATA_URL }],
+      }),
+      { cookie }
+    );
+    assert.equal(genRes.statusCode, 201);
+    const site = JSON.parse(genRes.body);
+    customers.push({ i, lic, token, cookie, site, theme: themes[i - 1] });
+  }
+
+  // Verify all 6 tokens & slugs are strictly unique and isolated
+  assert.equal(new Set(customers.map((c) => c.token)).size, 6);
+  assert.equal(new Set(customers.map((c) => c.site.publicSlug)).size, 6);
+
+  for (const c of customers) {
+    const pub = JSON.parse((await callHttp(handler, "GET", `/api/public/sites/${c.site.publicSlug}`)).body);
+    assert.equal(pub.personName, `Honoree-${c.i}`);
+    assert.equal(pub.partnerName, `Partner-${c.i}`);
+    assert.equal(pub.cardTheme.primaryColor, c.theme);
+    assert.equal(pub.photos[0].fileName, `cust${c.i}.png`);
+  }
+
+  // Cross-customer session token mismatch is blocked on generate too
+  const crossGen = await callHttp(
+    handler,
+    "POST",
+    "/api/websites/generate",
+    { ...sampleSitePayload("Hijack"), expectedUrlToken: customers[1].token },
+    { cookie: customers[0].cookie }
+  );
+  assert.equal(crossGen.statusCode, 401);
+
+  // Unknown/invalid token returns friendly verification page (200) and targetLicense null
+  const invalidGate = await callHttp(handler, "GET", "/customer/completely-unknown-token-999");
+  assert.equal(invalidGate.statusCode, 200);
+  const invalidPrompt = JSON.parse(
+    (await callHttp(handler, "GET", "/api/license/session?token=completely-unknown-token-999")).body
+  );
+  assert.equal(invalidPrompt.targetLicense, null);
 });

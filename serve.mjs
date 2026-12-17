@@ -333,17 +333,19 @@ export function createRequestHandler(
             errors: [err.statusCode === 413 ? "Uploaded file exceeds server request limit." : "Invalid JSON payload."],
           });
         }
+        const expectedUrlToken = String(body.expectedUrlToken || reqUrl.searchParams.get("token") || "").trim() || null;
         if (phase === "begin") {
-          const r = await activeSaas.beginChunkedGeneration({ sessionToken: token, payload: body });
+          const r = await activeSaas.beginChunkedGeneration({ sessionToken: token, expectedUrlToken, payload: body });
           return sendJson(res, r.status || (r.ok ? 200 : 400), r);
         }
         if (phase === "upload") {
-          const r = await activeSaas.uploadChunkedMedia({ sessionToken: token, websiteId: body.websiteId, item: body.item });
+          const r = await activeSaas.uploadChunkedMedia({ sessionToken: token, expectedUrlToken, websiteId: body.websiteId, item: body.item });
           return sendJson(res, r.status || (r.ok ? 200 : 400), r);
         }
         if (phase === "commit") {
           const r = await activeSaas.commitChunkedGeneration({
             sessionToken: token,
+            expectedUrlToken,
             websiteId: body.websiteId,
             payload: body.payload,
             uploadedMedia: body.uploadedMedia || [],
@@ -351,10 +353,10 @@ export function createRequestHandler(
           return sendJson(res, r.status || (r.ok ? 201 : 400), r);
         }
         if (phase === "abort") {
-          const r = await activeSaas.abortChunkedGeneration({ sessionToken: token, websiteId: body.websiteId });
+          const r = await activeSaas.abortChunkedGeneration({ sessionToken: token, expectedUrlToken, websiteId: body.websiteId });
           return sendJson(res, 200, r);
         }
-        const gen = await activeSaas.generateWebsite({ sessionToken: token, payload: body });
+        const gen = await activeSaas.generateWebsite({ sessionToken: token, expectedUrlToken, payload: body });
         return sendJson(res, gen.status || (gen.ok ? 201 : 400), gen);
       }
 

@@ -20,7 +20,7 @@ const LICENSE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 export const SAAS_CUSTOMER_COOKIE = "olw_saas_session";
 export const SAAS_ADMIN_COOKIE = "olw_admin_session";
 export const SAAS_ADMIN_JWT_COOKIE = "olw_admin_jwt";
-export const DEFAULT_PRODUCTION_BASE_URL = "https://birthday4-nine.vercel.app";
+export const DEFAULT_PRODUCTION_BASE_URL = "https://wish-rouge-tau.vercel.app";
 
 export function generateLicenseAccessCode() {
   const pickBlock = (len) => {
@@ -54,27 +54,13 @@ export function generateCustomerUrlToken() {
 }
 
 export function resolveProductionBaseUrl(req = null, env = process.env) {
-  // 1. Live non-localhost deployed domain from incoming request headers (preferred on Vercel / custom domain)
-  const rawHost = String(req?.headers?.["x-forwarded-host"] || req?.headers?.host || "").split(",")[0].trim();
-  const isLocalHost =
-    !rawHost ||
-    /^localhost(?::\d+)?$/i.test(rawHost) ||
-    /^127\.0\.0\.1(?::\d+)?$/.test(rawHost) ||
-    /^0\.0\.0\.0(?::\d+)?$/.test(rawHost);
-
-  if (rawHost && !isLocalHost) {
-    const proto = String(req?.headers?.["x-forwarded-proto"] || "https").split(",")[0].trim() || "https";
-    return `${proto}://${rawHost}`.replace(/\/$/, "");
-  }
-
-  // 2. Explicit configured production domain in env (PUBLIC_APP_URL / PRODUCTION_URL / Vercel URL)
-  const envUrl =
-    env?.PUBLIC_APP_URL ||
-    env?.PRODUCTION_URL ||
-    (env?.VERCEL_PROJECT_PRODUCTION_URL ? `https://${env.VERCEL_PROJECT_PRODUCTION_URL}` : "") ||
-    (env?.VERCEL_URL ? `https://${env.VERCEL_URL}` : "");
-
-  if (envUrl && /^https?:\/\//i.test(envUrl) && !/localhost|127\.0\.0\.1/i.test(envUrl)) {
+  // Single canonical production base URL for all multi-customer links (never localhost, preview URLs, or stale deployments).
+  const envUrl = String(env?.PUBLIC_APP_URL || env?.PRODUCTION_URL || "").trim();
+  if (
+    envUrl &&
+    /^https:\/\//i.test(envUrl) &&
+    !/localhost|127\.0\.0\.1|0\.0\.0\.0|birthday4-nine\.vercel\.app/i.test(envUrl)
+  ) {
     return envUrl.replace(/\/$/, "");
   }
 
@@ -740,8 +726,10 @@ export class SaasService {
     };
   }
 
-  async generateWebsite({ sessionToken, payload = {}, simulateUploadFailureForTest = null } = {}) {
-    const auth = await this.validateCustomerSession(sessionToken);
+  async generateWebsite({ sessionToken, expectedUrlToken = null, payload = {}, simulateUploadFailureForTest = null } = {}) {
+    const auth = await this.validateCustomerSession(sessionToken, {
+      expectedUrlToken: expectedUrlToken || payload?.expectedUrlToken || null,
+    });
     if (!auth) {
       return { ok: false, status: 401, code: "SESSION_INVALID", errors: ["Valid active license session required."] };
     }
@@ -840,8 +828,10 @@ export class SaasService {
     }
   }
 
-  async beginChunkedGeneration({ sessionToken, payload = {} } = {}) {
-    const auth = await this.validateCustomerSession(sessionToken);
+  async beginChunkedGeneration({ sessionToken, expectedUrlToken = null, payload = {} } = {}) {
+    const auth = await this.validateCustomerSession(sessionToken, {
+      expectedUrlToken: expectedUrlToken || payload?.expectedUrlToken || null,
+    });
     if (!auth) {
       return { ok: false, status: 401, code: "SESSION_INVALID", errors: ["Valid active license session required."] };
     }
@@ -871,8 +861,10 @@ export class SaasService {
     };
   }
 
-  async uploadChunkedMedia({ sessionToken, websiteId, item = {} } = {}) {
-    const auth = await this.validateCustomerSession(sessionToken);
+  async uploadChunkedMedia({ sessionToken, expectedUrlToken = null, websiteId, item = {} } = {}) {
+    const auth = await this.validateCustomerSession(sessionToken, {
+      expectedUrlToken: expectedUrlToken || null,
+    });
     if (!auth || !websiteId) {
       return { ok: false, status: 401, errors: ["Invalid session or websiteId."] };
     }
@@ -902,8 +894,10 @@ export class SaasService {
     };
   }
 
-  async commitChunkedGeneration({ sessionToken, websiteId, payload = {}, uploadedMedia = [] } = {}) {
-    const auth = await this.validateCustomerSession(sessionToken);
+  async commitChunkedGeneration({ sessionToken, expectedUrlToken = null, websiteId, payload = {}, uploadedMedia = [] } = {}) {
+    const auth = await this.validateCustomerSession(sessionToken, {
+      expectedUrlToken: expectedUrlToken || payload?.expectedUrlToken || null,
+    });
     if (!auth || !websiteId) {
       return { ok: false, status: 401, errors: ["Valid session and websiteId required."] };
     }
@@ -945,8 +939,8 @@ export class SaasService {
     };
   }
 
-  async abortChunkedGeneration({ sessionToken, websiteId } = {}) {
-    const auth = await this.validateCustomerSession(sessionToken);
+  async abortChunkedGeneration({ sessionToken, expectedUrlToken = null, websiteId } = {}) {
+    const auth = await this.validateCustomerSession(sessionToken, { expectedUrlToken: expectedUrlToken || null });
     if (!auth || !websiteId) return { ok: false, rolledBack: false };
     await this.repo.deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash }).catch(() => {});
     const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id });

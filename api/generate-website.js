@@ -31,13 +31,17 @@ export default async function handler(req, res) {
       });
     }
 
+    const expectedUrlToken =
+      String(body.expectedUrlToken || url.searchParams.get("token") || req.query?.token || "").trim() || null;
+
     if (phase === "begin") {
-      const r = await service.beginChunkedGeneration({ sessionToken, payload: body });
+      const r = await service.beginChunkedGeneration({ sessionToken, expectedUrlToken, payload: body });
       return sendJson(res, r.status || (r.ok ? 200 : 400), r);
     }
     if (phase === "upload") {
       const r = await service.uploadChunkedMedia({
         sessionToken,
+        expectedUrlToken,
         websiteId: body.websiteId,
         item: body.item,
       });
@@ -46,6 +50,7 @@ export default async function handler(req, res) {
     if (phase === "commit") {
       const r = await service.commitChunkedGeneration({
         sessionToken,
+        expectedUrlToken,
         websiteId: body.websiteId,
         payload: body.payload,
         uploadedMedia: body.uploadedMedia || [],
@@ -55,12 +60,13 @@ export default async function handler(req, res) {
     if (phase === "abort") {
       const r = await service.abortChunkedGeneration({
         sessionToken,
+        expectedUrlToken,
         websiteId: body.websiteId,
       });
       return sendJson(res, 200, r);
     }
 
-    const generated = await service.generateWebsite({ sessionToken, payload: body });
+    const generated = await service.generateWebsite({ sessionToken, expectedUrlToken, payload: body });
     return sendJson(res, generated.status || (generated.ok ? 201 : 400), generated);
   } catch (err) {
     console.error("Website generation API failed:", err?.message || err);

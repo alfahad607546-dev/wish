@@ -1361,14 +1361,18 @@ class StudioController {
         return;
       }
 
-      // SaaS Permanent Snapshot Generation (single atomic request OR chunkedbegin -> upload -> commit/abort)
-      const serialized = JSON.stringify(payload);
+      // SaaS Permanent Snapshot Generation (single atomic request OR chunked begin -> upload -> commit/abort)
+      const genTokenQuery = this.requestedUrlToken ? `token=${encodeURIComponent(this.requestedUrlToken)}` : "";
+      const requestPayload = this.requestedUrlToken
+        ? { ...payload, expectedUrlToken: this.requestedUrlToken }
+        : payload;
+      const serialized = JSON.stringify(requestPayload);
       const VERCEL_SAFE_CHUNK_BYTES = 2_400_000;
       const hasMedia = payload.photos.length > 0 || Boolean(payload.portrait) || Boolean(payload.music);
 
       let resultJson = null;
       if (serialized.length <= VERCEL_SAFE_CHUNK_BYTES || !hasMedia) {
-        const res = await fetch("/api/websites/generate", {
+        const res = await fetch(`/api/websites/generate${genTokenQuery ? `?${genTokenQuery}` : ""}`, {
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
@@ -1381,11 +1385,11 @@ class StudioController {
           return;
         }
       } else {
-        const beginRes = await fetch("/api/websites/generate?phase=begin", {
+        const beginRes = await fetch(`/api/websites/generate?phase=begin${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(textCheck.cleaned),
+          body: JSON.stringify({ ...textCheck.cleaned, expectedUrlToken: this.requestedUrlToken || null }),
         });
         const beginJson = await readApiJson(beginRes);
         if (!beginRes.ok || !beginJson.ok) {
@@ -1403,11 +1407,11 @@ class StudioController {
         const uploadedMedia = [];
         try {
           for (const op of ops) {
-            const upRes = await fetch("/api/websites/generate?phase=upload", {
+            const upRes = await fetch(`/api/websites/generate?phase=upload${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
               method: "POST",
               credentials: "same-origin",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ websiteId, item: op }),
+              body: JSON.stringify({ websiteId, item: op, expectedUrlToken: this.requestedUrlToken || null }),
             });
             const upJson = await readApiJson(upRes);
             if (!upRes.ok || !upJson.ok) {
@@ -1416,22 +1420,27 @@ class StudioController {
             uploadedMedia.push(upJson.uploaded);
           }
 
-          const commitRes = await fetch("/api/websites/generate?phase=commit", {
+          const commitRes = await fetch(`/api/websites/generate?phase=commit${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
             method: "POST",
             credentials: "same-origin",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ websiteId, payload: textCheck.cleaned, uploadedMedia }),
+            body: JSON.stringify({
+              websiteId,
+              payload: textCheck.cleaned,
+              uploadedMedia,
+              expectedUrlToken: this.requestedUrlToken || null,
+            }),
           });
           resultJson = await readApiJson(commitRes);
           if (!commitRes.ok || !resultJson.ok) {
             throw new Error((resultJson.errors || ["Failed to finalize website."]).join(" "));
           }
         } catch (chunkErr) {
-          await fetch("/api/websites/generate?phase=abort", {
+          await fetch(`/api/websites/generate?phase=abort${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
             method: "POST",
             credentials: "same-origin",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ websiteId }),
+            body: JSON.stringify({ websiteId, expectedUrlToken: this.requestedUrlToken || null }),
           }).catch(() => {});
           this.formErrorBanner.textContent = `${chunkErr.message} Generation credit was safely restored.`;
           this.formErrorBanner.hidden = false;
