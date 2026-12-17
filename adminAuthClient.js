@@ -8,7 +8,17 @@ export async function getAdminPublicConfig() {
     credentials: "same-origin",
     cache: "no-store",
   });
-  const json = await res.json();
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    return {
+      ok: false,
+      authMode: "error",
+      supabaseUrl: null,
+      supabaseAnonKey: null,
+      error: (Array.isArray(json?.errors) ? json.errors.join(" ") : json?.error) || "Server configuration error.",
+      code: json?.code || "SERVER_ERROR",
+    };
+  }
   cachedConfig = json || { authMode: "passcode", supabaseUrl: null, supabaseAnonKey: null };
   return cachedConfig;
 }
@@ -16,7 +26,7 @@ export async function getAdminPublicConfig() {
 export async function getSupabaseAdminClient() {
   const cfg = await getAdminPublicConfig();
   if (cfg.authMode !== "supabase" || !cfg.supabaseUrl || !cfg.supabaseAnonKey) {
-    return { client: null, authMode: cfg.authMode || "passcode" };
+    return { client: null, authMode: cfg.authMode || "passcode", configError: cfg.error || null, configCode: cfg.code || null };
   }
   if (!cachedSupabaseClient && typeof window !== "undefined" && typeof window.supabase?.createClient === "function") {
     cachedSupabaseClient = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
@@ -87,7 +97,21 @@ export async function getAdminAuthHeaders() {
 }
 
 export async function verifyAdminServerSession() {
-  const { client, authMode } = await getSupabaseAdminClient();
+  const { client, authMode, configError, configCode } = await getSupabaseAdminClient();
+  if (configError) {
+    return {
+      ok: false,
+      status: 503,
+      client: null,
+      authMode,
+      authenticated: false,
+      code: configCode || "SUPABASE_CONFIG_MISSING",
+      error: configError,
+      user: null,
+      licenses: [],
+      dbWarning: null,
+    };
+  }
   const headers = await getAdminAuthHeaders();
   const res = await fetch("/api/admin/licenses", {
     credentials: "same-origin",

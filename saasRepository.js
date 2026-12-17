@@ -12,12 +12,41 @@ import { isSafeIdentifier } from "./mediaValidation.js";
 
 export const SAAS_STORAGE_BUCKET = "customer-media";
 
+function cleanEnvValue(raw) {
+  const s = String(raw ?? "")
+    .replace(/\r?\n/g, "")
+    .trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+export function resolveSupabaseSaasEnv(env = process.env) {
+  const supabaseUrl = cleanEnvValue(
+    env?.SUPABASE_URL || env?.NEXT_PUBLIC_SUPABASE_URL || env?.PUBLIC_SUPABASE_URL || ""
+  );
+  const supabaseAnonKey = cleanEnvValue(
+    env?.SUPABASE_ANON_KEY ||
+      env?.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      env?.SUPABASE_PUBLISHABLE_KEY ||
+      env?.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      ""
+  );
+  const serviceRoleKey = cleanEnvValue(env?.SUPABASE_SERVICE_ROLE_KEY || "");
+  const hasUrl = /^https?:\/\//i.test(supabaseUrl);
+  const hasService = serviceRoleKey.length >= 20;
+  const hasAnon = supabaseAnonKey.length >= 20;
+  return {
+    configured: Boolean(hasUrl && (hasService || hasAnon)),
+    supabaseUrl,
+    supabaseAnonKey,
+    serviceRoleKey,
+  };
+}
+
 export function isSupabaseSaasConfigured(env = process.env) {
-  const hasUrl = typeof env?.SUPABASE_URL === "string" && env.SUPABASE_URL.startsWith("https://");
-  const hasService =
-    typeof env?.SUPABASE_SERVICE_ROLE_KEY === "string" && env.SUPABASE_SERVICE_ROLE_KEY.length >= 20;
-  const hasAnon = typeof env?.SUPABASE_ANON_KEY === "string" && env.SUPABASE_ANON_KEY.length >= 20;
-  return Boolean(hasUrl && (hasService || hasAnon));
+  return resolveSupabaseSaasEnv(env).configured;
 }
 
 export function buildSaasStoragePath(licenseId, websiteId, slotKey, ext = "") {
@@ -75,6 +104,9 @@ export class MockSaasRepository {
 
   async _persist() {
     if (!this.persistenceDir) return;
+    if (Boolean(process.env?.VERCEL || process.env?.VERCEL_ENV || process.env?.NOW_REGION || process.env?.AWS_LAMBDA_FUNCTION_NAME) && String(this.persistenceDir).startsWith("/var/task")) {
+      throw new Error("MockSaasRepository disk persistence (.mock-db) is disabled in serverless production.");
+    }
     await fs.mkdir(this.persistenceDir, { recursive: true });
     const file = path.join(this.persistenceDir, "saas.json");
     const mediaMeta = Array.from(this.mediaByKey.values()).map((v) => v.meta);

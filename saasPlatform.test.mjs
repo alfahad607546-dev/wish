@@ -11,7 +11,7 @@ import { createRequestHandler } from "./serve.mjs";
 import { validateHallMediaInput } from "./mediaValidation.js";
 import { buildReviewCustomizationFromDraft, cleanupReviewObjectUrls } from "./publicSiteLoader.js";
 import adminLicensesHandler from "./api/admin-licenses.js";
-import { resetCachedSaasServiceForTest } from "./saasFactory.js";
+import { getSaasService, resetCachedSaasServiceForTest } from "./saasFactory.js";
 import { clearRateLimitsForTest } from "./repositoryFactory.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -523,9 +523,21 @@ test("Vercel Admin handler reads process.env.ADMIN_ACCESS_SECRET cleanly without
     });
 
   try {
-    // 1. Missing ADMIN_ACCESS_SECRET on Vercel returns clear 503 error (never uses a fallback password)
+    // 0. Missing Supabase env on Vercel throws explicit 503 SUPABASE_CONFIG_MISSING (never falls back to .mock-db)
     delete process.env.ADMIN_ACCESS_SECRET;
     resetCachedSaasServiceForTest();
+    const missingSupaRes = await runApi("POST", "/api/admin-licenses?action=login", { secret: "anything" });
+    assert.equal(missingSupaRes.statusCode, 503);
+    assert.equal(JSON.parse(missingSupaRes.body).code, "SUPABASE_CONFIG_MISSING");
+    assert.match(JSON.parse(missingSupaRes.body).errors[0], /SUPABASE_URL and SUPABASE_ANON_KEY/);
+
+    // Configure Supabase env on Vercel -> selects SupabaseSaasRepository, never MockSaasRepository / .mock-db
+    process.env.SUPABASE_URL = "https://example-project.supabase.co";
+    process.env.SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.placeholder-anon-key";
+    assert.ok(getSaasService().repo instanceof SupabaseSaasRepository);
+    resetCachedSaasServiceForTest();
+
+    // 1. Missing ADMIN_ACCESS_SECRET on Vercel returns clear 503 error (never uses a fallback password)
     const missingEnvRes = await runApi("POST", "/api/admin-licenses?action=login", { secret: "anything" });
     assert.equal(missingEnvRes.statusCode, 503);
     assert.match(JSON.parse(missingEnvRes.body).errors[0], /Supabase Administrator email|ADMIN_ACCESS_SECRET/);
@@ -560,11 +572,51 @@ test("Vercel Admin handler reads process.env.ADMIN_ACCESS_SECRET cleanly without
     else process.env.VERCEL = prevVercel;
     if (prevSecret === undefined) delete process.env.ADMIN_ACCESS_SECRET;
     else process.env.ADMIN_ACCESS_SECRET = prevSecret;
-    if (prevUrl !== undefined) process.env.SUPABASE_URL = prevUrl;
-    if (prevAnon !== undefined) process.env.SUPABASE_ANON_KEY = prevAnon;
-    if (prevSvc !== undefined) process.env.SUPABASE_SERVICE_ROLE_KEY = prevSvc;
+    if (prevUrl === undefined) delete process.env.SUPABASE_URL;
+    else process.env.SUPABASE_URL = prevUrl;
+    if (prevAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
+    else process.env.SUPABASE_ANON_KEY = prevAnon;
+    if (prevSvc === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevSvc;
     resetCachedSaasServiceForTest();
     clearRateLimitsForTest();
+  }
+});
+
+test("Production adapter selection: Vercel forbids .mock-db and selects Supabase cleanly; local dev uses MockSaasRepository", async () => {
+  // 1. Serverless without Supabase env -> throws 503 SUPABASE_CONFIG_MISSING (never constructs MockSaasRepository)
+  assert.throws(
+    () => getSaasService({ env: { VERCEL_ENV: "production" } }),
+    (err) => err?.statusCode === 503 && err?.code === "SUPABASE_CONFIG_MISSING"
+  );
+
+  // 2. Serverless with whitespace/quoted SUPABASE_URL or NEXT_PUBLIC_* fallback -> SupabaseSaasRepository
+  const prodSvc = getSaasService({
+    env: {
+      VERCEL: "1",
+      NEXT_PUBLIC_SUPABASE_URL: ' "https://testqdlanedanlvgaaye.supabase.co"\r\n ',
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: " 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.anonkey123456' ",
+    },
+  });
+  assert.ok(prodSvc.repo instanceof SupabaseSaasRepository);
+  assert.equal(prodSvc.repo.baseUrl, "https://testqdlanedanlvgaaye.supabase.co");
+
+  // 3. Local development (!VERCEL) without Supabase env -> MockSaasRepository cleanly isolated from Vercel
+  const localSvc = getSaasService({
+    rootDir: "/tmp/local-dev-check",
+    env: {},
+  });
+  assert.ok(localSvc.repo instanceof MockSaasRepository);
+
+  // 4. Direct MockSaasRepository persistence guard refuses /var/task writes in serverless runtime
+  const prevVercel = process.env.VERCEL;
+  process.env.VERCEL = "1";
+  try {
+    const blockedMock = new MockSaasRepository({ persistenceDir: "/var/task/.mock-db" });
+    await assert.rejects(() => blockedMock._persist(), /disabled in serverless production/i);
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
   }
 });
 

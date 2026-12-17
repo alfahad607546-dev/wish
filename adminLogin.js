@@ -60,8 +60,10 @@ class AdminLoginController {
         return;
       }
 
-      if (state.code === "ADMIN_ROLE_REQUIRED" && state.error) {
-        await logoutAdminSession();
+      if ((state.code === "ADMIN_ROLE_REQUIRED" || state.code === "SUPABASE_CONFIG_MISSING" || !state.ok) && state.error) {
+        if (state.code === "ADMIN_ROLE_REQUIRED") {
+          await logoutAdminSession();
+        }
         this.showError(state.error);
       }
       if (this.statusPill && !this.isRedirecting) {

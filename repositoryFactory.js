@@ -48,7 +48,7 @@ export function resetCachedServiceForTest() {
 }
 
 export function isServerlessRuntime(env = process.env) {
-  return Boolean(env?.VERCEL || env?.NOW_REGION || env?.AWS_LAMBDA_FUNCTION_NAME);
+  return Boolean(env?.VERCEL || env?.VERCEL_ENV || env?.NOW_REGION || env?.AWS_LAMBDA_FUNCTION_NAME);
 }
 
 export function getCustomizationService({ rootDir = __dirname, persistenceDir = null, env = process.env } = {}) {

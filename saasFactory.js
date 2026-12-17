@@ -7,7 +7,12 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isServerlessRuntime, loadLocalEnvOnce } from "./repositoryFactory.js";
-import { MockSaasRepository, SAAS_STORAGE_BUCKET, SupabaseSaasRepository, isSupabaseSaasConfigured } from "./saasRepository.js";
+import {
+  MockSaasRepository,
+  SAAS_STORAGE_BUCKET,
+  SupabaseSaasRepository,
+  resolveSupabaseSaasEnv,
+} from "./saasRepository.js";
 import { SaasService } from "./saasService.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -44,16 +49,29 @@ export function getSaasService({ rootDir = __dirname, persistenceDir = null, env
     loadLocalEnvOnce(rootDir);
   }
 
+  const serverless = isServerlessRuntime(env);
+  const supaEnv = resolveSupabaseSaasEnv(env);
+
+  if (serverless && !persistenceDir && !supaEnv.configured) {
+    const err = new Error(
+      "Supabase database configuration missing on server. Configure SUPABASE_URL and SUPABASE_ANON_KEY in Vercel Environment Variables."
+    );
+    err.statusCode = 503;
+    err.code = "SUPABASE_CONFIG_MISSING";
+    err.publicMessage = err.message;
+    throw err;
+  }
+
   if (cachedSaasService && env === process.env && adminSecret === null) {
     return cachedSaasService;
   }
 
   const repository =
-    !persistenceDir && isSupabaseSaasConfigured(env)
+    !persistenceDir && supaEnv.configured
       ? new SupabaseSaasRepository({
-          supabaseUrl: env.SUPABASE_URL,
-          apiKey: env.SUPABASE_ANON_KEY || "",
-          serviceRoleKey: env.SUPABASE_SERVICE_ROLE_KEY || "",
+          supabaseUrl: supaEnv.supabaseUrl,
+          apiKey: supaEnv.supabaseAnonKey,
+          serviceRoleKey: supaEnv.serviceRoleKey,
           bucketName: SAAS_STORAGE_BUCKET,
         })
       : new MockSaasRepository({

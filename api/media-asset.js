@@ -33,7 +33,7 @@ export default async function handler(req, res) {
     return sendBinaryWithRange(req, res, media.bytes, mime, supportsRange);
   } catch (err) {
     console.error("Media asset delivery failed:", err);
-    res.writeHead(500);
-    res.end("Media Error");
+    res.writeHead(err?.statusCode || 500);
+    res.end(err?.publicMessage || "Media Error");
   }
 }

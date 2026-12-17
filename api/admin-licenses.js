@@ -166,6 +166,7 @@ export default async function handler(req, res) {
     console.error("Admin license API failed:", err?.message || err);
     return sendJson(res, err.statusCode || 500, {
       ok: false,
+      code: err.code || "SERVER_ERROR",
       errors: [err.publicMessage || err?.message || "Administrator operation failed."],
     });
   }
