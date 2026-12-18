@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#08080b" />
+  <meta name="theme-color" content="#fbf8f1" />
   <title>Our Little World — Luxury Birthday Personalization Studio</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -12,14 +12,14 @@
     href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/studio.css?v=8" />
+  <link rel="stylesheet" href="/studio.css?v=9" />
 </head>
 
-<body>
+<body class="studio-page">
   <header class="studio-topbar">
     <div class="studio-brand">
       <span class="brand-emblem" aria-hidden="true">✦</span>
-      <div>
+      <div class="brand-text">
         <span class="brand-kicker">LUXURY GIFT STUDIO</span>
         <strong class="brand-name">Our Little World Personalization</strong>
       </div>
@@ -59,10 +59,10 @@
 
     <!-- One-time Recovery Key Reminder (shown after activation) -->
     <div class="recovery-key-banner" id="recovery-key-banner" hidden>
-      <div>
+      <div class="recovery-key-banner__info">
         <strong>Save Your Backup Session Recovery Key:</strong>
         <code id="recovery-key-value">SRK-XXXX</code>
-        <span>(Keep private in case browser storage or cookies are cleared.)</span>
+        <span>Keep this private in case browser storage or cookies are cleared.</span>
       </div>
       <div class="btn-row">
         <button type="button" id="copy-recovery-key-btn" class="btn-outline-gold">Copy Key</button>
@@ -83,36 +83,48 @@
     </section>
 
     <!-- Independent Generated Websites Snapshot History -->
-    <section class="panel-card" id="generated-websites-card" hidden style="margin-bottom: 18px;">
-      <div class="panel-head" style="margin-bottom: 10px;">
-        <span class="panel-num">✦</span>
+    <section class="panel-card panel-card--history" id="generated-websites-card" hidden>
+      <div class="panel-head panel-head--compact">
+        <span class="step-num" aria-hidden="true">✦</span>
         <div>
           <h2>Your Generated Public Websites</h2>
-          <p class="panel-sub">Each generated link is an independent snapshot. Editing your draft never alters existing links.</p>
+          <p>Each generated link is an independent snapshot. Editing your draft never alters existing links.</p>
         </div>
       </div>
-      <div id="generated-websites-list" class="license-websites-box" style="margin-top: 0; border-top: none; padding-top: 0;"></div>
+      <div id="generated-websites-list" class="license-websites-box"></div>
     </section>
 
     <!-- Main Customization Workspace (revealed ONLY after server-validated license session) -->
     <section class="studio-workspace" id="studio-workspace" hidden>
       <form id="customization-form" class="studio-form" novalidate>
         <div class="section-intro">
-          <p class="eyebrow-gold">BESPOKE 3D MEMORY HALL &amp; LETTERS</p>
-          <h1 id="studio-title">Design Your Birthday Experience</h1>
-          <p class="intro-sub">
-            Tailor personal names, two bespoke letter cards, custom card palettes, 10 gallery memories, the easel
-            portrait, and your soundtrack — preserving every 3D animation and interactive surprise.
-          </p>
+          <div class="section-intro__meta">
+            <p class="eyebrow-gold">BESPOKE 3D MEMORY HALL &amp; LETTERS</p>
+            <h1 id="studio-title">Design Your Birthday Experience</h1>
+            <p class="intro-sub">
+              Customize every personal detail below — names, two heartfelt letter cards, the final proposal message,
+              your unified card color theme, 10 Memory Hall frames, easel portrait, and soundtrack.
+            </p>
+          </div>
+
+          <nav class="studio-step-nav" aria-label="Studio sections">
+            <a href="#sec-personal" class="step-chip is-active">01 Details</a>
+            <a href="#sec-letters" class="step-chip">02 Letters</a>
+            <a href="#sec-proposal" class="step-chip">03 Proposal</a>
+            <a href="#sec-theme" class="step-chip">04 Theme</a>
+            <a href="#sec-memories" class="step-chip">05 Memories</a>
+            <a href="#sec-portrait" class="step-chip">06 Portrait</a>
+            <a href="#sec-music" class="step-chip">07 Music</a>
+          </nav>
         </div>
 
         <!-- 01. PERSONAL DETAILS -->
-        <section class="panel-card" aria-labelledby="sec-names-title">
+        <section class="panel-card" id="sec-personal" aria-labelledby="sec-names-title">
           <div class="panel-head">
             <span class="step-num">01</span>
             <div>
               <h2 id="sec-names-title">Personal Details</h2>
-              <p>Sets the animated butterfly heading, greeting banner, signatures, and finale celebration.</p>
+              <p>Appears on the animated butterfly greeting, birthday cards, and finale celebration.</p>
             </div>
           </div>
 
@@ -145,13 +157,13 @@
           </div>
         </section>
 
-        <!-- 02. TWO BIRTHDAY LETTER CARDS -->
-        <section class="panel-card" aria-labelledby="sec-cards-title">
+        <!-- 02. BIRTHDAY LETTER CARDS -->
+        <section class="panel-card" id="sec-letters" aria-labelledby="sec-cards-title">
           <div class="panel-head">
             <span class="step-num">02</span>
             <div>
-              <h2 id="sec-cards-title">Two Birthday Letter Cards</h2>
-              <p>Craft Card 01 (Wish) &amp; Card 02 (You) with heading, messages, and signature. Card 03 opens the 3D hall.</p>
+              <h2 id="sec-cards-title">Birthday Letter Cards</h2>
+              <p>Write the two keepsake letter cards (Wish &amp; You). The third card reveals the 3D Memory Hall.</p>
             </div>
           </div>
 
@@ -233,13 +245,13 @@ Never change the wonderful person you are.</textarea>
           </div>
         </section>
 
-        <!-- 03. FINAL PROPOSAL MESSAGE -->
-        <section class="panel-card" aria-labelledby="sec-proposal-title">
+        <!-- 03 – Final Proposal Message -->
+        <section class="panel-card" id="sec-proposal" aria-labelledby="sec-proposal-title">
           <div class="panel-head">
             <span class="step-num">03</span>
             <div>
-              <h2 id="sec-proposal-title">03 – Final Proposal Message</h2>
-              <p>Personalize the romantic proposal popup, YES/NO buttons, and YES celebration reveal. Empty fields fall back to classic romantic defaults.</p>
+              <h2 id="sec-proposal-title">Final Proposal Message</h2>
+              <p>Customize the romantic 3D proposal prompt, YES/NO buttons, and celebration message shown at the finale.</p>
             </div>
           </div>
 
@@ -308,12 +320,12 @@ Never change the wonderful person you are.</textarea>
         </section>
 
         <!-- 04. CARD THEME (SINGLE GLOBAL THEME FOR ALL 3 CARDS) -->
-        <section class="panel-card" aria-labelledby="sec-design-title">
+        <section class="panel-card" id="sec-theme" aria-labelledby="sec-design-title">
           <div class="panel-head">
             <span class="step-num">04</span>
             <div>
               <h2 id="sec-design-title">Card Theme</h2>
-              <p>Select one unified theme color for all three birthday cards (Wish, You &amp; Our World). Gradients, decorative borders, shadows, and text contrast adjust automatically.</p>
+              <p>Pick one signature color to style all three birthday cards with matching gradients, borders, and crisp text contrast.</p>
             </div>
           </div>
 
@@ -324,7 +336,7 @@ Never change the wonderful person you are.</textarea>
               </span>
               <span class="theme-color-well__meta">
                 <strong>Custom Theme Color</strong>
-                <small>Applies live to Card 01, Card 02 &amp; Card 03 together</small>
+                <small>Tap swatch to pick any color for all 3 cards</small>
               </span>
             </label>
 
@@ -357,13 +369,13 @@ Never change the wonderful person you are.</textarea>
           </div>
         </section>
 
-        <!-- 05. MEMORY HALL — 10 PHOTO UPLOADS -->
-        <section class="panel-card" aria-labelledby="sec-photos-title">
+        <!-- 05. MEMORY HALL — PHOTO & VIDEO FRAMES -->
+        <section class="panel-card" id="sec-memories" aria-labelledby="sec-photos-title">
           <div class="panel-head">
             <span class="step-num">05</span>
             <div>
-              <h2 id="sec-photos-title">Memory Hall — 10 Photo &amp; Video Frames</h2>
-              <p>Upload up to 10 photos (JPG/PNG/WEBP, max 8 MB) or videos (MP4/WEBM, max 20 MB). Previewed via browser memory until generated.</p>
+              <h2 id="sec-photos-title">Memory Hall — Photo &amp; Video Frames</h2>
+              <p>Upload up to 10 cherished photos (JPG/PNG/WEBP, max 8 MB) or videos (MP4/WEBM, max 20 MB) for the 3D gallery walls.</p>
             </div>
           </div>
 
@@ -371,12 +383,12 @@ Never change the wonderful person you are.</textarea>
         </section>
 
         <!-- 06. PERSONAL PORTRAIT -->
-        <section class="panel-card" aria-labelledby="sec-portrait-title">
+        <section class="panel-card" id="sec-portrait" aria-labelledby="sec-portrait-title">
           <div class="panel-head">
             <span class="step-num">06</span>
             <div>
-              <h2 id="sec-portrait-title">Personal Portrait Easel</h2>
-              <p>Replace the framed artwork standing beside the romantic proposal stage.</p>
+              <h2 id="sec-portrait-title">Personal Portrait</h2>
+              <p>Customize the framed easel portrait displayed right beside the romantic proposal stage.</p>
             </div>
           </div>
 
@@ -399,12 +411,12 @@ Never change the wonderful person you are.</textarea>
         </section>
 
         <!-- 07. BACKGROUND MUSIC -->
-        <section class="panel-card" aria-labelledby="sec-music-title">
+        <section class="panel-card" id="sec-music" aria-labelledby="sec-music-title">
           <div class="panel-head">
             <span class="step-num">07</span>
             <div>
               <h2 id="sec-music-title">Background Music</h2>
-              <p>Upload a personal soundtrack that loops continuously across both stages.</p>
+              <p>Upload your own romantic song or instrumental track to loop gently across the experience.</p>
             </div>
           </div>
 
@@ -440,11 +452,11 @@ Never change the wonderful person you are.</textarea>
         <div class="form-error-banner" id="form-error-banner" hidden></div>
 
         <div class="submit-bar">
-          <div class="btn-row">
-            <button type="button" id="open-live-review-btn" class="btn-outline-gold">
+          <div class="submit-actions-row">
+            <button type="button" id="open-live-review-btn" class="btn-outline-gold submit-secondary-btn">
               Live Review Website (0 Credits) ↗
             </button>
-            <button type="submit" id="create-website-btn" class="btn-gold btn-gold--lg">
+            <button type="button" id="create-website-btn" class="btn-gold btn-gold--lg">
               GENERATE WEBSITE
             </button>
           </div>
@@ -454,12 +466,20 @@ Never change the wonderful person you are.</textarea>
         </div>
       </form>
 
+      <!-- Mobile Drawer Backdrop -->
+      <div class="preview-drawer-backdrop" id="preview-drawer-backdrop" hidden></div>
+
       <!-- LIVE PREVIEW ASIDE -->
-      <aside class="preview-column" aria-label="Live Website Preview">
+      <aside class="preview-column" id="preview-column" aria-label="Live Website Preview">
         <div class="preview-sticky-card">
           <div class="preview-header">
-            <span class="preview-badge">✦ LIVE PREVIEW</span>
-            <span class="preview-sub">Real-time replica</span>
+            <div class="preview-header__left">
+              <span class="preview-badge">✦ LIVE PREVIEW</span>
+              <span class="preview-sub">Real-time replica</span>
+            </div>
+            <button type="button" class="preview-close-btn" id="mobile-preview-close" aria-label="Close live preview">
+              Done ✕
+            </button>
           </div>
 
           <div class="preview-stage-hero">
@@ -550,6 +570,14 @@ Never change the wonderful person you are.</textarea>
           </div>
         </div>
       </aside>
+
+      <!-- Mobile Sticky Live Preview Launcher (<= 1024px) -->
+      <div class="mobile-preview-bar" id="mobile-preview-bar">
+        <button type="button" class="mobile-preview-fab" id="mobile-preview-fab">
+          <span aria-hidden="true">✦</span>
+          <span>Live Preview</span>
+        </button>
+      </div>
     </section>
 
     <!-- SUCCESS SCREEN -->
@@ -603,7 +631,7 @@ Never change the wonderful person you are.</textarea>
     <span>Multi-Customer Birthday Website SaaS · Server-Validated License Sessions &amp; Isolated Storage</span>
   </footer>
 
-  <script type="module" src="/studio.js?v=8"></script>
+  <script type="module" src="/studio.js?v=10"></script>
 </body>
 
 </html>

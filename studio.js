@@ -43,6 +43,7 @@ class StudioController {
     this.requestedUrlToken = null;
     this.requestedLicenseId = null;
     this.isGenerating = false;
+    this.lastSubmitAttemptAt = 0;
     this.activeLicense = null;
     this.generatedWebsites = [];
     this.activePreviewStage = "letters"; // "letters" | "proposal" | "celebration"
@@ -1138,7 +1139,20 @@ class StudioController {
       this.updateLivePreview();
     });
 
-    this.formEl.addEventListener("submit", (e) => this.handleSubmit(e));
+    // Block all implicit form submissions (e.g. pressing Enter in any text input)
+    this.formEl.addEventListener("submit", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    this.formEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target?.tagName === "INPUT") {
+        e.preventDefault();
+        if (e.target === this.themeHexInputEl) {
+          this.themeHexInputEl.blur();
+        }
+      }
+    });
+    this.submitBtn?.addEventListener("click", (e) => this.handleSubmit(e, { explicitButtonClick: true }));
 
     document.getElementById("copy-public-btn")?.addEventListener("click", (e) => {
       this.copyInputValue(this.resultPublicUrlEl, e.currentTarget);
@@ -1155,6 +1169,45 @@ class StudioController {
       this.successScreenEl.hidden = true;
       this.workspaceEl.hidden = false;
       this.renderLicenseStatusUi();
+    });
+
+    this.bindResponsiveUi();
+  }
+
+  bindResponsiveUi() {
+    const previewCol = document.getElementById("preview-column");
+    const backdropEl = document.getElementById("preview-drawer-backdrop");
+    const openFab = document.getElementById("mobile-preview-fab");
+    const closeBtn = document.getElementById("mobile-preview-close");
+
+    const setDrawerOpen = (open) => {
+      if (!previewCol || !backdropEl) return;
+      previewCol.classList.toggle("is-drawer-open", Boolean(open));
+      backdropEl.hidden = !open;
+      document.body.style.overflow = open ? "hidden" : "";
+    };
+
+    openFab?.addEventListener("click", () => setDrawerOpen(true));
+    closeBtn?.addEventListener("click", () => setDrawerOpen(false));
+    backdropEl?.addEventListener("click", () => setDrawerOpen(false));
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && previewCol?.classList.contains("is-drawer-open")) {
+        setDrawerOpen(false);
+      }
+    });
+    window.addEventListener("resize", () => {
+      if (window.innerWidth > 1024 && previewCol?.classList.contains("is-drawer-open")) {
+        setDrawerOpen(false);
+      }
+    });
+    this.closeMobilePreviewDrawer = () => setDrawerOpen(false);
+
+    const stepChips = Array.from(document.querySelectorAll(".studio-step-nav .step-chip"));
+    stepChips.forEach((chip) => {
+      chip.addEventListener("click", () => {
+        stepChips.forEach((c) => c.classList.remove("is-active"));
+        chip.classList.add("is-active");
+      });
     });
   }
 
@@ -1250,9 +1303,14 @@ class StudioController {
     };
   }
 
-  async handleSubmit(e) {
-    e.preventDefault();
+  async handleSubmit(e, { explicitButtonClick = false } = {}) {
+    e?.preventDefault?.();
+    if (explicitButtonClick !== true) return;
     if (this.isGenerating) return;
+    const now = Date.now();
+    if (now - this.lastSubmitAttemptAt < 1200) return;
+    this.lastSubmitAttemptAt = now;
+    this.closeMobilePreviewDrawer?.();
     this.formErrorBanner.hidden = true;
 
     if (!this.applyThemeColorHex(this.themeHexInputEl.value)) {

@@ -6,6 +6,7 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import https from "node:https";
 import path from "node:path";
 import { createClient } from "@supabase/supabase-js";
 import { isSafeIdentifier } from "./mediaValidation.js";
@@ -563,6 +564,181 @@ export class MockSaasRepository {
   }
 }
 
+function redactDiagnosticText(raw) {
+  return String(raw || "")
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+/g, "[REDACTED_JWT]")
+    .replace(/sb_(?:publishable|secret)_[A-Za-z0-9_-]+/g, "[REDACTED_KEY]")
+    .replace(/BDAY-[A-Z0-9]{4}-[A-Z0-9]{4}/gi, "BDAY-[REDACTED]")
+    .slice(0, 220);
+}
+
+function extractFetchCause(error) {
+  const cause = error?.cause && typeof error.cause === "object" ? error.cause : null;
+  let causeCode = cause?.code ? String(cause.code) : null;
+  const parts = [];
+  if (cause) {
+    if (causeCode) parts.push(causeCode);
+    if (cause.syscall) parts.push(String(cause.syscall));
+    if (cause.message && String(cause.message) !== String(error?.message || "")) {
+      parts.push(String(cause.message));
+    }
+  }
+  const details = String(error?.details || "");
+  if (parts.length === 0 && details) {
+    const causedByLine = details
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => /^Caused by:/i.test(l));
+    if (causedByLine) {
+      const codeMatch = /\(([A-Z0-9_]+)\)\s*$/.exec(causedByLine);
+      if (codeMatch && !causeCode) causeCode = codeMatch[1];
+      parts.push(causedByLine.replace(/^Caused by:\s*/i, ""));
+    }
+  }
+  return {
+    causeCode,
+    causeSummary: parts.length ? redactDiagnosticText(parts.join(" ")) : "",
+  };
+}
+
+function isTransientTransportError(error) {
+  if (!error) return false;
+  if (error.code && !String(error.code).startsWith("PGRST") && !/^\d{5}$/.test(String(error.code))) {
+    const code = String(error.code).toUpperCase();
+    if (
+      [
+        "ECONNRESET",
+        "ETIMEDOUT",
+        "UND_ERR_SOCKET",
+        "UND_ERR_CONNECT_TIMEOUT",
+        "UND_ERR_HEADERS_TIMEOUT",
+        "UND_ERR_BODY_TIMEOUT",
+        "EPIPE",
+        "ECONNABORTED",
+        "EAI_AGAIN",
+        "ENOTFOUND",
+        "ECONNREFUSED",
+      ].includes(code)
+    ) {
+      return true;
+    }
+  }
+  const msg = String(error?.message || "");
+  const details = String(error?.details || "");
+  if (error?.name === "AbortError" || error?.name === "TimeoutError") return true;
+  if (/TypeError:\s*fetch failed/i.test(msg) || /fetch failed/i.test(msg)) return true;
+  if (/ECONNRESET|ETIMEDOUT|UND_ERR_|socket hang up|TLS|certificate/i.test(details)) return true;
+  return false;
+}
+
+async function nodeHttpsFetch(input, init = {}, { timeoutMs = 15_000 } = {}) {
+  const urlObj = input instanceof URL ? input : new URL(typeof input === "string" ? input : input.url);
+  if (urlObj.protocol !== "https:") {
+    throw new TypeError("Unsupported protocol for Supabase HTTPS fallback transport.");
+  }
+
+  const headersObj = {};
+  if (init?.headers instanceof Headers) {
+    init.headers.forEach((v, k) => {
+      headersObj[k] = v;
+    });
+  } else if (Array.isArray(init?.headers)) {
+    for (const [k, v] of init.headers) headersObj[k] = v;
+  } else if (init?.headers && typeof init.headers === "object") {
+    Object.assign(headersObj, init.headers);
+  }
+
+  let bodyBuf = null;
+  if (init?.body !== undefined && init?.body !== null) {
+    if (Buffer.isBuffer(init.body)) bodyBuf = init.body;
+    else if (init.body instanceof Uint8Array || init.body instanceof ArrayBuffer) {
+      bodyBuf = Buffer.from(init.body);
+    } else if (typeof init.body === "string") {
+      bodyBuf = Buffer.from(init.body, "utf8");
+    } else if (typeof Blob !== "undefined" && init.body instanceof Blob) {
+      bodyBuf = Buffer.from(await init.body.arrayBuffer());
+    }
+    if (bodyBuf && !Object.keys(headersObj).some((k) => k.toLowerCase() === "content-length")) {
+      headersObj["content-length"] = String(bodyBuf.length);
+    }
+  }
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    const req = https.request(
+      urlObj,
+      {
+        method: (init?.method || "GET").toUpperCase(),
+        headers: headersObj,
+        agent: false,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          const status = Number(res.statusCode || 500);
+          const buf = Buffer.concat(chunks);
+          const resHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers || {})) {
+            if (Array.isArray(v)) v.forEach((item) => resHeaders.append(k, item));
+            else if (v !== undefined) resHeaders.set(k, String(v));
+          }
+          const emptyBody = [204, 205, 304].includes(status);
+          resolve(
+            new Response(emptyBody ? null : buf, {
+              status,
+              statusText: res.statusMessage || "",
+              headers: resHeaders,
+            })
+          );
+        });
+        res.on("error", (err) => {
+          if (settled) return;
+          settled = true;
+          reject(new TypeError("fetch failed", { cause: err }));
+        });
+      }
+    );
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      const abortErr = new Error("The operation was aborted");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORT_ERR";
+      req.destroy(abortErr);
+      reject(abortErr);
+    };
+
+    if (init?.signal) {
+      if (init.signal.aborted) {
+        onAbort();
+        return;
+      }
+      init.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    req.on("timeout", () => {
+      const toErr = new Error(`HTTPS request timed out after ${timeoutMs}ms`);
+      toErr.code = "ETIMEDOUT";
+      req.destroy(toErr);
+    });
+
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(new TypeError("fetch failed", { cause: err }));
+    });
+
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
 export class SupabaseSaasRepository {
   constructor({ supabaseUrl, apiKey, serviceRoleKey = "", bucketName = SAAS_STORAGE_BUCKET, fetchImpl = null } = {}) {
     this.baseUrl = String(supabaseUrl || "").replace(/\/$/, "");
@@ -570,7 +746,71 @@ export class SupabaseSaasRepository {
     this.apiKey = String(serviceRoleKey || apiKey || "");
     this.bucketName = bucketName;
     this.fetch = fetchImpl || null;
+    this._pendingCreates = new Map();
+    this._completedCreates = new Map();
     this.client = this._makeClient();
+    this.readClient = this._makeClient({}, { idempotent: true });
+  }
+
+  async _executeFetch(input, init = {}, { idempotent = false, forceFreshHttps = false } = {}) {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url || "";
+    const endpointPath = (() => {
+      try {
+        return new URL(rawUrl).pathname;
+      } catch {
+        return "supabase-rpc";
+      }
+    })();
+
+    const doSingleAttempt = async (useHttpsFallback) => {
+      if (this.fetch) {
+        return await this.fetch(input, init);
+      }
+      if (useHttpsFallback) {
+        return await nodeHttpsFetch(input, init, { timeoutMs: 15_000 });
+      }
+      const timeoutSignal =
+        typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(15_000)
+          : null;
+      const mergedInit =
+        init?.signal || !timeoutSignal
+          ? init
+          : { ...init, signal: timeoutSignal };
+      return await fetch(input, mergedInit);
+    };
+
+    const maxAttempts = idempotent ? (this.fetch ? 2 : 3) : 1;
+    let lastErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const useFallback = !this.fetch && (forceFreshHttps || attempt === maxAttempts - 1);
+      try {
+        const res = await doSingleAttempt(useFallback);
+        if (idempotent && attempt < maxAttempts - 1 && [502, 503, 504].includes(res.status)) {
+          await res.text().catch(() => {});
+          await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastErr = err;
+        const { causeCode, causeSummary } = extractFetchCause(err);
+        console.error("[supabase:transport]", {
+          endpoint: endpointPath,
+          attempt: attempt + 1,
+          idempotent,
+          transport: this.fetch ? "injected" : useFallback ? "node:https" : "fetch",
+          error: redactDiagnosticText(err?.message || "fetch failed"),
+          causeCode: causeCode || err?.code || null,
+          cause: causeSummary || null,
+        });
+        if (!idempotent || !isTransientTransportError(err) || attempt >= maxAttempts - 1) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
   }
 
   getPublicAuthConfig() {
@@ -586,17 +826,20 @@ export class SupabaseSaasRepository {
     if (!token || !this.baseUrl || !this.anonKey) {
       return { ok: false, status: 401, code: "INVALID_TOKEN", errors: ["Missing authentication token."] };
     }
-    const doFetch = this.fetch || fetch;
 
     let user = null;
     try {
-      const userRes = await doFetch(`${this.baseUrl}/auth/v1/user`, {
-        method: "GET",
-        headers: {
-          apikey: this.anonKey,
-          Authorization: `Bearer ${token}`,
+      const userRes = await this._executeFetch(
+        `${this.baseUrl}/auth/v1/user`,
+        {
+          method: "GET",
+          headers: {
+            apikey: this.anonKey,
+            Authorization: `Bearer ${token}`,
+          },
         },
-      });
+        { idempotent: true }
+      );
       if (!userRes.ok) {
         return {
           ok: false,
@@ -607,11 +850,14 @@ export class SupabaseSaasRepository {
       }
       user = await userRes.json();
     } catch (err) {
+      const { causeSummary } = extractFetchCause(err);
+      const suffix = causeSummary ? ` (${causeSummary})` : "";
+      const safeMsg = redactDiagnosticText(err?.message || "network error");
       return {
         ok: false,
         status: 503,
         code: "AUTH_UNREACHABLE",
-        errors: [`Unable to verify session with Supabase Auth: ${err?.message || "network error"}`],
+        errors: [`Unable to verify session with Supabase Auth: ${safeMsg}${suffix}`],
       };
     }
 
@@ -623,15 +869,19 @@ export class SupabaseSaasRepository {
     let rpcDiag = "";
     let shouldTryTableQuery = false;
     try {
-      const rpcRes = await doFetch(`${this.baseUrl}/rest/v1/rpc/saas_verify_admin_user`, {
-        method: "POST",
-        headers: {
-          apikey: this.anonKey,
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
+      const rpcRes = await this._executeFetch(
+        `${this.baseUrl}/rest/v1/rpc/saas_verify_admin_user`,
+        {
+          method: "POST",
+          headers: {
+            apikey: this.anonKey,
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: "{}",
         },
-        body: "{}",
-      });
+        { idempotent: true }
+      );
       if (rpcRes.ok) {
         const rows = await rpcRes.json();
         const row = Array.isArray(rows) ? rows[0] : rows;
@@ -660,7 +910,7 @@ export class SupabaseSaasRepository {
     // Non-bypassing RLS table fallback ONLY when saas_verify_admin_user() RPC isn't installed yet
     if (shouldTryTableQuery) {
       try {
-        const tblRes = await doFetch(
+        const tblRes = await this._executeFetch(
           `${this.baseUrl}/rest/v1/admin_users?user_id=eq.${encodeURIComponent(user.id)}&select=user_id,email,role&limit=1`,
           {
             method: "GET",
@@ -668,7 +918,8 @@ export class SupabaseSaasRepository {
               apikey: this.anonKey,
               Authorization: `Bearer ${token}`,
             },
-          }
+          },
+          { idempotent: true }
         );
         if (tblRes.ok) {
           const rows = await tblRes.json();
@@ -698,29 +949,45 @@ export class SupabaseSaasRepository {
     };
   }
 
-  _makeClient(extraHeaders = {}) {
+  _makeClient(extraHeaders = {}, { idempotent = false, forceFreshHttps = false } = {}) {
     return createClient(this.baseUrl, this.apiKey, {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
       global: {
-        ...(this.fetch ? { fetch: this.fetch } : {}),
+        fetch: (input, init) => this._executeFetch(input, init, { idempotent, forceFreshHttps }),
         headers: extraHeaders,
       },
     });
   }
 
-  _adminRpcClient(adminJwt = null) {
-    return adminJwt ? this._makeClient({ Authorization: `Bearer ${adminJwt}` }) : this.client;
+  _adminRpcClient(adminJwt = null, { idempotent = false, forceFreshHttps = false } = {}) {
+    if (adminJwt) {
+      return this._makeClient({ Authorization: `Bearer ${adminJwt}` }, { idempotent, forceFreshHttps });
+    }
+    if (forceFreshHttps) {
+      return this._makeClient({}, { idempotent, forceFreshHttps: true });
+    }
+    return idempotent ? this.readClient : this.client;
   }
 
   _diag(stage, error) {
-    const msg = String(error?.message || "Supabase error");
+    const msg = redactDiagnosticText(String(error?.message || "Supabase error"));
     const code = error?.code || null;
+    const { causeCode, causeSummary } = extractFetchCause(error);
     let publicMessage = `${stage}: ${msg}`;
     if (code === "PGRST202" || code === "PGRST205" || code === "42P01") {
       publicMessage = `${stage}: Database SQL migration required — execute supabase-saas-migration.sql in Supabase SQL Editor (${msg}).`;
+    } else if (causeSummary) {
+      publicMessage = `${stage}: ${msg} [${causeSummary}]`;
     }
+    console.error("[supabase:rpc]", {
+      stage,
+      code: code || causeCode || null,
+      message: msg,
+      cause: causeSummary || null,
+    });
     const err = new Error(publicMessage);
-    err.code = code;
+    err.code = code || causeCode || null;
+    err.causeCode = causeCode || null;
     err.publicMessage = publicMessage;
     err.statusCode = 500;
     return err;
@@ -744,9 +1011,43 @@ export class SupabaseSaasRepository {
     };
   }
 
+  _cacheCreatedLicense(recId, created) {
+    if (!recId || !created) return;
+    if (this._completedCreates.size >= 200) {
+      const oldestKey = this._completedCreates.keys().next().value;
+      if (oldestKey) this._completedCreates.delete(oldestKey);
+    }
+    this._completedCreates.set(recId, structuredClone(created));
+  }
+
+  async _findExistingLicenseByIdAdmin(licenseId, adminJwt = null) {
+    try {
+      const rows = await this.listLicensesWithWebsites({ adminJwt });
+      return rows.find((item) => item.id === licenseId) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Idempotency guarantee boundary:
+   * - Within the same `rec.id` (including retry/race recovery inside `createLicense`), read-before-retry
+   *   via `_findExistingLicenseByIdAdmin(rec.id)` plus PostgreSQL's `UNIQUE(id)` / `23505` recovery
+   *   prevents duplicate license rows cleanly.
+   * - Across DIFFERENT Vercel serverless instances, separate HTTP retries from the client generate a
+   *   new `rec.id` in `saasService.adminCreateLicense()` (its `recentCreateIdempotency` map is
+   *   per-instance and `public.licenses` has no `client_request_id` column), so cross-instance
+   *   duplicate prevention for retried HTTP requests is NOT guaranteed.
+   */
   async createLicense(rec, { adminJwt = null } = {}) {
-    const client = this._adminRpcClient(adminJwt);
-    const { data, error } = await client.rpc("saas_admin_create_license", {
+    if (rec?.id && this._completedCreates.has(rec.id)) {
+      return structuredClone(this._completedCreates.get(rec.id));
+    }
+    if (rec?.id && this._pendingCreates.has(rec.id)) {
+      return await this._pendingCreates.get(rec.id);
+    }
+
+    const rpcPayload = {
       p_id: rec.id,
       p_url_token_hash: rec.urlTokenHash,
       p_url_token_prefix: rec.urlTokenPrefix || "",
@@ -754,15 +1055,66 @@ export class SupabaseSaasRepository {
       p_code_prefix: rec.codePrefix,
       p_customer_label: rec.customerLabel || "Customer",
       p_max_generations: rec.maxGenerations || 3,
+    };
+
+    const runCreate = async () => {
+      const client1 = this._adminRpcClient(adminJwt, { idempotent: false });
+      const { data, error } = await client1.rpc("saas_admin_create_license", rpcPayload);
+
+      if (!error) {
+        const row = Array.isArray(data) ? data[0] : data;
+        if (!row) throw this._diag("Supabase license creation failed", { message: "Empty response from saas_admin_create_license" });
+        const created = this._rowToLicense(row);
+        this._cacheCreatedLicense(rec.id, created);
+        return created;
+      }
+
+      if (!isTransientTransportError(error)) {
+        throw this._diag("Supabase license creation failed", error);
+      }
+
+      // Transport failure occurred: verify via read-only lookup BEFORE retrying so an already-committed insert is never duplicated
+      const alreadyCommitted = await this._findExistingLicenseByIdAdmin(rec.id, adminJwt);
+      if (alreadyCommitted) {
+        this._cacheCreatedLicense(rec.id, alreadyCommitted);
+        return alreadyCommitted;
+      }
+
+      // Safe single idempotent retry with identical (p_id, p_url_token_hash, p_code_hash) over fresh HTTPS transport
+      const retryClient = this._adminRpcClient(adminJwt, { idempotent: false, forceFreshHttps: !this.fetch });
+      const retryRes = await retryClient.rpc("saas_admin_create_license", rpcPayload);
+
+      if (retryRes.error) {
+        const isDuplicateRace =
+          retryRes.error.code === "23505" || /duplicate/i.test(String(retryRes.error.message || ""));
+        if (isDuplicateRace) {
+          const raceCommitted = await this._findExistingLicenseByIdAdmin(rec.id, adminJwt);
+          if (raceCommitted) {
+            this._cacheCreatedLicense(rec.id, raceCommitted);
+            return raceCommitted;
+          }
+        }
+        throw this._diag("Supabase license creation failed", retryRes.error);
+      }
+
+      const retryRow = Array.isArray(retryRes.data) ? retryRes.data[0] : retryRes.data;
+      if (!retryRow) {
+        throw this._diag("Supabase license creation failed", { message: "Empty response from saas_admin_create_license" });
+      }
+      const created = this._rowToLicense(retryRow);
+      this._cacheCreatedLicense(rec.id, created);
+      return created;
+    };
+
+    const promise = runCreate().finally(() => {
+      if (rec?.id) this._pendingCreates.delete(rec.id);
     });
-    if (error) throw this._diag("Supabase license creation failed", error);
-    const row = Array.isArray(data) ? data[0] : data;
-    if (!row) throw this._diag("Supabase license creation failed", { message: "Empty response from saas_admin_create_license" });
-    return this._rowToLicense(row);
+    if (rec?.id) this._pendingCreates.set(rec.id, promise);
+    return await promise;
   }
 
   async listLicensesWithWebsites({ adminJwt = null } = {}) {
-    const client = this._adminRpcClient(adminJwt);
+    const client = this._adminRpcClient(adminJwt, { idempotent: true });
     const { data, error } = await client.rpc("saas_admin_list_licenses");
     if (error) throw this._diag("Supabase license list failed", error);
     return (Array.isArray(data) ? data : []).map((row) => this._rowToLicense(row));
@@ -772,7 +1124,7 @@ export class SupabaseSaasRepository {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(licenseId || "").trim())) {
       return null;
     }
-    const { data, error } = await this.client.rpc("saas_lookup_license_public", {
+    const { data, error } = await this.readClient.rpc("saas_lookup_license_public", {
       p_token_hash: null,
       p_license_id: String(licenseId).trim(),
     });
@@ -783,7 +1135,7 @@ export class SupabaseSaasRepository {
 
   async findLicenseByTokenHash(urlTokenHash) {
     if (!/^[0-9a-f]{64}$/i.test(String(urlTokenHash || "").trim())) return null;
-    const { data, error } = await this.client.rpc("saas_lookup_license_public", {
+    const { data, error } = await this.readClient.rpc("saas_lookup_license_public", {
       p_token_hash: String(urlTokenHash).trim(),
       p_license_id: null,
     });
@@ -851,7 +1203,7 @@ export class SupabaseSaasRepository {
   }
 
   async findValidSessionByTokenHash(sessionTokenHash, { expectedUrlTokenHash = null, expectedLicenseId = null } = {}) {
-    const { data, error } = await this.client.rpc("saas_validate_session", {
+    const { data, error } = await this.readClient.rpc("saas_validate_session", {
       p_session_token_hash: sessionTokenHash,
       p_expected_url_token_hash: expectedUrlTokenHash || null,
       p_expected_license_id: expectedLicenseId || null,
@@ -1027,7 +1379,7 @@ export class SupabaseSaasRepository {
 
   async getPublishedWebsiteBySlug(publicSlug) {
     if (!isSafeIdentifier(publicSlug)) return null;
-    const { data, error } = await this.client.rpc("saas_get_published_site", { p_slug: publicSlug });
+    const { data, error } = await this.readClient.rpc("saas_get_published_site", { p_slug: publicSlug });
     if (error || !data) return null;
     const row = Array.isArray(data) ? data[0] : data;
     if (!row) return null;
@@ -1044,7 +1396,7 @@ export class SupabaseSaasRepository {
 
   async readPermanentMedia({ publicSlug, slotKey }) {
     if (!isSafeIdentifier(publicSlug) || !isSafeIdentifier(slotKey)) return null;
-    const { data: metaRows, error: metaErr } = await this.client.rpc("saas_read_media_meta", {
+    const { data: metaRows, error: metaErr } = await this.readClient.rpc("saas_read_media_meta", {
       p_slug: publicSlug,
       p_slot_key: slotKey,
     });
@@ -1052,7 +1404,7 @@ export class SupabaseSaasRepository {
     const mediaRow = Array.isArray(metaRows) ? metaRows[0] : metaRows;
     if (!mediaRow) return null;
 
-    const { data, error } = await this.client.storage
+    const { data, error } = await this.readClient.storage
       .from(mediaRow.storage_bucket || this.bucketName)
       .download(mediaRow.storage_path);
     if (error || !data) return null;

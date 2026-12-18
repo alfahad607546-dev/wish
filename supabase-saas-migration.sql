@@ -979,9 +979,10 @@ BEGIN
     );
   END LOOP;
 
-  UPDATE public.generation_reservations
+  UPDATE public.generation_reservations gr
   SET status = 'committed', updated_at = NOW()
-  WHERE website_id = p_website_id;
+  WHERE gr.website_id = p_website_id
+    AND gr.license_id = p_license_id;
 
   RETURN QUERY SELECT
     TRUE,
@@ -1033,13 +1034,14 @@ BEGIN
     RETURN;
   END IF;
 
-  UPDATE public.generation_reservations
+  UPDATE public.generation_reservations gr
   SET status = 'rolled_back', updated_at = NOW()
-  WHERE website_id = p_website_id;
+  WHERE gr.website_id = p_website_id
+    AND gr.license_id = p_license_id;
 
-  UPDATE public.licenses
-  SET generations_used = GREATEST(0, generations_used - 1), updated_at = NOW()
-  WHERE id = p_license_id
+  UPDATE public.licenses l
+  SET generations_used = GREATEST(0, l.generations_used - 1), updated_at = NOW()
+  WHERE l.id = p_license_id
   RETURNING * INTO v_lic;
 
   RETURN QUERY SELECT TRUE, v_lic.generations_used, GREATEST(0, v_lic.max_generations - v_lic.generations_used);

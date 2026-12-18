@@ -1059,3 +1059,178 @@ test("Multi-customer scalability (6 independent customers): canonical URL, isola
   );
   assert.equal(invalidPrompt.targetLicense, null);
 });
+
+test("Regression: saas_commit_generation and saas_abort_generation avoid PL/pgSQL column ambiguity and roll back cleanly on 42702", async () => {
+  // 1. Verify SQL definitions in supabase-saas-migration.sql qualify all ambiguous OUT-parameter column names
+  const sql = await fs.readFile(path.join(__dirname, "supabase-saas-migration.sql"), "utf8");
+  const commitMatch = /CREATE OR REPLACE FUNCTION public\.saas_commit_generation\([\s\S]*?\$\$;/i.exec(sql);
+  assert.ok(commitMatch, "Missing public.saas_commit_generation function in supabase-saas-migration.sql");
+  const commitBody = commitMatch[0];
+
+  // Exact signature & parameter order preserved
+  assert.match(
+    commitBody,
+    /p_website_id UUID,\s*p_license_id UUID,\s*p_display_name TEXT,\s*p_partner_name TEXT,\s*p_snapshot_config JSONB,\s*p_public_slug TEXT,\s*p_media_items JSONB DEFAULT '\[\]'::jsonb/
+  );
+  // Regression check: UPDATE generation_reservations MUST qualify website_id (never bare WHERE website_id = p_website_id)
+  assert.doesNotMatch(commitBody, /WHERE\s+website_id\s*=\s*p_website_id/i);
+  assert.match(commitBody, /UPDATE public\.generation_reservations gr\s+SET status = 'committed', updated_at = NOW\(\)\s+WHERE gr\.website_id = p_website_id/);
+
+  const abortMatch = /CREATE OR REPLACE FUNCTION public\.saas_abort_generation\([\s\S]*?\$\$;/i.exec(sql);
+  assert.ok(abortMatch, "Missing public.saas_abort_generation function in supabase-saas-migration.sql");
+  const abortBody = abortMatch[0];
+  assert.doesNotMatch(abortBody, /GREATEST\(0,\s*generations_used\s*-\s*1\)/i);
+  assert.match(abortBody, /UPDATE public\.licenses l\s+SET generations_used = GREATEST\(0,\s*l\.generations_used\s*-\s*1\)/);
+
+  // 2. Reproduce exact PostgreSQL 42702 failure from unpatched saas_commit_generation -> clean rollback & retry recovery
+  let sqlPatched = false;
+  let licenseUsed = 0;
+  const maxGen = 3;
+  const reservations = new Map();
+  const committedSites = [];
+  const licenseId = "11111111-1111-4111-8111-111111111111";
+  const urlTokenHash = "a".repeat(64);
+  const codeHash = "b".repeat(64);
+
+  const repo = new SupabaseSaasRepository({
+    supabaseUrl: "https://example.supabase.co",
+    apiKey: "sb_publishable_regression_test_key",
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      const okJson = (payload) =>
+        new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
+      const errJson = (status, payload) =>
+        new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
+
+      if (u.includes("/storage/v1/object/list/")) {
+        return okJson([]);
+      }
+      if (u.includes("/storage/v1/object/")) {
+        return okJson({ Key: "customer-media/ok" });
+      }
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+
+      if (u.includes("saas_validate_session")) {
+        return okJson([{
+          valid: true,
+          license_id: licenseId,
+          url_token_prefix: "tok12345",
+          code_prefix: "BDAY-****-1234",
+          customer_label: "Regression Customer",
+          activation_status: "active",
+          max_generations: maxGen,
+          generations_used: licenseUsed,
+          device_label: "Test Browser",
+          websites: committedSites,
+        }]);
+      }
+      if (u.includes("saas_reserve_generation_slot")) {
+        if (licenseUsed >= maxGen) {
+          return okJson([{ ok: false, error_code: "GENERATION_LIMIT_REACHED", generations_used: licenseUsed, max_generations: maxGen, generations_remaining: 0 }]);
+        }
+        licenseUsed += 1;
+        reservations.set(body.p_website_id, { generationNumber: licenseUsed, status: "reserved" });
+        return okJson([{
+          ok: true,
+          error_code: "RESERVED",
+          generation_number: licenseUsed,
+          max_generations: maxGen,
+          generations_used: licenseUsed,
+          generations_remaining: maxGen - licenseUsed,
+        }]);
+      }
+      if (u.includes("saas_commit_generation")) {
+        if (!sqlPatched) {
+          return errJson(400, {
+            code: "42702",
+            message: 'column reference "website_id" is ambiguous',
+            details: "It could refer to either a PL/pgSQL variable or a table column.",
+          });
+        }
+        const resv = reservations.get(body.p_website_id);
+        resv.status = "committed";
+        const site = {
+          websiteId: body.p_website_id,
+          generationNumber: resv.generationNumber,
+          displayName: body.p_display_name,
+          partnerName: body.p_partner_name,
+          publicSlug: body.p_public_slug,
+        };
+        committedSites.push(site);
+        return okJson([{
+          ok: true,
+          error_code: "COMMITTED",
+          website_id: body.p_website_id,
+          public_slug: body.p_public_slug,
+          generation_number: resv.generationNumber,
+          max_generations: maxGen,
+          generations_used: licenseUsed,
+          generations_remaining: maxGen - licenseUsed,
+        }]);
+      }
+      if (u.includes("saas_abort_generation")) {
+        const resv = reservations.get(body.p_website_id);
+        if (resv && resv.status === "reserved") {
+          resv.status = "rolled_back";
+          licenseUsed = Math.max(0, licenseUsed - 1);
+          return okJson([{ rolled_back: true, generations_used: licenseUsed, generations_remaining: maxGen - licenseUsed }]);
+        }
+        return okJson([{ rolled_back: false, generations_used: licenseUsed, generations_remaining: maxGen - licenseUsed }]);
+      }
+      if (u.includes("saas_lookup_license_public")) {
+        return okJson([{ id: licenseId, url_token_prefix: "tok", code_prefix: "BDAY", activation_status: "active", max_generations: maxGen, generations_used: licenseUsed, websites: committedSites }]);
+      }
+      if (u.includes("/storage/v1/object/list/")) {
+        return okJson([]);
+      }
+      throw new Error("Unexpected RPC/endpoint in regression test: " + u);
+    },
+  });
+
+  const svc = new SaasService(repo);
+  const failedAttempt = await svc.generateWebsite({
+    sessionToken: urlTokenHash + codeHash,
+    payload: sampleSitePayload("Priya"),
+  });
+  assert.equal(failedAttempt.ok, false);
+  assert.equal(failedAttempt.rolledBack, true);
+  assert.match(failedAttempt.errors.join(" "), /Commit website generation failed: column reference "website_id" is ambiguous/);
+  assert.equal(licenseUsed, 0);
+  assert.equal(committedSites.length, 0);
+
+  // Now with fixed SQL RPC active, generation consumes 1 credit and commits cleanly as Generation #1
+  sqlPatched = true;
+  const succeeded = await svc.generateWebsite({
+    sessionToken: urlTokenHash + codeHash,
+    payload: sampleSitePayload("Priya"),
+  });
+  assert.equal(succeeded.ok, true);
+  assert.equal(succeeded.status, 201);
+  assert.equal(succeeded.generationNumber, 1);
+  assert.equal(succeeded.generationsUsed, 1);
+  assert.equal(succeeded.generationsRemaining, 2);
+  assert.equal(committedSites.length, 1);
+});
+
+test("Studio editor prevents accidental auto-generation via Enter key, form submit, or rapid duplicate clicks", async () => {
+  const studioHtml = await fs.readFile(path.join(__dirname, "studio.html"), "utf8");
+  const studioJs = await fs.readFile(path.join(__dirname, "studio.js"), "utf8");
+
+  // 1. Primary generate button inside customization-form must NOT be type="submit" (prevents HTML5 implicit Enter submit)
+  assert.match(studioHtml, /<button\s+type="button"\s+id="create-website-btn"/);
+  assert.doesNotMatch(studioHtml, /<button\s+type="submit"\s+id="create-website-btn"/);
+
+  // 2. StudioController must require explicitButtonClick === true, suppress implicit submit & input Enter key, and debounce double-clicks
+  assert.match(studioJs, /this\.formEl\.addEventListener\("submit",\s*\(e\)\s*=>\s*\{[\s\S]*?e\.preventDefault\(\)/);
+  assert.match(studioJs, /e\.key\s*===\s*"Enter"\s*&&\s*e\.target\?\.tagName\s*===\s*"INPUT"/);
+  assert.match(studioJs, /this\.submitBtn\?\.addEventListener\("click",\s*\(e\)\s*=>\s*this\.handleSubmit\(e,\s*\{\s*explicitButtonClick:\s*true\s*\}\)\)/);
+  assert.match(studioJs, /async handleSubmit\(e,\s*\{\s*explicitButtonClick\s*=\s*false\s*\}\s*=\s*\{\}\)\s*\{[\s\S]*?if\s*\(explicitButtonClick\s*!==\s*true\)\s*return;/);
+  assert.match(studioJs, /now\s*-\s*this\.lastSubmitAttemptAt\s*<\s*1200/);
+
+  // 3. Verify Live Review sync functions NEVER invoke /api/websites/generate
+  const liveReviewRegion = studioJs.slice(
+    studioJs.indexOf("buildTemporaryReviewPacket("),
+    studioJs.indexOf("async initModeFromUrl(")
+  );
+  assert.doesNotMatch(liveReviewRegion, /websites\/generate|fetch\(/);
+});
