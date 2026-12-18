@@ -11,6 +11,7 @@ class AdminConsoleController {
     this.sessionUrls = new Map();
     this.searchTerm = "";
     this.expandedHistoryIds = new Set();
+    this.expandedDeviceIds = new Set();
     this.isCreating = false;
     this.isLoadingSession = true;
     this.isRedirecting = false;
@@ -232,6 +233,48 @@ class AdminConsoleController {
         return;
       }
 
+      const devicesBtn = e.target.closest("[data-toggle-devices]");
+      if (devicesBtn) {
+        const id = devicesBtn.getAttribute("data-toggle-devices");
+        if (this.expandedDeviceIds.has(id)) this.expandedDeviceIds.delete(id);
+        else this.expandedDeviceIds.add(id);
+        this.renderTable();
+        return;
+      }
+
+      const revokeDeviceBtn = e.target.closest("[data-revoke-device-id]");
+      if (revokeDeviceBtn) {
+        const licenseId = revokeDeviceBtn.getAttribute("data-license-id");
+        const sessionId = revokeDeviceBtn.getAttribute("data-revoke-device-id");
+        this.createError.hidden = true;
+        revokeDeviceBtn.disabled = true;
+        try {
+          const res = await this.adminFetch("/api/admin/licenses?action=revoke-device", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ licenseId, sessionId }),
+          });
+          const json = await res.json().catch(() => ({}));
+          if (res.status === 401 || res.status === 403) {
+            await logoutAdminSession();
+            this.showLogin();
+            return;
+          }
+          if (!res.ok || !json.ok) {
+            this.createError.textContent = (json.errors || ["Could not revoke device session."]).join(" ");
+            this.createError.hidden = false;
+            return;
+          }
+          await this.refreshLicenses().catch(() => {});
+        } catch (err) {
+          this.createError.textContent = `Could not revoke device session: ${err?.message || "network error"}`;
+          this.createError.hidden = false;
+        } finally {
+          revokeDeviceBtn.disabled = false;
+        }
+        return;
+      }
+
       const reissueBtn = e.target.closest("[data-reissue-id]");
       if (reissueBtn) {
         const licenseId = reissueBtn.getAttribute("data-reissue-id");
@@ -420,7 +463,7 @@ class AdminConsoleController {
     this.tableBody.innerHTML = "";
     if (!filtered.length) {
       const emptyTr = document.createElement("tr");
-      emptyTr.innerHTML = `<td colspan="7" class="panel-sub" style="padding:18px 10px;">No customer licenses found yet.</td>`;
+      emptyTr.innerHTML = `<td colspan="8" class="panel-sub" style="padding:18px 10px;">No customer licenses found yet.</td>`;
       this.tableBody.appendChild(emptyTr);
       return;
     }
@@ -428,7 +471,10 @@ class AdminConsoleController {
     for (const lic of filtered) {
       const tr = document.createElement("tr");
       const sites = Array.isArray(lic.websites) ? lic.websites : [];
-      const isRevokedOrDisabled = lic.activationStatus === "disabled" || lic.activationStatus === "revoked";
+      const devices = Array.isArray(lic.deviceSessions) ? lic.deviceSessions : [];
+      const activeDevices = Number(lic.activeDevicesCount ?? devices.filter((d) => d.isActive).length ?? 0);
+      const maxDevices = Number(lic.maxDevices || 2);
+      const isRevokedOrDisabled = ["disabled", "revoked", "suspended", "expired"].includes(lic.activationStatus);
 
       const tdCustomer = document.createElement("td");
       tdCustomer.innerHTML = `<strong></strong><div class="license-meta-line"></div>`;
@@ -459,6 +505,9 @@ class AdminConsoleController {
       const tdRem = document.createElement("td");
       tdRem.textContent = String(lic.generationsRemaining);
 
+      const tdDevices = document.createElement("td");
+      tdDevices.innerHTML = `<span class="device-count-pill">${activeDevices} / ${maxDevices}</span>`;
+
       const tdStatus = document.createElement("td");
       tdStatus.innerHTML = `<span class="status-badge status-badge--${lic.activationStatus}"></span>`;
       tdStatus.querySelector("span").textContent = lic.activationStatus.toUpperCase();
@@ -467,6 +516,7 @@ class AdminConsoleController {
       tdActions.className = "admin-actions";
       tdActions.innerHTML = `
         <button type="button" class="btn-mini btn-mini--gold" data-reissue-id="${lic.id}">New Code</button>
+        <button type="button" class="btn-mini" data-toggle-devices="${lic.id}">Devices (${activeDevices}/${maxDevices})</button>
         <button type="button" class="btn-mini" data-toggle-history="${lic.id}">History (${sites.length})</button>
         ${
           isRevokedOrDisabled
@@ -476,13 +526,47 @@ class AdminConsoleController {
         }
       `;
 
-      tr.append(tdCustomer, tdLink, tdMax, tdUsed, tdRem, tdStatus, tdActions);
+      tr.append(tdCustomer, tdLink, tdMax, tdUsed, tdRem, tdDevices, tdStatus, tdActions);
       this.tableBody.appendChild(tr);
+
+      if (this.expandedDeviceIds.has(lic.id)) {
+        const devTr = document.createElement("tr");
+        const devTd = document.createElement("td");
+        devTd.colSpan = 8;
+        devTd.className = "history-drawer-cell";
+        if (!devices.length) {
+          devTd.innerHTML = `<span class="panel-sub">No active or recent device sessions recorded for this license (${activeDevices} / ${maxDevices} used).</span>`;
+        } else {
+          const wrap = document.createElement("div");
+          wrap.className = "device-sessions-grid";
+          for (const d of devices) {
+            const chip = document.createElement("div");
+            chip.className = "device-session-chip";
+            const lastSeen = d.lastActiveAt ? new Date(d.lastActiveAt).toLocaleString() : "—";
+            chip.innerHTML = `
+              <div class="device-session-meta">
+                <strong></strong>
+                <span>Last active: ${lastSeen} · Status: ${d.isActive ? "ACTIVE" : "REVOKED"}</span>
+              </div>
+              ${
+                d.isActive
+                  ? `<button type="button" class="btn-mini btn-mini--danger" data-license-id="${lic.id}" data-revoke-device-id="${d.sessionId}">Revoke Device</button>`
+                  : ""
+              }
+            `;
+            chip.querySelector("strong").textContent = d.deviceLabel || "Authorized Browser";
+            wrap.appendChild(chip);
+          }
+          devTd.appendChild(wrap);
+        }
+        devTr.appendChild(devTd);
+        this.tableBody.appendChild(devTr);
+      }
 
       if (this.expandedHistoryIds.has(lic.id)) {
         const histTr = document.createElement("tr");
         const histTd = document.createElement("td");
-        histTd.colSpan = 7;
+        histTd.colSpan = 8;
         histTd.className = "history-drawer-cell";
         if (!sites.length) {
           histTd.innerHTML = `<span class="panel-sub">No permanent websites generated yet for this customer.</span>`;

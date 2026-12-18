@@ -11,6 +11,25 @@ import { createClient } from "@supabase/supabase-js";
 import { isSafeIdentifier } from "./mediaValidation.js";
 
 export const SAAS_STORAGE_BUCKET = "customer-media";
+export const MAX_CUSTOMER_DEVICES = 2;
+export const DEVICE_LIMIT_REACHED_MESSAGE =
+  "Device Limit Reached. Your account is already active on two devices. Please contact the administrator to manage your devices.";
+
+export function isLicenseRecordExpired(lic, nowMs = Date.now()) {
+  if (!lic) return true;
+  if (lic.activationStatus === "expired") return true;
+  if (lic.expiresAt) {
+    const expMs = new Date(lic.expiresAt).getTime();
+    if (Number.isFinite(expMs) && expMs <= nowMs) return true;
+  }
+  return false;
+}
+
+export function isLicenseRecordBlocked(lic, nowMs = Date.now()) {
+  if (!lic) return true;
+  if (["disabled", "revoked", "suspended", "expired"].includes(lic.activationStatus)) return true;
+  return isLicenseRecordExpired(lic, nowMs);
+}
 
 function cleanEnvValue(raw) {
   const s = String(raw ?? "")
@@ -66,7 +85,21 @@ export class MockSaasRepository {
     this.linkByWebsiteId = new Map();
     this.reservations = new Map();
     this.mediaByKey = new Map();
+    this._licenseLocks = new Map();
     this._loaded = false;
+  }
+
+  _withLicenseLock(licenseId, fn) {
+    const key = String(licenseId || "global");
+    const prev = this._licenseLocks.get(key) || Promise.resolve();
+    const run = prev.then(fn, fn);
+    const cleanup = run.finally(() => {
+      if (this._licenseLocks.get(key) === cleanup) {
+        this._licenseLocks.delete(key);
+      }
+    });
+    this._licenseLocks.set(key, cleanup);
+    return run;
   }
 
   async ensureLoaded() {
@@ -148,6 +181,7 @@ export class MockSaasRepository {
 
   async listLicensesWithWebsites() {
     await this.ensureLoaded();
+    const nowMs = Date.now();
     const list = Array.from(this.licensesById.values()).map((lic) => {
       const websites = [];
       for (const w of this.websitesById.values()) {
@@ -167,7 +201,37 @@ export class MockSaasRepository {
         }
       }
       websites.sort((a, b) => a.generationNumber - b.generationNumber);
-      return { ...structuredClone(lic), websites };
+      const deviceSessions = [];
+      for (const sess of this.sessionsByTokenHash.values()) {
+        if (sess.licenseId === lic.id) {
+          const isSessionActive = Boolean(sess.isActive && new Date(sess.expiresAt).getTime() > nowMs);
+          deviceSessions.push({
+            sessionId: sess.id,
+            deviceLabel: sess.deviceLabel || "Authorized Browser",
+            isActive: isSessionActive,
+            revokedAt: sess.revokedAt || null,
+            lastActiveAt: sess.lastActiveAt || sess.lastSeenAt || sess.createdAt,
+            expiresAt: sess.expiresAt,
+            createdAt: sess.createdAt,
+          });
+        }
+      }
+      deviceSessions.sort((a, b) => {
+        if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+        return String(b.lastActiveAt).localeCompare(String(a.lastActiveAt));
+      });
+      const activeDevicesCount = deviceSessions.filter((d) => d.isActive).length;
+      const effectiveStatus = isLicenseRecordExpired(lic, nowMs) && ["issued", "active"].includes(lic.activationStatus)
+        ? "expired"
+        : lic.activationStatus;
+      return {
+        ...structuredClone(lic),
+        activationStatus: effectiveStatus,
+        activeDevicesCount,
+        maxDevices: MAX_CUSTOMER_DEVICES,
+        deviceSessions,
+        websites,
+      };
     });
     list.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     return list;
@@ -204,17 +268,42 @@ export class MockSaasRepository {
     if (!lic) return null;
     lic.activationStatus = activationStatus;
     lic.revokedAt = activationStatus === "revoked" ? new Date().toISOString() : null;
+    if ((activationStatus === "issued" || activationStatus === "active") && isLicenseRecordExpired(lic)) {
+      lic.expiresAt = null;
+    }
     lic.updatedAt = new Date().toISOString();
-    if (activationStatus === "disabled" || activationStatus === "revoked") {
+    if (["disabled", "revoked", "suspended", "expired"].includes(activationStatus)) {
       for (const sess of this.sessionsByTokenHash.values()) {
         if (sess.licenseId === licenseId && sess.isActive) {
           sess.isActive = false;
-          sess.revokedAt = new Date().toISOString();
+          sess.revokedAt = sess.revokedAt || new Date().toISOString();
         }
       }
     }
     await this._persist();
     return structuredClone(lic);
+  }
+
+  async revokeDeviceSession(licenseId, sessionId) {
+    await this.ensureLoaded();
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    let revoked = false;
+    for (const sess of this.sessionsByTokenHash.values()) {
+      if (sess.licenseId === licenseId && sess.id === sessionId && sess.isActive) {
+        sess.isActive = false;
+        sess.revokedAt = sess.revokedAt || nowIso;
+        revoked = true;
+      }
+    }
+    if (revoked) await this._persist();
+    let activeDevicesCount = 0;
+    for (const sess of this.sessionsByTokenHash.values()) {
+      if (sess.licenseId === licenseId && sess.isActive && new Date(sess.expiresAt).getTime() > nowMs) {
+        activeDevicesCount += 1;
+      }
+    }
+    return { revoked, licenseId, sessionId, activeDevicesCount };
   }
 
   async reissueLicenseCode(licenseId, newCodeHash, newCodePrefix) {
@@ -244,6 +333,7 @@ export class MockSaasRepository {
     codeHash,
     expectedLicenseId = null,
     expectedUrlTokenHash = null,
+    existingSessionTokenHash = null,
     sessionRecord,
   }) {
     await this.ensureLoaded();
@@ -251,49 +341,145 @@ export class MockSaasRepository {
     if (!lic) {
       return { ok: false, errorCode: "INVALID_LICENSE", errorMessage: "Invalid customer access code for this link." };
     }
-    if (lic.activationStatus === "disabled" || lic.activationStatus === "revoked") {
-      return {
-        ok: false,
-        errorCode: `LICENSE_${lic.activationStatus.toUpperCase()}`,
-        errorMessage: `This license has been ${lic.activationStatus}. Contact administrator.`,
-      };
-    }
-    const storedLic = this.licensesById.get(lic.id);
-    if (storedLic.activationStatus === "issued") {
-      storedLic.activationStatus = "active";
-      storedLic.activatedAt = storedLic.activatedAt || new Date().toISOString();
-      storedLic.updatedAt = new Date().toISOString();
-    }
-    const storedSess = structuredClone(sessionRecord);
-    storedSess.licenseId = storedLic.id;
-    this.sessionsByTokenHash.set(storedSess.sessionTokenHash, storedSess);
-    await this._persist();
+    return this._withLicenseLock(lic.id, async () => {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const storedLic = this.licensesById.get(lic.id);
+      if (!storedLic) {
+        return { ok: false, errorCode: "INVALID_LICENSE", errorMessage: "Invalid customer access code for this link." };
+      }
+      if (isLicenseRecordExpired(storedLic, nowMs)) {
+        return {
+          ok: false,
+          errorCode: "LICENSE_EXPIRED",
+          errorMessage: "This license has expired. Contact administrator.",
+        };
+      }
+      if (isLicenseRecordBlocked(storedLic, nowMs)) {
+        return {
+          ok: false,
+          errorCode: `LICENSE_${storedLic.activationStatus.toUpperCase()}`,
+          errorMessage: `This license has been ${storedLic.activationStatus}. Contact administrator.`,
+        };
+      }
 
-    const websites = await this.listWebsitesForLicense(storedLic.id);
-    return {
-      ok: true,
-      license: structuredClone(storedLic),
-      session: storedSess,
-      websites,
-    };
+      // Deactivate any expired sessions for this license cleanly
+      for (const sess of this.sessionsByTokenHash.values()) {
+        if (sess.licenseId === storedLic.id && sess.isActive && new Date(sess.expiresAt).getTime() <= nowMs) {
+          sess.isActive = false;
+          sess.revokedAt = sess.revokedAt || nowIso;
+        }
+      }
+
+      // Reuse existing active session if this browser already carries a valid session cookie for this license
+      const existingSess = existingSessionTokenHash ? this.sessionsByTokenHash.get(existingSessionTokenHash) : null;
+      let storedSess = null;
+      if (
+        existingSess &&
+        existingSess.licenseId === storedLic.id &&
+        existingSess.isActive &&
+        new Date(existingSess.expiresAt).getTime() > nowMs
+      ) {
+        this.sessionsByTokenHash.delete(existingSessionTokenHash);
+        existingSess.sessionTokenHash = sessionRecord.sessionTokenHash;
+        existingSess.recoveryCodeHash = sessionRecord.recoveryCodeHash;
+        existingSess.lastSeenAt = nowIso;
+        existingSess.lastActiveAt = nowIso;
+        if (new Date(sessionRecord.expiresAt).getTime() > new Date(existingSess.expiresAt).getTime()) {
+          existingSess.expiresAt = sessionRecord.expiresAt;
+        }
+        this.sessionsByTokenHash.set(existingSess.sessionTokenHash, existingSess);
+        storedSess = existingSess;
+      } else {
+        let activeCount = 0;
+        for (const sess of this.sessionsByTokenHash.values()) {
+          if (sess.licenseId === storedLic.id && sess.isActive && new Date(sess.expiresAt).getTime() > nowMs) {
+            activeCount += 1;
+          }
+        }
+        if (activeCount >= MAX_CUSTOMER_DEVICES) {
+          return {
+            ok: false,
+            errorCode: "DEVICE_LIMIT_REACHED",
+            errorMessage: DEVICE_LIMIT_REACHED_MESSAGE,
+            activeDeviceCount: activeCount,
+            maxDevices: MAX_CUSTOMER_DEVICES,
+          };
+        }
+        storedSess = structuredClone({
+          ...sessionRecord,
+          licenseId: storedLic.id,
+          lastActiveAt: sessionRecord.lastActiveAt || nowIso,
+        });
+        this.sessionsByTokenHash.set(storedSess.sessionTokenHash, storedSess);
+      }
+
+      if (storedLic.activationStatus === "issued") {
+        storedLic.activationStatus = "active";
+        storedLic.activatedAt = storedLic.activatedAt || nowIso;
+        storedLic.updatedAt = nowIso;
+      }
+      await this._persist();
+
+      let finalActiveCount = 0;
+      for (const sess of this.sessionsByTokenHash.values()) {
+        if (sess.licenseId === storedLic.id && sess.isActive && new Date(sess.expiresAt).getTime() > nowMs) {
+          finalActiveCount += 1;
+        }
+      }
+      const websites = await this.listWebsitesForLicense(storedLic.id);
+      return {
+        ok: true,
+        license: structuredClone({
+          ...storedLic,
+          activeDevicesCount: finalActiveCount,
+          maxDevices: MAX_CUSTOMER_DEVICES,
+        }),
+        session: storedSess,
+        activeDeviceCount: finalActiveCount,
+        maxDevices: MAX_CUSTOMER_DEVICES,
+        websites,
+      };
+    });
   }
 
   async findValidSessionByTokenHash(sessionTokenHash, { expectedUrlTokenHash = null, expectedLicenseId = null } = {}) {
     await this.ensureLoaded();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const sess = this.sessionsByTokenHash.get(sessionTokenHash);
     if (!sess || !sess.isActive) return null;
-    if (new Date(sess.expiresAt).getTime() <= Date.now()) return null;
+    if (new Date(sess.expiresAt).getTime() <= nowMs) {
+      sess.isActive = false;
+      sess.revokedAt = sess.revokedAt || nowIso;
+      await this._persist();
+      return null;
+    }
     const lic = this.licensesById.get(sess.licenseId);
-    if (!lic || lic.activationStatus === "disabled" || lic.activationStatus === "revoked") return null;
+    if (!lic || isLicenseRecordBlocked(lic, nowMs)) return null;
     if (expectedUrlTokenHash && lic.urlTokenHash !== expectedUrlTokenHash) return null;
     if (expectedLicenseId && lic.id !== expectedLicenseId) return null;
 
-    sess.lastSeenAt = new Date().toISOString();
+    sess.lastSeenAt = nowIso;
+    sess.lastActiveAt = nowIso;
     await this._persist();
+
+    let activeCount = 0;
+    for (const s of this.sessionsByTokenHash.values()) {
+      if (s.licenseId === lic.id && s.isActive && new Date(s.expiresAt).getTime() > nowMs) {
+        activeCount += 1;
+      }
+    }
     const websites = await this.listWebsitesForLicense(lic.id);
     return {
       session: structuredClone(sess),
-      license: structuredClone(lic),
+      license: structuredClone({
+        ...lic,
+        activeDevicesCount: activeCount,
+        maxDevices: MAX_CUSTOMER_DEVICES,
+      }),
+      activeDeviceCount: activeCount,
+      maxDevices: MAX_CUSTOMER_DEVICES,
       websites,
     };
   }
@@ -301,28 +487,75 @@ export class MockSaasRepository {
   async recoverSessionWithCode({ licenseId = null, expectedUrlTokenHash = null, codeHash, recoveryCodeHash, newSession }) {
     await this.ensureLoaded();
     const lic = await this.findLicenseByCodeHash(codeHash, licenseId, expectedUrlTokenHash);
-    if (!lic || lic.activationStatus === "disabled" || lic.activationStatus === "revoked") return null;
+    if (!lic) return { ok: false, errorCode: "INVALID_RECOVERY", errorMessage: "Invalid license recovery credentials." };
 
-    let matched = false;
-    for (const sess of this.sessionsByTokenHash.values()) {
-      if (sess.licenseId === lic.id && sess.recoveryCodeHash === recoveryCodeHash) {
-        matched = true;
-        break;
+    return this._withLicenseLock(lic.id, async () => {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const storedLic = this.licensesById.get(lic.id);
+      if (!storedLic || isLicenseRecordBlocked(storedLic, nowMs)) {
+        return { ok: false, errorCode: "INVALID_LICENSE", errorMessage: "Invalid or inactive license." };
       }
-    }
-    if (!matched) return null;
 
-    for (const sess of this.sessionsByTokenHash.values()) {
-      if (sess.licenseId === lic.id && sess.isActive) {
-        sess.isActive = false;
-        sess.revokedAt = new Date().toISOString();
+      let matchedSess = null;
+      for (const sess of this.sessionsByTokenHash.values()) {
+        if (sess.licenseId === storedLic.id && sess.recoveryCodeHash === recoveryCodeHash) {
+          matchedSess = sess;
+          break;
+        }
       }
-    }
-    const stored = structuredClone({ ...newSession, licenseId: lic.id });
-    this.sessionsByTokenHash.set(stored.sessionTokenHash, stored);
-    await this._persist();
-    const websites = await this.listWebsitesForLicense(lic.id);
-    return { session: stored, license: lic, websites };
+      if (!matchedSess) {
+        return { ok: false, errorCode: "INVALID_RECOVERY", errorMessage: "Invalid license recovery credentials." };
+      }
+
+      for (const sess of this.sessionsByTokenHash.values()) {
+        if (sess.licenseId === storedLic.id && sess.isActive && new Date(sess.expiresAt).getTime() <= nowMs) {
+          sess.isActive = false;
+          sess.revokedAt = sess.revokedAt || nowIso;
+        }
+      }
+
+      let stored = null;
+      if (matchedSess.isActive && new Date(matchedSess.expiresAt).getTime() > nowMs) {
+        this.sessionsByTokenHash.delete(matchedSess.sessionTokenHash);
+        matchedSess.sessionTokenHash = newSession.sessionTokenHash;
+        matchedSess.recoveryCodeHash = newSession.recoveryCodeHash;
+        matchedSess.lastSeenAt = nowIso;
+        matchedSess.lastActiveAt = nowIso;
+        matchedSess.expiresAt = newSession.expiresAt;
+        this.sessionsByTokenHash.set(matchedSess.sessionTokenHash, matchedSess);
+        stored = matchedSess;
+      } else {
+        let activeCount = 0;
+        for (const sess of this.sessionsByTokenHash.values()) {
+          if (sess.licenseId === storedLic.id && sess.isActive && new Date(sess.expiresAt).getTime() > nowMs) {
+            activeCount += 1;
+          }
+        }
+        if (activeCount >= MAX_CUSTOMER_DEVICES) {
+          return { ok: false, errorCode: "DEVICE_LIMIT_REACHED", errorMessage: DEVICE_LIMIT_REACHED_MESSAGE };
+        }
+        stored = structuredClone({ ...newSession, licenseId: storedLic.id, lastActiveAt: nowIso });
+        this.sessionsByTokenHash.set(stored.sessionTokenHash, stored);
+      }
+
+      await this._persist();
+      let finalActiveCount = 0;
+      for (const sess of this.sessionsByTokenHash.values()) {
+        if (sess.licenseId === storedLic.id && sess.isActive && new Date(sess.expiresAt).getTime() > nowMs) {
+          finalActiveCount += 1;
+        }
+      }
+      const websites = await this.listWebsitesForLicense(storedLic.id);
+      return {
+        ok: true,
+        session: stored,
+        license: { ...storedLic, activeDevicesCount: finalActiveCount, maxDevices: MAX_CUSTOMER_DEVICES },
+        activeDeviceCount: finalActiveCount,
+        maxDevices: MAX_CUSTOMER_DEVICES,
+        websites,
+      };
+    });
   }
 
   async revokeSessionByTokenHash(sessionTokenHash) {
@@ -728,6 +961,11 @@ export class SupabaseSaasRepository {
 
   _rowToLicense(row) {
     if (!row) return null;
+    const deviceSessions = Array.isArray(row.device_sessions) ? row.device_sessions : [];
+    const activeDevicesCount =
+      row.active_devices_count !== undefined && row.active_devices_count !== null
+        ? Number(row.active_devices_count)
+        : deviceSessions.filter((s) => s?.isActive).length;
     return {
       id: row.id,
       urlTokenPrefix: row.url_token_prefix || "",
@@ -736,8 +974,12 @@ export class SupabaseSaasRepository {
       activationStatus: row.activation_status,
       maxGenerations: Number(row.max_generations || 3),
       generationsUsed: Number(row.generations_used || 0),
+      activeDevicesCount,
+      maxDevices: Number(row.max_devices || MAX_CUSTOMER_DEVICES),
+      deviceSessions,
       activatedAt: row.activated_at || null,
       revokedAt: row.revoked_at || null,
+      expiresAt: row.expires_at || null,
       createdAt: row.created_at,
       updatedAt: row.updated_at || row.created_at,
       websites: Array.isArray(row.websites) ? row.websites : [],
@@ -815,7 +1057,29 @@ export class SupabaseSaasRepository {
     return row ? this._rowToLicense(row) : null;
   }
 
-  async activateLicenseWithSession({ codeHash, expectedLicenseId = null, expectedUrlTokenHash = null, sessionRecord }) {
+  async revokeDeviceSession(licenseId, sessionId, { adminJwt = null } = {}) {
+    const client = this._adminRpcClient(adminJwt);
+    const { data, error } = await client.rpc("saas_admin_revoke_device_session", {
+      p_license_id: licenseId,
+      p_session_id: sessionId,
+    });
+    if (error) throw this._diag("Supabase device session revocation failed", error);
+    const row = Array.isArray(data) ? data[0] : data;
+    return {
+      revoked: Boolean(row?.revoked),
+      licenseId: row?.license_id || licenseId,
+      sessionId: row?.session_id || sessionId,
+      activeDevicesCount: Number(row?.active_devices_count || 0),
+    };
+  }
+
+  async activateLicenseWithSession({
+    codeHash,
+    expectedLicenseId = null,
+    expectedUrlTokenHash = null,
+    existingSessionTokenHash = null,
+    sessionRecord,
+  }) {
     const { data, error } = await this.client.rpc("saas_activate_license", {
       p_code_hash: codeHash,
       p_session_token_hash: sessionRecord.sessionTokenHash,
@@ -824,6 +1088,8 @@ export class SupabaseSaasRepository {
       p_license_id: expectedLicenseId || null,
       p_device_label: sessionRecord.deviceLabel || "Authorized Browser",
       p_user_agent_hash: sessionRecord.userAgentHash || "",
+      p_existing_session_token_hash: existingSessionTokenHash || null,
+      p_device_identifier_hash: sessionRecord.deviceIdentifierHash || "",
     });
     if (error) throw this._diag("Supabase license activation failed", error);
     const row = Array.isArray(data) ? data[0] : data;
@@ -832,8 +1098,12 @@ export class SupabaseSaasRepository {
         ok: false,
         errorCode: row?.error_code || "INVALID_LICENSE",
         errorMessage: row?.error_message || "Invalid customer access code for this link.",
+        activeDeviceCount: Number(row?.active_device_count || 0),
+        maxDevices: Number(row?.max_devices || MAX_CUSTOMER_DEVICES),
       };
     }
+    const activeDeviceCount = Number(row.active_device_count || 1);
+    const maxDevices = Number(row.max_devices || MAX_CUSTOMER_DEVICES);
     return {
       ok: true,
       license: {
@@ -844,8 +1114,12 @@ export class SupabaseSaasRepository {
         activationStatus: row.activation_status,
         maxGenerations: Number(row.max_generations || 3),
         generationsUsed: Number(row.generations_used || 0),
+        activeDevicesCount: activeDeviceCount,
+        maxDevices,
       },
       session: sessionRecord,
+      activeDeviceCount,
+      maxDevices,
       websites: Array.isArray(row.websites) ? row.websites : [],
     };
   }
@@ -859,6 +1133,8 @@ export class SupabaseSaasRepository {
     if (error || !data) return null;
     const row = Array.isArray(data) ? data[0] : data;
     if (!row || !row.valid) return null;
+    const activeDeviceCount = Number(row.active_device_count || 1);
+    const maxDevices = Number(row.max_devices || MAX_CUSTOMER_DEVICES);
     return {
       session: {
         licenseId: row.license_id,
@@ -872,12 +1148,23 @@ export class SupabaseSaasRepository {
         activationStatus: row.activation_status,
         maxGenerations: Number(row.max_generations || 3),
         generationsUsed: Number(row.generations_used || 0),
+        activeDevicesCount: activeDeviceCount,
+        maxDevices,
       },
+      activeDeviceCount,
+      maxDevices,
       websites: Array.isArray(row.websites) ? row.websites : [],
     };
   }
 
-  async recoverSessionWithCode({ licenseId = null, expectedUrlTokenHash = null, codeHash, recoveryCodeHash, newSession }) {
+  async recoverSessionWithCode({
+    licenseId = null,
+    expectedUrlTokenHash = null,
+    existingSessionTokenHash = null,
+    codeHash,
+    recoveryCodeHash,
+    newSession,
+  }) {
     const { data, error } = await this.client.rpc("saas_recover_session", {
       p_code_hash: codeHash,
       p_recovery_code_hash: recoveryCodeHash,
@@ -887,11 +1174,22 @@ export class SupabaseSaasRepository {
       p_license_id: licenseId || null,
       p_device_label: newSession.deviceLabel || "Recovered Browser",
       p_user_agent_hash: newSession.userAgentHash || "",
+      p_existing_session_token_hash: existingSessionTokenHash || null,
+      p_device_identifier_hash: newSession.deviceIdentifierHash || "",
     });
-    if (error || !data) return null;
+    if (error || !data) return { ok: false, errorCode: "INVALID_RECOVERY", errorMessage: "Invalid license recovery credentials." };
     const row = Array.isArray(data) ? data[0] : data;
-    if (!row || !row.ok) return null;
+    if (!row || !row.ok) {
+      return {
+        ok: false,
+        errorCode: row?.error_code || "INVALID_RECOVERY",
+        errorMessage: row?.error_message || "Invalid license recovery credentials.",
+      };
+    }
+    const activeDeviceCount = Number(row.active_device_count || 1);
+    const maxDevices = Number(row.max_devices || MAX_CUSTOMER_DEVICES);
     return {
+      ok: true,
       session: newSession,
       license: {
         id: row.license_id,
@@ -901,7 +1199,11 @@ export class SupabaseSaasRepository {
         activationStatus: row.activation_status,
         maxGenerations: Number(row.max_generations || 3),
         generationsUsed: Number(row.generations_used || 0),
+        activeDevicesCount: activeDeviceCount,
+        maxDevices,
       },
+      activeDeviceCount,
+      maxDevices,
       websites: Array.isArray(row.websites) ? row.websites : [],
     };
   }

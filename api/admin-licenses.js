@@ -128,6 +128,14 @@ export default async function handler(req, res) {
         });
         return sendJson(res, reissued.status || (reissued.ok ? 200 : 400), reissued);
       }
+      if (action === "revoke-device" || action === "revoke_device") {
+        const revoked = await service.adminRevokeDeviceSession({
+          licenseId: body.licenseId,
+          sessionId: body.sessionId,
+          adminJwt: auth.jwtToken || null,
+        });
+        return sendJson(res, revoked.status || (revoked.ok ? 200 : 400), revoked);
+      }
 
       const created = await service.adminCreateLicense({
         customerName: body.customerName ?? body.customerLabel ?? "",
@@ -152,6 +160,14 @@ export default async function handler(req, res) {
           adminJwt: auth.jwtToken || null,
         });
         return sendJson(res, reissued.status || (reissued.ok ? 200 : 400), reissued);
+      }
+      if (String(body.action || "").toLowerCase() === "revoke_device") {
+        const revoked = await service.adminRevokeDeviceSession({
+          licenseId: body.licenseId,
+          sessionId: body.sessionId,
+          adminJwt: auth.jwtToken || null,
+        });
+        return sendJson(res, revoked.status || (revoked.ok ? 200 : 400), revoked);
       }
       const updated = await service.adminSetLicenseStatus({
         licenseId: body.licenseId,

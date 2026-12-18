@@ -173,10 +173,14 @@ class CustomerVerifyController {
         return;
       }
 
-      if (json.targetLicense.activationStatus === "disabled" || json.targetLicense.activationStatus === "revoked") {
+      const blockedStatuses = ["disabled", "revoked", "suspended", "expired"];
+      if (blockedStatuses.includes(json.targetLicense.activationStatus)) {
         this.modePill.textContent = json.targetLicense.activationStatus.toUpperCase();
-        this.headingEl.textContent = `License ${json.targetLicense.activationStatus === "revoked" ? "Revoked" : "Disabled"}`;
-        this.subEl.textContent = `This license has been ${json.targetLicense.activationStatus}. Contact your administrator for assistance.`;
+        const label =
+          json.targetLicense.activationStatus.charAt(0).toUpperCase() +
+          json.targetLicense.activationStatus.slice(1);
+        this.headingEl.textContent = `License ${label}`;
+        this.subEl.textContent = `This license is ${json.targetLicense.activationStatus}. Contact your administrator for assistance.`;
         this.formsWrap.hidden = true;
         return;
       }

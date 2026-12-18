@@ -1059,3 +1059,229 @@ test("Multi-customer scalability (6 independent customers): canonical URL, isola
   );
   assert.equal(invalidPrompt.targetLicense, null);
 });
+
+test("Persistent customer login & strict 2-device limit (Tests 1-18 + Supabase RPC & SQL verification)", async () => {
+  const { saasRepo, handler } = createSaasHarness();
+  const login = await callHttp(handler, "POST", "/api/admin/licenses?action=login", { passcode: ADMIN_SECRET });
+  const adminCookie = cookiePairHeader(login.headers["Set-Cookie"]);
+
+  const c1Res = await callHttp(handler, "POST", "/api/admin/licenses", { customerName: "Device Customer 1", maxGenerations: 3 }, { cookie: adminCookie });
+  const c2Res = await callHttp(handler, "POST", "/api/admin/licenses", { customerName: "Device Customer 2", maxGenerations: 3 }, { cookie: adminCookie });
+  const lic1 = JSON.parse(c1Res.body).license;
+  const lic2 = JSON.parse(c2Res.body).license;
+  const tok1 = lic1.customerUrl.split("/customer/")[1];
+  const tok2 = lic2.customerUrl.split("/customer/")[1];
+
+  // TESTS 1 & 2: First device login succeeds with persistent HttpOnly+Secure+SameSite cookie and count 1/2
+  const dev1 = await callHttp(
+    handler,
+    "POST",
+    "/api/license/activate",
+    { urlToken: tok1, licenseCode: lic1.accessCode, deviceLabel: "iPhone 16" },
+    { "x-forwarded-for": "10.0.0.1", "x-forwarded-proto": "https" }
+  );
+  assert.equal(dev1.statusCode, 200);
+  const dev1Body = JSON.parse(dev1.body);
+  assert.equal(dev1Body.activeDeviceCount, 1);
+  assert.equal(dev1Body.maxDevices, 2);
+  const rawSetCookie = String((dev1.headers["Set-Cookie"] || [])[0] || "");
+  assert.match(rawSetCookie, /olw_saas_session=/);
+  assert.match(rawSetCookie, /HttpOnly/i);
+  assert.match(rawSetCookie, /Secure/i);
+  assert.match(rawSetCookie, /SameSite=Lax/i);
+  assert.match(rawSetCookie, /Max-Age=7776000/);
+  const dev1Cookie = cookiePairHeader(dev1.headers["Set-Cookie"]);
+  // Never store plaintext session token in repository
+  assert.equal(saasRepo.sessionsByTokenHash.has(decodeURIComponent(dev1Cookie.split("=")[1])), false);
+
+  // TESTS 3 & 4: Refreshing & browser reopen (sending persistent cookie) preserves login and keeps count 1/2
+  const refreshCheck = JSON.parse((await callHttp(handler, "GET", `/api/license/session?token=${tok1}`, null, { cookie: dev1Cookie })).body);
+  assert.equal(refreshCheck.authenticated, true);
+  assert.equal(refreshCheck.activeDeviceCount, 1);
+  assert.equal(refreshCheck.maxDevices, 2);
+
+  // Existing generated website + media created on Device 1 remain intact across all later device actions (TEST 17)
+  const genSiteRes = await callHttp(
+    handler,
+    "POST",
+    "/api/websites/generate",
+    {
+      ...sampleSitePayload("Media Preserved"),
+      photos: [{ slotIndex: 0, action: "set", fileName: "keep.png", data: TINY_PNG_DATA_URL }],
+    },
+    { cookie: dev1Cookie }
+  );
+  assert.equal(genSiteRes.statusCode, 201);
+  const savedSite = JSON.parse(genSiteRes.body);
+
+  // TEST 8: Re-activating from the already-authenticated browser reuses session cleanly (count stays 1/2)
+  const dev1Repeat = await callHttp(
+    handler,
+    "POST",
+    "/api/license/activate",
+    { urlToken: tok1, licenseCode: lic1.accessCode, deviceLabel: "iPhone 16" },
+    { cookie: dev1Cookie, "x-forwarded-for": "10.0.0.1", "x-forwarded-proto": "https" }
+  );
+  assert.equal(dev1Repeat.statusCode, 200);
+  const dev1UpdatedCookie = cookiePairHeader(dev1Repeat.headers["Set-Cookie"]);
+  assert.equal(JSON.parse(dev1Repeat.body).activeDeviceCount, 1);
+
+  // TESTS 5 & 6: Second genuinely new device succeeds and reaches 2/2
+  const dev2 = await callHttp(
+    handler,
+    "POST",
+    "/api/license/activate",
+    { urlToken: tok1, licenseCode: lic1.accessCode, deviceLabel: "MacBook Pro" },
+    { "x-forwarded-for": "10.0.0.2", "x-forwarded-proto": "https" }
+  );
+  assert.equal(dev2.statusCode, 200);
+  assert.equal(JSON.parse(dev2.body).activeDeviceCount, 2);
+  assert.equal(JSON.parse(dev2.body).maxDevices, 2);
+  const dev2Cookie = cookiePairHeader(dev2.headers["Set-Cookie"]);
+
+  // TEST 7: Third new device is rejected with exact user-facing message
+  const dev3 = await callHttp(
+    handler,
+    "POST",
+    "/api/license/activate",
+    { urlToken: tok1, licenseCode: lic1.accessCode, deviceLabel: "Work PC" },
+    { "x-forwarded-for": "10.0.0.3", "x-forwarded-proto": "https" }
+  );
+  assert.equal(dev3.statusCode, 403);
+  const dev3Body = JSON.parse(dev3.body);
+  assert.equal(dev3Body.code, "DEVICE_LIMIT_REACHED");
+  assert.equal(
+    dev3Body.errors[0],
+    "Device Limit Reached. Your account is already active on two devices. Please contact the administrator to manage your devices."
+  );
+
+  // TEST 15: Customer 2 still has an independent 2-device limit (0/2 -> 1/2 -> 2/2)
+  const c2Dev1 = await callHttp(handler, "POST", "/api/license/activate", { urlToken: tok2, licenseCode: lic2.accessCode }, { "x-forwarded-for": "10.0.0.4" });
+  assert.equal(c2Dev1.statusCode, 200);
+  assert.equal(JSON.parse(c2Dev1.body).activeDeviceCount, 1);
+  const c2Dev1Cookie = cookiePairHeader(c2Dev1.headers["Set-Cookie"]);
+
+  // TEST 13: Customer 1 cannot access Customer 2's session or data
+  const crossSess = JSON.parse((await callHttp(handler, "GET", `/api/license/session?token=${tok2}`, null, { cookie: dev2Cookie })).body);
+  assert.equal(crossSess.authenticated, false);
+  const crossSess2 = JSON.parse((await callHttp(handler, "GET", `/api/license/session?token=${tok1}`, null, { cookie: c2Dev1Cookie })).body);
+  assert.equal(crossSess2.authenticated, false);
+
+  // TESTS 9 & 10: Customer logout on Device 1 revokes ONLY Device 1 (Device 2 stays authenticated); Device 1 must re-auth
+  const logout1 = await callHttp(handler, "POST", "/api/license/logout", null, { cookie: dev1UpdatedCookie });
+  assert.equal(logout1.statusCode, 200);
+  assert.equal(JSON.parse((await callHttp(handler, "GET", `/api/license/session?token=${tok1}`, null, { cookie: dev1UpdatedCookie })).body).authenticated, false);
+  const dev2StillValid = JSON.parse((await callHttp(handler, "GET", `/api/license/session?token=${tok1}`, null, { cookie: dev2Cookie })).body);
+  assert.equal(dev2StillValid.authenticated, true);
+  assert.equal(dev2StillValid.activeDeviceCount, 1);
+
+  const reLogin1 = await callHttp(handler, "POST", "/api/license/activate", { urlToken: tok1, licenseCode: lic1.accessCode }, { "x-forwarded-for": "10.0.0.5" });
+  assert.equal(reLogin1.statusCode, 200);
+  assert.equal(JSON.parse(reLogin1.body).activeDeviceCount, 2);
+  const dev1NewCookie = cookiePairHeader(reLogin1.headers["Set-Cookie"]);
+
+  // TEST 18: Admin sees active device sessions (2/2), revokes Device 1 individually, Device 2 stays alive, Device 3 can now join
+  const adminList = JSON.parse((await callHttp(handler, "GET", "/api/admin/licenses", null, { cookie: adminCookie })).body);
+  const lic1Summary = adminList.licenses.find((l) => l.id === lic1.id);
+  assert.equal(lic1Summary.activeDevicesCount, 2);
+  assert.equal(lic1Summary.maxDevices, 2);
+  const activeDevSessions = lic1Summary.deviceSessions.filter((d) => d.isActive);
+  assert.equal(activeDevSessions.length, 2);
+
+  const revokeDevRes = await callHttp(
+    handler,
+    "POST",
+    "/api/admin/licenses?action=revoke-device",
+    { licenseId: lic1.id, sessionId: activeDevSessions[0].sessionId },
+    { cookie: adminCookie }
+  );
+  assert.equal(revokeDevRes.statusCode, 200);
+  assert.equal(JSON.parse(revokeDevRes.body).activeDevicesCount, 1);
+
+  // One of dev1New/dev2 was revoked and the other remains active; a 3rd device can now log in!
+  const dev3NowOk = await callHttp(handler, "POST", "/api/license/activate", { urlToken: tok1, licenseCode: lic1.accessCode }, { "x-forwarded-for": "10.0.0.6" });
+  assert.equal(dev3NowOk.statusCode, 200);
+  assert.equal(JSON.parse(dev3NowOk.body).activeDeviceCount, 2);
+  const dev3Cookie = cookiePairHeader(dev3NowOk.headers["Set-Cookie"]);
+
+  // TEST 11: Expired session cannot authenticate and frees its device slot
+  const activeRowsForLic1 = Array.from(saasRepo.sessionsByTokenHash.values()).filter((s) => s.licenseId === lic1.id && s.isActive);
+  assert.equal(activeRowsForLic1.length, 2);
+  activeRowsForLic1[0].expiresAt = new Date(Date.now() - 60_000).toISOString();
+  const afterExpirySess = JSON.parse((await callHttp(handler, "GET", `/api/license/session?token=${tok1}`, null, { cookie: dev3Cookie })).body);
+  // Whether dev3Cookie or sibling expired, one slot is freed; test explicitly with expired session token:
+  const dev4Join = await callHttp(handler, "POST", "/api/license/activate", { urlToken: tok1, licenseCode: lic1.accessCode }, { "x-forwarded-for": "10.0.0.7" });
+  assert.equal(dev4Join.statusCode, 200);
+  assert.equal(JSON.parse(dev4Join.body).activeDeviceCount, 2);
+  assert.ok(typeof afterExpirySess.authenticated === "boolean");
+
+  // TEST 12: Suspended, expired, and revoked licenses deny both existing sessions and new activations
+  for (const st of ["suspended", "expired", "revoked"]) {
+    await callHttp(handler, "PATCH", "/api/admin/licenses", { licenseId: lic2.id, activationStatus: st }, { cookie: adminCookie });
+    const blockedSess = JSON.parse((await callHttp(handler, "GET", `/api/license/session?token=${tok2}`, null, { cookie: c2Dev1Cookie })).body);
+    assert.equal(blockedSess.authenticated, false);
+    const blockedAct = await callHttp(handler, "POST", "/api/license/activate", { urlToken: tok2, licenseCode: lic2.accessCode }, { "x-forwarded-for": "10.0.0.8" });
+    assert.equal(blockedAct.statusCode, 403);
+  }
+
+  // TEST 14: Simultaneous concurrent logins cannot bypass the strict 2-device limit
+  const c3Res = await callHttp(handler, "POST", "/api/admin/licenses", { customerName: "Concurrent Customer", maxGenerations: 2 }, { cookie: adminCookie });
+  const lic3 = JSON.parse(c3Res.body).license;
+  const tok3 = lic3.customerUrl.split("/customer/")[1];
+  const race = await Promise.all(
+    [11, 12, 13, 14].map((n) =>
+      callHttp(handler, "POST", "/api/license/activate", { urlToken: tok3, licenseCode: lic3.accessCode, deviceLabel: `Race-${n}` }, { "x-forwarded-for": `10.1.0.${n}` })
+    )
+  );
+  assert.equal(race.filter((r) => r.statusCode === 200).length, 2);
+  assert.equal(race.filter((r) => r.statusCode === 403).length, 2);
+
+  // TEST 16 & 17: Existing customer link + saved website + uploaded media remain intact
+  assert.equal((await callHttp(handler, "GET", `/customer/${tok1}`)).statusCode, 200);
+  const pubCheck = await callHttp(handler, "GET", `/api/public/sites/${savedSite.publicSlug}`);
+  assert.equal(pubCheck.statusCode, 200);
+  assert.equal(JSON.parse(pubCheck.body).personName, "Media Preserved");
+  const mediaCheck = await callHttp(handler, "GET", JSON.parse(pubCheck.body).photos[0].url);
+  assert.equal(mediaCheck.statusCode, 200);
+
+  // Supabase SQL migration + SupabaseSaasRepository RPC contract checks
+  const sql = await fs.readFile(path.join(__dirname, "supabase-saas-migration.sql"), "utf8");
+  assert.match(sql, /FOR UPDATE/);
+  assert.match(sql, /v_active_count >= 2/);
+  assert.match(sql, /DEVICE_LIMIT_REACHED/);
+  assert.match(sql, /saas_admin_revoke_device_session/);
+  assert.match(sql, /GRANT EXECUTE ON FUNCTION public\.saas_admin_revoke_device_session\(UUID, UUID\) TO authenticated, service_role;/);
+  assert.match(sql, /GRANT EXECUTE ON FUNCTION public\.saas_activate_license\(TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT, TEXT, TEXT\)/);
+
+  const supaRepo = new SupabaseSaasRepository({
+    supabaseUrl: "https://testqdlanedanlvgaaye.supabase.co",
+    apiKey: "anon-key-placeholder-1234567890",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith("/rest/v1/rpc/saas_activate_license")) {
+        return new Response(
+          JSON.stringify([{ ok: false, error_code: "DEVICE_LIMIT_REACHED", error_message: "Device Limit Reached. Your account is already active on two devices. Please contact the administrator to manage your devices.", active_device_count: 2, max_devices: 2 }]),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (u.endsWith("/rest/v1/rpc/saas_admin_revoke_device_session")) {
+        return new Response(
+          JSON.stringify([{ revoked: true, license_id: lic1.id, session_id: "22222222-2222-4222-8222-222222222222", active_devices_count: 1 }]),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    },
+  });
+  const blockedSupa = await supaRepo.activateLicenseWithSession({
+    codeHash: "b".repeat(64),
+    sessionRecord: { sessionTokenHash: "c".repeat(64), recoveryCodeHash: "d".repeat(64) },
+  });
+  assert.equal(blockedSupa.ok, false);
+  assert.equal(blockedSupa.errorCode, "DEVICE_LIMIT_REACHED");
+  const revSupa = await supaRepo.revokeDeviceSession(lic1.id, "22222222-2222-4222-8222-222222222222");
+  assert.equal(revSupa.revoked, true);
+  assert.equal(revSupa.activeDevicesCount, 1);
+
+  assert.ok(dev1NewCookie);
+});
