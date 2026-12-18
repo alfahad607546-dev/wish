@@ -349,9 +349,6 @@ export class SaasService {
         maxGenerations: record.maxGenerations,
         generationsUsed: record.generationsUsed,
         generationsRemaining: Math.max(0, record.maxGenerations - record.generationsUsed),
-        activeDevicesCount: 0,
-        maxDevices: 2,
-        deviceSessions: [],
         createdAt: record.createdAt,
         websites: [],
       },
@@ -382,9 +379,6 @@ export class SaasService {
         maxGenerations: row.maxGenerations,
         generationsUsed: row.generationsUsed,
         generationsRemaining: Math.max(0, row.maxGenerations - row.generationsUsed),
-        activeDevicesCount: Number(row.activeDevicesCount || 0),
-        maxDevices: Number(row.maxDevices || 2),
-        deviceSessions: Array.isArray(row.deviceSessions) ? row.deviceSessions : [],
         activatedAt: row.activatedAt,
         revokedAt: row.revokedAt,
         createdAt: row.createdAt,
@@ -394,7 +388,7 @@ export class SaasService {
   }
 
   async adminSetLicenseStatus({ licenseId, activationStatus, adminJwt = null }) {
-    if (!licenseId || !["issued", "active", "disabled", "revoked", "suspended", "expired"].includes(activationStatus)) {
+    if (!licenseId || !["issued", "active", "disabled", "revoked"].includes(activationStatus)) {
       return { ok: false, status: 400, errors: ["Invalid license ID or status."] };
     }
     const updated = await this.repo.updateLicenseStatus(licenseId, activationStatus, { adminJwt });
@@ -402,25 +396,6 @@ export class SaasService {
     return {
       ok: true,
       license: this._publicLicenseSummary(updated),
-    };
-  }
-
-  async adminRevokeDeviceSession({ licenseId, sessionId, adminJwt = null }) {
-    if (!licenseId || !sessionId) {
-      return { ok: false, status: 400, errors: ["License ID and device session ID are required."] };
-    }
-    if (typeof this.repo?.revokeDeviceSession !== "function") {
-      return { ok: false, status: 501, errors: ["Device revocation is unsupported on current repository."] };
-    }
-    const result = await this.repo.revokeDeviceSession(licenseId, sessionId, { adminJwt });
-    return {
-      ok: true,
-      status: 200,
-      revoked: Boolean(result?.revoked),
-      licenseId: result?.licenseId || licenseId,
-      sessionId: result?.sessionId || sessionId,
-      activeDevicesCount: Number(result?.activeDevicesCount || 0),
-      maxDevices: 2,
     };
   }
 
@@ -471,7 +446,6 @@ export class SaasService {
     licenseCode,
     urlToken = null,
     licenseId = null,
-    existingSessionToken = null,
     deviceLabel = "Authorized Browser",
     userAgent = "",
   } = {}) {
@@ -482,39 +456,28 @@ export class SaasService {
 
     const cleanUrlToken = urlToken ? String(urlToken).trim() : "";
     const expectedUrlTokenHash = cleanUrlToken ? hashSecretToken(cleanUrlToken) : null;
-    const existingSessionTokenHash =
-      existingSessionToken && typeof existingSessionToken === "string"
-        ? hashSecretToken(existingSessionToken)
-        : null;
     const codeHash = hashSecretToken(clean);
     const sessionToken = generateSecureSecretToken();
     const recoveryCode = generateRecoveryCode();
     const sessionTokenHash = hashSecretToken(sessionToken);
     const recoveryCodeHash = hashSecretToken(recoveryCode);
-    const deviceIdentifierHash = hashSecretToken(
-      `${String(userAgent || "browser")}:${crypto.randomBytes(16).toString("hex")}`
-    );
-    const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 90 * 86400_000).toISOString();
 
     const actRes = await this.repo.activateLicenseWithSession({
       codeHash,
       expectedUrlTokenHash,
       expectedLicenseId: licenseId ? String(licenseId).trim() : null,
-      existingSessionTokenHash,
       sessionRecord: {
         id: crypto.randomUUID(),
         sessionTokenHash,
         recoveryCodeHash,
-        deviceIdentifierHash,
         deviceLabel: String(deviceLabel || "Authorized Browser").slice(0, 80),
         userAgentHash: userAgent ? hashSecretToken(userAgent) : "",
         isActive: true,
         revokedAt: null,
-        lastActiveAt: nowIso,
-        lastSeenAt: nowIso,
+        lastSeenAt: new Date().toISOString(),
         expiresAt,
-        createdAt: nowIso,
+        createdAt: new Date().toISOString(),
       },
     });
 
@@ -524,8 +487,6 @@ export class SaasService {
         ok: false,
         status,
         code: actRes.errorCode,
-        activeDeviceCount: actRes.activeDeviceCount,
-        maxDevices: actRes.maxDevices || 2,
         errors: [actRes.errorMessage || "Invalid customer access code."],
       };
     }
@@ -535,8 +496,6 @@ export class SaasService {
       status: 200,
       sessionToken,
       recoveryCode,
-      activeDeviceCount: actRes.activeDeviceCount ?? actRes.license?.activeDevicesCount ?? 1,
-      maxDevices: actRes.maxDevices || 2,
       license: this._publicLicenseSummary(actRes.license),
       websites: actRes.websites || [],
     };
@@ -547,7 +506,6 @@ export class SaasService {
     recoveryCode,
     urlToken = null,
     licenseId = null,
-    existingSessionToken = null,
     deviceLabel = "Recovered Browser",
     userAgent = "",
   } = {}) {
@@ -559,53 +517,34 @@ export class SaasService {
 
     const cleanUrlToken = urlToken ? String(urlToken).trim() : "";
     const expectedUrlTokenHash = cleanUrlToken ? hashSecretToken(cleanUrlToken) : null;
-    const existingSessionTokenHash =
-      existingSessionToken && typeof existingSessionToken === "string"
-        ? hashSecretToken(existingSessionToken)
-        : null;
     const newSessionToken = generateSecureSecretToken();
     const newRecoveryCode = generateRecoveryCode();
-    const nowIso = new Date().toISOString();
     const recovered = await this.repo.recoverSessionWithCode({
       licenseId: licenseId ? String(licenseId).trim() : null,
       expectedUrlTokenHash,
-      existingSessionTokenHash,
       codeHash: hashSecretToken(cleanCode),
       recoveryCodeHash: hashSecretToken(cleanRecovery),
       newSession: {
         id: crypto.randomUUID(),
         sessionTokenHash: hashSecretToken(newSessionToken),
         recoveryCodeHash: hashSecretToken(newRecoveryCode),
-        deviceIdentifierHash: hashSecretToken(
-          `${String(userAgent || "recovered")}:${crypto.randomBytes(16).toString("hex")}`
-        ),
         deviceLabel: String(deviceLabel || "Recovered Browser").slice(0, 80),
         userAgentHash: userAgent ? hashSecretToken(userAgent) : "",
         isActive: true,
         revokedAt: null,
-        lastActiveAt: nowIso,
-        lastSeenAt: nowIso,
+        lastSeenAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 90 * 86400_000).toISOString(),
-        createdAt: nowIso,
+        createdAt: new Date().toISOString(),
       },
     });
-    if (!recovered || !recovered.ok) {
-      const code = recovered?.errorCode || "INVALID_RECOVERY";
-      const status = code === "DEVICE_LIMIT_REACHED" ? 403 : 401;
-      return {
-        ok: false,
-        status,
-        code,
-        errors: [recovered?.errorMessage || "Invalid license recovery credentials."],
-      };
+    if (!recovered) {
+      return { ok: false, status: 401, errors: ["Invalid license recovery credentials."] };
     }
     return {
       ok: true,
       status: 200,
       sessionToken: newSessionToken,
       recoveryCode: newRecoveryCode,
-      activeDeviceCount: recovered.activeDeviceCount ?? recovered.license?.activeDevicesCount ?? 1,
-      maxDevices: recovered.maxDevices || 2,
       license: this._publicLicenseSummary(recovered.license),
       websites: recovered.websites || [],
     };
@@ -647,8 +586,6 @@ export class SaasService {
       maxGenerations: max,
       generationsUsed: used,
       generationsRemaining: Math.max(0, max - used),
-      activeDevicesCount: Number(lic.activeDevicesCount || 0),
-      maxDevices: Number(lic.maxDevices || 2),
     };
   }
 

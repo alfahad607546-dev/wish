@@ -177,14 +177,6 @@ export function createRequestHandler(
             });
             return sendJson(res, reissued.status || (reissued.ok ? 200 : 400), reissued);
           }
-          if (action === "revoke-device" || action === "revoke_device") {
-            const revoked = await activeSaas.adminRevokeDeviceSession({
-              licenseId: body.licenseId,
-              sessionId: body.sessionId,
-              adminJwt: auth.jwtToken || null,
-            });
-            return sendJson(res, revoked.status || (revoked.ok ? 200 : 400), revoked);
-          }
           const created = await activeSaas.adminCreateLicense({
             customerName: body.customerName ?? body.customerLabel ?? "",
             maxGenerations: body.maxGenerations,
@@ -207,14 +199,6 @@ export function createRequestHandler(
               adminJwt: auth.jwtToken || null,
             });
             return sendJson(res, reissued.status || (reissued.ok ? 200 : 400), reissued);
-          }
-          if (String(body.action || "").toLowerCase() === "revoke_device") {
-            const revoked = await activeSaas.adminRevokeDeviceSession({
-              licenseId: body.licenseId,
-              sessionId: body.sessionId,
-              adminJwt: auth.jwtToken || null,
-            });
-            return sendJson(res, revoked.status || (revoked.ok ? 200 : 400), revoked);
           }
           const updated = await activeSaas.adminSetLicenseStatus({
             licenseId: body.licenseId,
@@ -259,14 +243,12 @@ export function createRequestHandler(
               res,
               200,
               { ok: true, authenticated: false, targetLicense, ...(lookupError ? { lookupError } : {}) },
-              token ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) } : {}
+              token && !requestedToken && !requestedLicenseId ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) } : {}
             );
           }
           return sendJson(res, 200, {
             ok: true,
             authenticated: true,
-            activeDeviceCount: valid.license?.activeDevicesCount ?? 1,
-            maxDevices: valid.license?.maxDevices ?? 2,
             license: valid.license,
             websites: valid.websites,
             deviceLabel: valid.session?.deviceLabel || "Authorized Browser",
@@ -290,12 +272,10 @@ export function createRequestHandler(
               errors: [`Too many access code attempts. Please wait ${rl.retryAfterSec}s before retrying.`],
             });
           }
-          const existingSessionToken = extractCustomerSessionToken(req);
           if (action === "recover") {
             const rec = await activeSaas.recoverSession({
               urlToken: body.urlToken || body.token || null,
               licenseId: body.licenseId || null,
-              existingSessionToken,
               licenseCode: body.licenseCode,
               recoveryCode: body.recoveryCode,
               deviceLabel: body.deviceLabel || "Recovered Browser",
@@ -309,8 +289,6 @@ export function createRequestHandler(
                 ok: true,
                 authenticated: true,
                 recoveryCode: rec.recoveryCode,
-                activeDeviceCount: rec.activeDeviceCount,
-                maxDevices: rec.maxDevices,
                 license: rec.license,
                 websites: rec.websites,
               },
@@ -320,7 +298,6 @@ export function createRequestHandler(
           const act = await activeSaas.activateLicense({
             urlToken: body.urlToken || body.token || null,
             licenseId: body.licenseId || null,
-            existingSessionToken,
             licenseCode: body.licenseCode,
             deviceLabel: body.deviceLabel || "Authorized Browser",
             userAgent: req.headers?.["user-agent"] || "",
@@ -333,8 +310,6 @@ export function createRequestHandler(
               ok: true,
               authenticated: true,
               recoveryCode: act.recoveryCode,
-              activeDeviceCount: act.activeDeviceCount,
-              maxDevices: act.maxDevices,
               license: act.license,
               websites: act.websites,
             },

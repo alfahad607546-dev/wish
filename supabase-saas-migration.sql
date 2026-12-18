@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS public.licenses (
   code_prefix TEXT NOT NULL,
   customer_label TEXT NOT NULL DEFAULT '',
   activation_status TEXT NOT NULL DEFAULT 'issued'
-    CHECK (activation_status IN ('issued', 'active', 'disabled', 'revoked', 'suspended', 'expired')),
+    CHECK (activation_status IN ('issued', 'active', 'disabled', 'revoked')),
   max_generations INTEGER NOT NULL DEFAULT 3
     CHECK (max_generations >= 1 AND max_generations <= 100),
   generations_used INTEGER NOT NULL DEFAULT 0
@@ -42,26 +42,6 @@ ALTER TABLE IF EXISTS public.licenses
   ADD COLUMN IF NOT EXISTS customer_label TEXT NOT NULL DEFAULT '';
 ALTER TABLE IF EXISTS public.licenses
   ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
-DO $$
-DECLARE
-  v_con TEXT;
-BEGIN
-  FOR v_con IN
-    SELECT con.conname
-    FROM pg_constraint con
-    JOIN pg_class rel ON rel.oid = con.conrelid
-    JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
-    WHERE nsp.nspname = 'public'
-      AND rel.relname = 'licenses'
-      AND con.contype = 'c'
-      AND pg_get_constraintdef(con.oid) ILIKE '%activation_status%'
-  LOOP
-    EXECUTE format('ALTER TABLE public.licenses DROP CONSTRAINT IF EXISTS %I', v_con);
-  END LOOP;
-  ALTER TABLE public.licenses
-    ADD CONSTRAINT licenses_activation_status_check
-    CHECK (activation_status IN ('issued', 'active', 'disabled', 'revoked', 'suspended', 'expired'));
-END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS licenses_url_token_hash_uidx
   ON public.licenses(url_token_hash)
   WHERE url_token_hash IS NOT NULL;
@@ -69,32 +49,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS licenses_url_token_hash_uidx
 CREATE INDEX IF NOT EXISTS licenses_status_created_idx
   ON public.licenses(activation_status, created_at DESC);
 
--- 2. Server-Validated Customer Device Sessions Table (Strict Max 2 Active Devices per License)
+-- 2. Server-Validated Customer Sessions Table
 CREATE TABLE IF NOT EXISTS public.customer_sessions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   license_id UUID NOT NULL REFERENCES public.licenses(id) ON DELETE CASCADE,
   session_token_hash TEXT NOT NULL UNIQUE,
   recovery_code_hash TEXT NOT NULL,
-  device_identifier_hash TEXT NOT NULL DEFAULT '',
   device_label TEXT NOT NULL DEFAULT 'Authorized Browser',
   user_agent_hash TEXT NOT NULL DEFAULT '',
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   revoked_at TIMESTAMPTZ,
-  last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '90 days'),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-ALTER TABLE IF EXISTS public.customer_sessions
-  ADD COLUMN IF NOT EXISTS device_identifier_hash TEXT NOT NULL DEFAULT '';
-ALTER TABLE IF EXISTS public.customer_sessions
-  ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-
 CREATE INDEX IF NOT EXISTS customer_sessions_license_active_idx
   ON public.customer_sessions(license_id, is_active, expires_at);
-CREATE INDEX IF NOT EXISTS customer_sessions_device_idx
-  ON public.customer_sessions(license_id, device_identifier_hash, is_active);
 
 -- 3. Immutable Customer Website Snapshots Table
 CREATE TABLE IF NOT EXISTS public.customer_websites (
@@ -211,7 +182,6 @@ BEGIN
       AND s.expires_at > NOW()
       AND l.id::TEXT = v_folders[1]
       AND l.activation_status IN ('issued', 'active')
-      AND (l.expires_at IS NULL OR l.expires_at > NOW())
   );
 END;
 $$;
@@ -361,8 +331,7 @@ BEGIN
 END;
 $$;
 
--- Admin: List All Licenses with Published Websites & Active Device Sessions (Max 2 Devices)
-DROP FUNCTION IF EXISTS public.saas_admin_list_licenses();
+-- Admin: List All Licenses with Published Websites History
 CREATE OR REPLACE FUNCTION public.saas_admin_list_licenses()
 RETURNS TABLE (
   id UUID,
@@ -374,11 +343,7 @@ RETURNS TABLE (
   generations_used INTEGER,
   activated_at TIMESTAMPTZ,
   revoked_at TIMESTAMPTZ,
-  expires_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ,
-  active_devices_count INTEGER,
-  max_devices INTEGER,
-  device_sessions JSONB,
   websites JSONB
 )
 LANGUAGE plpgsql
@@ -404,47 +369,12 @@ BEGIN
     l.url_token_prefix,
     l.code_prefix,
     l.customer_label,
-    CASE
-      WHEN l.expires_at IS NOT NULL AND l.expires_at <= NOW() AND l.activation_status IN ('issued', 'active') THEN 'expired'
-      ELSE l.activation_status
-    END AS activation_status,
+    l.activation_status,
     l.max_generations,
     l.generations_used,
     l.activated_at,
     l.revoked_at,
-    l.expires_at,
     l.created_at,
-    COALESCE(
-      (
-        SELECT COUNT(*)::INTEGER
-        FROM public.customer_sessions cs
-        WHERE cs.license_id = l.id
-          AND cs.is_active = TRUE
-          AND cs.expires_at > NOW()
-      ),
-      0
-    ) AS active_devices_count,
-    2::INTEGER AS max_devices,
-    COALESCE(
-      (
-        SELECT jsonb_agg(
-          jsonb_build_object(
-            'sessionId', cs.id,
-            'deviceLabel', cs.device_label,
-            'isActive', (cs.is_active AND cs.expires_at > NOW()),
-            'revokedAt', cs.revoked_at,
-            'lastActiveAt', COALESCE(cs.last_active_at, cs.last_seen_at),
-            'expiresAt', cs.expires_at,
-            'createdAt', cs.created_at
-          )
-          ORDER BY cs.is_active DESC, COALESCE(cs.last_active_at, cs.last_seen_at) DESC
-        )
-        FROM public.customer_sessions cs
-        WHERE cs.license_id = l.id
-          AND (cs.is_active = TRUE OR cs.created_at > NOW() - INTERVAL '30 days')
-      ),
-      '[]'::jsonb
-    ) AS device_sessions,
     COALESCE(
       (
         SELECT jsonb_agg(
@@ -472,8 +402,7 @@ BEGIN
 END;
 $$;
 
--- Admin: Disable / Suspend / Expire / Revoke / Re-Enable License (non-active states deactivate sessions)
-DROP FUNCTION IF EXISTS public.saas_admin_set_status(UUID, TEXT);
+-- Admin: Disable / Revoke / Re-Enable License (revoking deactivates sessions)
 CREATE OR REPLACE FUNCTION public.saas_admin_set_status(
   p_license_id UUID,
   p_activation_status TEXT
@@ -504,13 +433,13 @@ BEGIN
     END IF;
   END IF;
 
-  IF p_activation_status NOT IN ('issued', 'active', 'disabled', 'revoked', 'suspended', 'expired') THEN
+  IF p_activation_status NOT IN ('issued', 'active', 'disabled', 'revoked') THEN
     RAISE EXCEPTION 'Invalid license status';
   END IF;
 
-  IF p_activation_status IN ('disabled', 'revoked', 'suspended', 'expired') THEN
+  IF p_activation_status IN ('disabled', 'revoked') THEN
     UPDATE public.customer_sessions
-    SET is_active = FALSE, revoked_at = COALESCE(revoked_at, NOW())
+    SET is_active = FALSE, revoked_at = NOW()
     WHERE license_id = p_license_id AND is_active = TRUE;
   END IF;
 
@@ -519,60 +448,10 @@ BEGIN
   SET
     activation_status = p_activation_status,
     revoked_at = CASE WHEN p_activation_status = 'revoked' THEN NOW() ELSE NULL END,
-    expires_at = CASE WHEN p_activation_status IN ('issued', 'active') AND l.expires_at IS NOT NULL AND l.expires_at <= NOW() THEN NULL ELSE l.expires_at END,
     updated_at = NOW()
   WHERE l.id = p_license_id
   RETURNING l.id, l.code_prefix, l.customer_label, l.activation_status,
     l.max_generations, l.generations_used, l.revoked_at;
-END;
-$$;
-
--- Admin: Revoke an Individual Device Session (without affecting other device sessions)
-CREATE OR REPLACE FUNCTION public.saas_admin_revoke_device_session(
-  p_license_id UUID,
-  p_session_id UUID
-)
-RETURNS TABLE (
-  revoked BOOLEAN,
-  license_id UUID,
-  session_id UUID,
-  active_devices_count INTEGER
-)
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public, auth
-AS $$
-DECLARE
-  v_revoked BOOLEAN := FALSE;
-  v_active_count INTEGER := 0;
-BEGIN
-  IF COALESCE(auth.role(), '') <> 'service_role' THEN
-    IF auth.uid() IS NULL OR NOT EXISTS (
-      SELECT 1
-      FROM public.admin_users au
-      WHERE au.user_id = auth.uid()
-        AND au.role IN ('admin', 'superadmin')
-    ) THEN
-      RAISE EXCEPTION 'Unauthorized: administrator registration in public.admin_users is required'
-        USING ERRCODE = '42501';
-    END IF;
-  END IF;
-
-  UPDATE public.customer_sessions cs
-  SET is_active = FALSE, revoked_at = COALESCE(cs.revoked_at, NOW())
-  WHERE cs.id = p_session_id
-    AND cs.license_id = p_license_id
-    AND cs.is_active = TRUE;
-
-  v_revoked := FOUND;
-
-  SELECT COUNT(*)::INTEGER INTO v_active_count
-  FROM public.customer_sessions cs
-  WHERE cs.license_id = p_license_id
-    AND cs.is_active = TRUE
-    AND cs.expires_at > NOW();
-
-  RETURN QUERY SELECT v_revoked, p_license_id, p_session_id, v_active_count;
 END;
 $$;
 
@@ -631,7 +510,6 @@ END;
 $$;
 
 -- Public License Prompt Metadata (never exposes code_hash, url_token_hash, or websites)
-DROP FUNCTION IF EXISTS public.saas_lookup_license_public(TEXT, UUID);
 CREATE OR REPLACE FUNCTION public.saas_lookup_license_public(
   p_token_hash TEXT DEFAULT NULL,
   p_license_id UUID DEFAULT NULL
@@ -649,15 +527,7 @@ SET search_path = public
 AS $$
 BEGIN
   RETURN QUERY
-  SELECT
-    l.id,
-    l.customer_label,
-    l.url_token_prefix,
-    l.code_prefix,
-    CASE
-      WHEN l.expires_at IS NOT NULL AND l.expires_at <= NOW() AND l.activation_status IN ('issued', 'active') THEN 'expired'
-      ELSE l.activation_status
-    END AS activation_status
+  SELECT l.id, l.customer_label, l.url_token_prefix, l.code_prefix, l.activation_status
   FROM public.licenses l
   WHERE (p_token_hash IS NOT NULL AND l.url_token_hash = p_token_hash)
      OR (p_token_hash IS NULL AND p_license_id IS NOT NULL AND l.id = p_license_id)
@@ -665,9 +535,7 @@ BEGIN
 END;
 $$;
 
--- Customer: Verify Access Code & Enforce Atomic Maximum 2 Active Device Sessions
-DROP FUNCTION IF EXISTS public.saas_activate_license(TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT);
-DROP FUNCTION IF EXISTS public.saas_activate_license(TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT, TEXT, TEXT);
+-- Customer: Verify Access Code & Bind Isolated Server Session
 CREATE OR REPLACE FUNCTION public.saas_activate_license(
   p_code_hash TEXT,
   p_session_token_hash TEXT,
@@ -675,9 +543,7 @@ CREATE OR REPLACE FUNCTION public.saas_activate_license(
   p_url_token_hash TEXT DEFAULT NULL,
   p_license_id UUID DEFAULT NULL,
   p_device_label TEXT DEFAULT 'Authorized Browser',
-  p_user_agent_hash TEXT DEFAULT '',
-  p_existing_session_token_hash TEXT DEFAULT NULL,
-  p_device_identifier_hash TEXT DEFAULT ''
+  p_user_agent_hash TEXT DEFAULT ''
 )
 RETURNS TABLE (
   ok BOOLEAN,
@@ -690,8 +556,6 @@ RETURNS TABLE (
   activation_status TEXT,
   max_generations INTEGER,
   generations_used INTEGER,
-  active_device_count INTEGER,
-  max_devices INTEGER,
   websites JSONB
 )
 LANGUAGE plpgsql
@@ -700,118 +564,51 @@ SET search_path = public
 AS $$
 DECLARE
   v_lic public.licenses%ROWTYPE;
-  v_existing_sess public.customer_sessions%ROWTYPE;
-  v_reused_session BOOLEAN := FALSE;
-  v_active_count INTEGER := 0;
   v_sites JSONB;
 BEGIN
   IF p_code_hash IS NULL OR length(p_code_hash) <> 64 THEN
     RETURN QUERY SELECT FALSE, 'INVALID_LICENSE'::TEXT, 'Invalid customer access code.'::TEXT,
-      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, '[]'::jsonb;
+      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
     RETURN;
   END IF;
 
-  -- Lock the license row FOR UPDATE so concurrent device logins cannot race past the 2-device limit
   SELECT * INTO v_lic
   FROM public.licenses l
   WHERE l.code_hash = p_code_hash
     AND (p_url_token_hash IS NULL OR l.url_token_hash = p_url_token_hash)
     AND (p_license_id IS NULL OR l.id = p_license_id)
-  LIMIT 1
-  FOR UPDATE;
+  LIMIT 1;
 
   IF NOT FOUND THEN
     RETURN QUERY SELECT FALSE, 'INVALID_LICENSE'::TEXT, 'Invalid customer access code for this link.'::TEXT,
-      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, '[]'::jsonb;
+      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
     RETURN;
   END IF;
 
-  IF v_lic.expires_at IS NOT NULL AND v_lic.expires_at <= NOW() THEN
-    RETURN QUERY SELECT FALSE, 'LICENSE_EXPIRED'::TEXT,
-      'This license has expired. Contact administrator.'::TEXT,
-      v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, 'expired'::TEXT,
-      v_lic.max_generations, v_lic.generations_used, 0, 2, '[]'::jsonb;
-    RETURN;
-  END IF;
-
-  IF v_lic.activation_status IN ('disabled', 'revoked', 'suspended', 'expired') THEN
+  IF v_lic.activation_status IN ('disabled', 'revoked') THEN
     RETURN QUERY SELECT FALSE, ('LICENSE_' || upper(v_lic.activation_status))::TEXT,
       ('This license has been ' || v_lic.activation_status || '. Contact administrator.')::TEXT,
       v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
-      v_lic.max_generations, v_lic.generations_used, 0, 2, '[]'::jsonb;
+      v_lic.max_generations, v_lic.generations_used, '[]'::jsonb;
     RETURN;
-  END IF;
-
-  -- Deactivate any expired sessions for this license before counting active devices
-  UPDATE public.customer_sessions cs
-  SET is_active = FALSE, revoked_at = COALESCE(cs.revoked_at, NOW())
-  WHERE cs.license_id = v_lic.id
-    AND cs.is_active = TRUE
-    AND cs.expires_at <= NOW();
-
-  -- Reuse existing active session if this browser already holds a valid session cookie for this license
-  IF p_existing_session_token_hash IS NOT NULL AND length(p_existing_session_token_hash) = 64 THEN
-    SELECT * INTO v_existing_sess
-    FROM public.customer_sessions cs
-    WHERE cs.session_token_hash = p_existing_session_token_hash
-      AND cs.license_id = v_lic.id
-      AND cs.is_active = TRUE
-      AND cs.expires_at > NOW()
-    LIMIT 1;
-
-    IF FOUND THEN
-      UPDATE public.customer_sessions
-      SET
-        session_token_hash = p_session_token_hash,
-        recovery_code_hash = p_recovery_code_hash,
-        last_active_at = NOW(),
-        last_seen_at = NOW(),
-        expires_at = GREATEST(expires_at, NOW() + INTERVAL '90 days')
-      WHERE id = v_existing_sess.id;
-      v_reused_session := TRUE;
-    END IF;
-  END IF;
-
-  IF NOT v_reused_session THEN
-    SELECT COUNT(*)::INTEGER INTO v_active_count
-    FROM public.customer_sessions cs
-    WHERE cs.license_id = v_lic.id
-      AND cs.is_active = TRUE
-      AND cs.expires_at > NOW();
-
-    IF v_active_count >= 2 THEN
-      RETURN QUERY SELECT FALSE, 'DEVICE_LIMIT_REACHED'::TEXT,
-        'Device Limit Reached. Your account is already active on two devices. Please contact the administrator to manage your devices.'::TEXT,
-        v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
-        v_lic.max_generations, v_lic.generations_used, v_active_count, 2, '[]'::jsonb;
-      RETURN;
-    END IF;
-
-    INSERT INTO public.customer_sessions (
-      license_id, session_token_hash, recovery_code_hash, device_identifier_hash, device_label, user_agent_hash, last_active_at
-    ) VALUES (
-      v_lic.id,
-      p_session_token_hash,
-      p_recovery_code_hash,
-      COALESCE(p_device_identifier_hash, ''),
-      LEFT(COALESCE(NULLIF(trim(p_device_label), ''), 'Authorized Browser'), 80),
-      COALESCE(p_user_agent_hash, ''),
-      NOW()
-    );
   END IF;
 
   IF v_lic.activation_status = 'issued' THEN
     UPDATE public.licenses
-    SET activation_status = 'active', activated_at = COALESCE(activated_at, NOW()), updated_at = NOW()
+    SET activation_status = 'active', activated_at = NOW(), updated_at = NOW()
     WHERE id = v_lic.id
     RETURNING * INTO v_lic;
   END IF;
 
-  SELECT COUNT(*)::INTEGER INTO v_active_count
-  FROM public.customer_sessions cs
-  WHERE cs.license_id = v_lic.id
-    AND cs.is_active = TRUE
-    AND cs.expires_at > NOW();
+  INSERT INTO public.customer_sessions (
+    license_id, session_token_hash, recovery_code_hash, device_label, user_agent_hash
+  ) VALUES (
+    v_lic.id,
+    p_session_token_hash,
+    p_recovery_code_hash,
+    LEFT(COALESCE(NULLIF(trim(p_device_label), ''), 'Authorized Browser'), 80),
+    COALESCE(p_user_agent_hash, '')
+  );
 
   SELECT COALESCE(
     jsonb_agg(
@@ -836,12 +633,11 @@ BEGIN
   RETURN QUERY SELECT
     TRUE, 'ACTIVATED'::TEXT, 'License verified.'::TEXT,
     v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
-    v_lic.max_generations, v_lic.generations_used, v_active_count, 2, v_sites;
+    v_lic.max_generations, v_lic.generations_used, v_sites;
 END;
 $$;
 
 -- Customer: Validate Active Session Token (optionally scoped to URL token or license ID)
-DROP FUNCTION IF EXISTS public.saas_validate_session(TEXT, TEXT, UUID);
 CREATE OR REPLACE FUNCTION public.saas_validate_session(
   p_session_token_hash TEXT,
   p_expected_url_token_hash TEXT DEFAULT NULL,
@@ -856,8 +652,6 @@ RETURNS TABLE (
   activation_status TEXT,
   max_generations INTEGER,
   generations_used INTEGER,
-  active_device_count INTEGER,
-  max_devices INTEGER,
   device_label TEXT,
   websites JSONB
 )
@@ -868,11 +662,10 @@ AS $$
 DECLARE
   v_sess public.customer_sessions%ROWTYPE;
   v_lic public.licenses%ROWTYPE;
-  v_active_count INTEGER := 0;
   v_sites JSONB;
 BEGIN
   IF p_session_token_hash IS NULL OR length(p_session_token_hash) <> 64 THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, NULL::TEXT, '[]'::jsonb;
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
     RETURN;
   END IF;
 
@@ -880,44 +673,31 @@ BEGIN
   FROM public.customer_sessions s
   WHERE s.session_token_hash = p_session_token_hash
     AND s.is_active = TRUE
+    AND s.expires_at > NOW()
   LIMIT 1;
 
   IF NOT FOUND THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, NULL::TEXT, '[]'::jsonb;
-    RETURN;
-  END IF;
-
-  IF v_sess.expires_at <= NOW() THEN
-    UPDATE public.customer_sessions SET is_active = FALSE, revoked_at = COALESCE(revoked_at, NOW()) WHERE id = v_sess.id;
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, NULL::TEXT, '[]'::jsonb;
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
     RETURN;
   END IF;
 
   SELECT * INTO v_lic FROM public.licenses l WHERE l.id = v_sess.license_id;
-  IF NOT FOUND
-    OR v_lic.activation_status IN ('disabled', 'revoked', 'suspended', 'expired')
-    OR (v_lic.expires_at IS NOT NULL AND v_lic.expires_at <= NOW()) THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, NULL::TEXT, '[]'::jsonb;
+  IF NOT FOUND OR v_lic.activation_status IN ('disabled', 'revoked') THEN
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
     RETURN;
   END IF;
 
   IF p_expected_url_token_hash IS NOT NULL AND v_lic.url_token_hash IS DISTINCT FROM p_expected_url_token_hash THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, NULL::TEXT, '[]'::jsonb;
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
     RETURN;
   END IF;
 
   IF p_expected_license_id IS NOT NULL AND v_lic.id IS DISTINCT FROM p_expected_license_id THEN
-    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, NULL::TEXT, '[]'::jsonb;
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, NULL::TEXT, '[]'::jsonb;
     RETURN;
   END IF;
 
-  UPDATE public.customer_sessions SET last_seen_at = NOW(), last_active_at = NOW() WHERE id = v_sess.id;
-
-  SELECT COUNT(*)::INTEGER INTO v_active_count
-  FROM public.customer_sessions cs
-  WHERE cs.license_id = v_lic.id
-    AND cs.is_active = TRUE
-    AND cs.expires_at > NOW();
+  UPDATE public.customer_sessions SET last_seen_at = NOW() WHERE id = v_sess.id;
 
   SELECT COALESCE(
     jsonb_agg(
@@ -941,13 +721,11 @@ BEGIN
 
   RETURN QUERY SELECT
     TRUE, v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
-    v_lic.max_generations, v_lic.generations_used, v_active_count, 2, v_sess.device_label, v_sites;
+    v_lic.max_generations, v_lic.generations_used, v_sess.device_label, v_sites;
 END;
 $$;
 
--- Customer: Recover Session Without Revoking Other Authorized Devices (Strict Max 2 Limit)
-DROP FUNCTION IF EXISTS public.saas_recover_session(TEXT, TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT);
-DROP FUNCTION IF EXISTS public.saas_recover_session(TEXT, TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT, TEXT, TEXT);
+-- Customer: Recover Session When Storage Is Cleared
 CREATE OR REPLACE FUNCTION public.saas_recover_session(
   p_code_hash TEXT,
   p_recovery_code_hash TEXT,
@@ -956,14 +734,10 @@ CREATE OR REPLACE FUNCTION public.saas_recover_session(
   p_url_token_hash TEXT DEFAULT NULL,
   p_license_id UUID DEFAULT NULL,
   p_device_label TEXT DEFAULT 'Recovered Browser',
-  p_user_agent_hash TEXT DEFAULT '',
-  p_existing_session_token_hash TEXT DEFAULT NULL,
-  p_device_identifier_hash TEXT DEFAULT ''
+  p_user_agent_hash TEXT DEFAULT ''
 )
 RETURNS TABLE (
   ok BOOLEAN,
-  error_code TEXT,
-  error_message TEXT,
   license_id UUID,
   url_token_prefix TEXT,
   code_prefix TEXT,
@@ -971,8 +745,6 @@ RETURNS TABLE (
   activation_status TEXT,
   max_generations INTEGER,
   generations_used INTEGER,
-  active_device_count INTEGER,
-  max_devices INTEGER,
   websites JSONB
 )
 LANGUAGE plpgsql
@@ -981,8 +753,6 @@ SET search_path = public
 AS $$
 DECLARE
   v_lic public.licenses%ROWTYPE;
-  v_matched_sess public.customer_sessions%ROWTYPE;
-  v_active_count INTEGER := 0;
   v_sites JSONB;
 BEGIN
   SELECT * INTO v_lic
@@ -990,78 +760,32 @@ BEGIN
   WHERE l.code_hash = p_code_hash
     AND (p_url_token_hash IS NULL OR l.url_token_hash = p_url_token_hash)
     AND (p_license_id IS NULL OR l.id = p_license_id)
-  LIMIT 1
-  FOR UPDATE;
-
-  IF NOT FOUND
-    OR v_lic.activation_status IN ('disabled', 'revoked', 'suspended', 'expired')
-    OR (v_lic.expires_at IS NOT NULL AND v_lic.expires_at <= NOW()) THEN
-    RETURN QUERY SELECT FALSE, 'INVALID_LICENSE'::TEXT, 'Invalid or inactive license.'::TEXT,
-      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, '[]'::jsonb;
-    RETURN;
-  END IF;
-
-  SELECT * INTO v_matched_sess
-  FROM public.customer_sessions s
-  WHERE s.license_id = v_lic.id
-    AND s.recovery_code_hash = p_recovery_code_hash
-  ORDER BY s.created_at DESC
   LIMIT 1;
 
-  IF NOT FOUND THEN
-    RETURN QUERY SELECT FALSE, 'INVALID_RECOVERY'::TEXT, 'Invalid license recovery credentials.'::TEXT,
-      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, 0, 2, '[]'::jsonb;
+  IF NOT FOUND OR v_lic.activation_status IN ('disabled', 'revoked') THEN
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
     RETURN;
   END IF;
 
-  -- Expire old rows cleanly without revoking active sibling devices
-  UPDATE public.customer_sessions cs
-  SET is_active = FALSE, revoked_at = COALESCE(cs.revoked_at, NOW())
-  WHERE cs.license_id = v_lic.id
-    AND cs.is_active = TRUE
-    AND cs.expires_at <= NOW();
-
-  IF v_matched_sess.is_active = TRUE THEN
-    -- Rotate the recovered device's own session in place (count unchanged)
-    UPDATE public.customer_sessions
-    SET
-      session_token_hash = p_new_session_token_hash,
-      recovery_code_hash = p_new_recovery_code_hash,
-      last_active_at = NOW(),
-      last_seen_at = NOW(),
-      expires_at = NOW() + INTERVAL '90 days'
-    WHERE id = v_matched_sess.id;
-  ELSE
-    SELECT COUNT(*)::INTEGER INTO v_active_count
-    FROM public.customer_sessions cs
-    WHERE cs.license_id = v_lic.id
-      AND cs.is_active = TRUE
-      AND cs.expires_at > NOW();
-
-    IF v_active_count >= 2 THEN
-      RETURN QUERY SELECT FALSE, 'DEVICE_LIMIT_REACHED'::TEXT,
-        'Device Limit Reached. Your account is already active on two devices. Please contact the administrator to manage your devices.'::TEXT,
-        v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
-        v_lic.max_generations, v_lic.generations_used, v_active_count, 2, '[]'::jsonb;
-      RETURN;
-    END IF;
-
-    INSERT INTO public.customer_sessions (
-      license_id, session_token_hash, recovery_code_hash, device_identifier_hash, device_label, user_agent_hash, last_active_at
-    ) VALUES (
-      v_lic.id, p_new_session_token_hash, p_new_recovery_code_hash,
-      COALESCE(p_device_identifier_hash, ''),
-      LEFT(COALESCE(NULLIF(trim(p_device_label), ''), 'Recovered Browser'), 80),
-      COALESCE(p_user_agent_hash, ''),
-      NOW()
-    );
+  IF NOT EXISTS (
+    SELECT 1 FROM public.customer_sessions s
+    WHERE s.license_id = v_lic.id AND s.recovery_code_hash = p_recovery_code_hash
+  ) THEN
+    RETURN QUERY SELECT FALSE, NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+    RETURN;
   END IF;
 
-  SELECT COUNT(*)::INTEGER INTO v_active_count
-  FROM public.customer_sessions cs
-  WHERE cs.license_id = v_lic.id
-    AND cs.is_active = TRUE
-    AND cs.expires_at > NOW();
+  UPDATE public.customer_sessions
+  SET is_active = FALSE, revoked_at = NOW()
+  WHERE license_id = v_lic.id AND is_active = TRUE;
+
+  INSERT INTO public.customer_sessions (
+    license_id, session_token_hash, recovery_code_hash, device_label, user_agent_hash
+  ) VALUES (
+    v_lic.id, p_new_session_token_hash, p_new_recovery_code_hash,
+    LEFT(COALESCE(NULLIF(trim(p_device_label), ''), 'Recovered Browser'), 80),
+    COALESCE(p_user_agent_hash, '')
+  );
 
   SELECT COALESCE(
     jsonb_agg(
@@ -1084,9 +808,8 @@ BEGIN
   WHERE cw.license_id = v_lic.id;
 
   RETURN QUERY SELECT
-    TRUE, 'RECOVERED'::TEXT, 'Session recovered.'::TEXT,
-    v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
-    v_lic.max_generations, v_lic.generations_used, v_active_count, 2, v_sites;
+    TRUE, v_lic.id, v_lic.url_token_prefix, v_lic.code_prefix, v_lic.customer_label, v_lic.activation_status,
+    v_lic.max_generations, v_lic.generations_used, v_sites;
 END;
 $$;
 
@@ -1139,10 +862,9 @@ BEGIN
     RETURN;
   END IF;
 
-  IF v_lic.activation_status IN ('disabled', 'revoked', 'suspended', 'expired')
-    OR (v_lic.expires_at IS NOT NULL AND v_lic.expires_at <= NOW()) THEN
-    RETURN QUERY SELECT FALSE, ('LICENSE_' || upper(CASE WHEN v_lic.expires_at IS NOT NULL AND v_lic.expires_at <= NOW() THEN 'expired' ELSE v_lic.activation_status END))::TEXT,
-      'This license is disabled, suspended, expired, or revoked.'::TEXT,
+  IF v_lic.activation_status IN ('disabled', 'revoked') THEN
+    RETURN QUERY SELECT FALSE, ('LICENSE_' || upper(v_lic.activation_status))::TEXT,
+      'This license has been disabled or revoked.'::TEXT,
       NULL::INTEGER, v_lic.max_generations, v_lic.generations_used, 0;
     RETURN;
   END IF;
@@ -1450,20 +1172,18 @@ REVOKE ALL ON FUNCTION public.saas_admin_create_license(UUID, TEXT, TEXT, TEXT, 
 REVOKE ALL ON FUNCTION public.saas_admin_list_licenses() FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.saas_admin_set_status(UUID, TEXT) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.saas_admin_reissue_code(UUID, TEXT, TEXT) FROM PUBLIC, anon;
-REVOKE ALL ON FUNCTION public.saas_admin_revoke_device_session(UUID, UUID) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION public.saas_verify_admin_user() FROM PUBLIC, anon;
 
 GRANT EXECUTE ON FUNCTION public.saas_admin_create_license(UUID, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.saas_admin_list_licenses() TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.saas_admin_set_status(UUID, TEXT) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.saas_admin_reissue_code(UUID, TEXT, TEXT) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.saas_admin_revoke_device_session(UUID, UUID) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.saas_verify_admin_user() TO authenticated, service_role;
 
 GRANT EXECUTE ON FUNCTION public.saas_lookup_license_public(TEXT, UUID) TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.saas_activate_license(TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT, TEXT, TEXT) TO service_role, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.saas_activate_license(TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT) TO service_role, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.saas_validate_session(TEXT, TEXT, UUID) TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.saas_recover_session(TEXT, TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT, TEXT, TEXT) TO service_role, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.saas_recover_session(TEXT, TEXT, TEXT, TEXT, TEXT, UUID, TEXT, TEXT) TO service_role, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.saas_revoke_session(TEXT) TO service_role, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.saas_reserve_generation_slot(UUID, UUID) TO service_role, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.saas_commit_generation(UUID, UUID, TEXT, TEXT, JSONB, TEXT, JSONB) TO service_role, anon, authenticated;
