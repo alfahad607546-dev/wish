@@ -40,10 +40,12 @@ function setupAnimator(modelRoot, animations) {
 }
 
 export class CharacterController {
-  constructor(scene, hall) {
+  constructor(scene, hall, options = {}) {
     this.scene = scene;
     this.hall = hall;
     this.loader = new GLTFLoader();
+    this.recipientGender =
+      String(options?.recipientGender || "").trim().toLowerCase() === "male" ? "male" : "female";
 
     this.girl = null;
     this.boy = null;
@@ -54,11 +56,12 @@ export class CharacterController {
     this.boxHalo = null;
     this.celebrationGlow = false;
 
-    this.girlPos = new THREE.Vector3(0, 0, 12.2);
+    const maleRecipient = this.recipientGender === "male";
+    this.girlPos = new THREE.Vector3(maleRecipient ? -1.35 : 0, 0, maleRecipient ? 13.3 : 12.2);
     this.girlYaw = Math.PI;
     this.girlVel = new THREE.Vector3();
 
-    this.boyPos = new THREE.Vector3(-1.35, 0, 13.3);
+    this.boyPos = new THREE.Vector3(maleRecipient ? 0 : -1.35, 0, maleRecipient ? 12.2 : 13.3);
     this.boyYaw = Math.PI;
     this.boyVel = new THREE.Vector3();
 
@@ -70,15 +73,70 @@ export class CharacterController {
     this.onEnteredHall = null;
   }
 
+  setRecipientGender(gender) {
+    const next = String(gender || "").trim().toLowerCase() === "male" ? "male" : "female";
+    this.recipientGender = next;
+  }
+
+  isMaleRecipient() {
+    return this.recipientGender === "male";
+  }
+
+  getPlayerPosition() {
+    return this.isMaleRecipient() ? this.boyPos : this.girlPos;
+  }
+
+  getCompanionPosition() {
+    return this.isMaleRecipient() ? this.girlPos : this.boyPos;
+  }
+
+  _getRoles() {
+    if (this.isMaleRecipient()) {
+      return {
+        player: this.boy,
+        companion: this.girl,
+        playerPos: this.boyPos,
+        companionPos: this.girlPos,
+        playerVel: this.boyVel,
+        companionVel: this.girlVel,
+        getPlayerYaw: () => this.boyYaw,
+        setPlayerYaw: (v) => {
+          this.boyYaw = v;
+        },
+        getCompanionYaw: () => this.girlYaw,
+        setCompanionYaw: (v) => {
+          this.girlYaw = v;
+        },
+      };
+    }
+    return {
+      player: this.girl,
+      companion: this.boy,
+      playerPos: this.girlPos,
+      companionPos: this.boyPos,
+      playerVel: this.girlVel,
+      companionVel: this.boyVel,
+      getPlayerYaw: () => this.girlYaw,
+      setPlayerYaw: (v) => {
+        this.girlYaw = v;
+      },
+      getCompanionYaw: () => this.boyYaw,
+      setCompanionYaw: (v) => {
+        this.boyYaw = v;
+      },
+    };
+  }
+
   placeOutsideEntrance() {
     this.surprisePhase = "outside_waiting";
-    this.girlPos.set(0.28, 0, 17.6);
-    this.girlYaw = Math.PI;
-    this.girlVel.set(0, 0, 0);
+    const roles = this._getRoles();
+    roles.playerPos.set(0.28, 0, 17.6);
+    roles.setPlayerYaw(Math.PI);
+    roles.playerVel.set(0, 0, 0);
 
-    this.boyPos.set(-0.92, 0, 18.35);
-    this.boyYaw = Math.PI;
-    this.boyVel.set(0, 0, 0);
+    roles.companionPos.set(-0.92, 0, 18.35);
+    roles.setCompanionYaw(Math.PI);
+    roles.companionVel.set(0, 0, 0);
 
     if (this.girl?.root) {
       this.girl.root.position.copy(this.girlPos);
@@ -246,10 +304,14 @@ export class CharacterController {
     if (this.boxLight) this.boxLight.intensity = 0;
     if (this.boxHalo) this.boxHalo.material.opacity = 0;
 
-    this.girlPos.set(0, 0, -28.2);
-    this.girlYaw = Math.PI;
-    this.boyPos.set(-1.35, 0, -27.2);
-    this.boyYaw = Math.PI;
+    const roles = this._getRoles();
+    roles.playerPos.set(0, 0, -28.2);
+    roles.setPlayerYaw(Math.PI);
+    roles.playerVel.set(0, 0, 0);
+    roles.companionPos.set(-1.35, 0, -27.2);
+    roles.setCompanionYaw(Math.PI);
+    roles.companionVel.set(0, 0, 0);
+    this.girl?.animator.play("idle", { loop: true, fade: 0.25 });
     this.boy?.animator.play("idle", { loop: true, fade: 0.25 });
   }
 
@@ -263,8 +325,8 @@ export class CharacterController {
     } else if (this.surprisePhase === "entering_hall") {
       this.updateEnteringHall(safeDt);
     } else if (this.surprisePhase === "exploring") {
-      this.updateGirlPlayer(safeDt, inputVec, cameraYaw);
-      this.updateBoyFollower(safeDt);
+      this.updatePlayerMovement(safeDt, inputVec, cameraYaw);
+      this.updateCompanionFollower(safeDt);
     } else if (this.surprisePhase === "approaching") {
       this.updateSurpriseApproach(safeDt);
     } else if (this.surprisePhase === "lighting_transition") {
@@ -283,48 +345,56 @@ export class CharacterController {
   }
 
   updateEnteringHall(dt) {
-    const girlTargetX = 0;
-    const girlTargetZ = 12.2;
-    const gdx = girlTargetX - this.girlPos.x;
-    const gdz = girlTargetZ - this.girlPos.z;
-    const gDist = Math.hypot(gdx, gdz);
+    const roles = this._getRoles();
+    const { player, companion, playerPos, companionPos } = roles;
+    const playerTargetX = 0;
+    const playerTargetZ = 12.2;
+    const pdx = playerTargetX - playerPos.x;
+    const pdz = playerTargetZ - playerPos.z;
+    const pDist = Math.hypot(pdx, pdz);
 
-    if (gDist > 0.14) {
+    if (pDist > 0.14) {
       const speed = 2.65;
-      this.girlPos.x += (gdx / gDist) * speed * dt;
-      this.girlPos.z += (gdz / gDist) * speed * dt;
-      const yaw = Math.atan2(gdx, gdz);
-      this.girlYaw += shortestAngleDiff(this.girlYaw, yaw) * Math.min(1, 10 * dt);
-      this.girl.animator.play("walk", { loop: true, fade: 0.18 });
+      playerPos.x += (pdx / pDist) * speed * dt;
+      playerPos.z += (pdz / pDist) * speed * dt;
+      const yaw = Math.atan2(pdx, pdz);
+      roles.setPlayerYaw(
+        roles.getPlayerYaw() + shortestAngleDiff(roles.getPlayerYaw(), yaw) * Math.min(1, 10 * dt)
+      );
+      player.animator.play("walk", { loop: true, fade: 0.18 });
     } else {
-      this.girl.animator.play("idle", { loop: true, fade: 0.22 });
+      player.animator.play("idle", { loop: true, fade: 0.22 });
     }
 
-    const boyTargetX = Math.max(-1.35, this.girlPos.x - 1.15);
-    const boyTargetZ = this.girlPos.z + 1.15;
-    const bdx = boyTargetX - this.boyPos.x;
-    const bdz = boyTargetZ - this.boyPos.z;
-    const bDist = Math.hypot(bdx, bdz);
+    const compTargetX = Math.max(-1.35, playerPos.x - 1.15);
+    const compTargetZ = playerPos.z + 1.15;
+    const cdx = compTargetX - companionPos.x;
+    const cdz = compTargetZ - companionPos.z;
+    const cDist = Math.hypot(cdx, cdz);
 
-    if (bDist > 0.12) {
-      const bSpeed = Math.min(2.75, Math.max(1.25, bDist * 2.0));
-      this.boyPos.x += (bdx / bDist) * bSpeed * dt;
-      this.boyPos.z += (bdz / bDist) * bSpeed * dt;
-      const bYaw = Math.atan2(bdx, bdz);
-      this.boyYaw += shortestAngleDiff(this.boyYaw, bYaw) * Math.min(1, 9 * dt);
-      this.boy.animator.play("walk", { loop: true, fade: 0.18 });
+    if (cDist > 0.12) {
+      const cSpeed = Math.min(2.75, Math.max(1.25, cDist * 2.0));
+      companionPos.x += (cdx / cDist) * cSpeed * dt;
+      companionPos.z += (cdz / cDist) * cSpeed * dt;
+      const cYaw = Math.atan2(cdx, cdz);
+      roles.setCompanionYaw(
+        roles.getCompanionYaw() + shortestAngleDiff(roles.getCompanionYaw(), cYaw) * Math.min(1, 9 * dt)
+      );
+      companion.animator.play("walk", { loop: true, fade: 0.18 });
     } else {
-      this.boy.animator.play("idle", { loop: true, fade: 0.22 });
+      companion.animator.play("idle", { loop: true, fade: 0.22 });
     }
 
-    if (gDist <= 0.18 && this.boyPos.z <= 13.65) {
+    if (pDist <= 0.18 && companionPos.z <= 13.65) {
       this.surprisePhase = "exploring";
-      this.girlYaw = Math.PI;
+      roles.setPlayerYaw(Math.PI);
       this.onEnteredHall?.();
     }
   }
 
-  updateGirlPlayer(dt, inputVec, cameraYaw) {
+  updatePlayerMovement(dt, inputVec, cameraYaw) {
+    const roles = this._getRoles();
+    const { player, playerPos, playerVel } = roles;
     const moveSpeed = 4.2;
     const forwardX = -Math.sin(cameraYaw);
     const forwardZ = -Math.cos(cameraYaw);
@@ -339,33 +409,51 @@ export class CharacterController {
     const targetVz = wishMag > 0.05 ? (wishZ / wishMag) * moveSpeed : 0;
 
     const accel = 1 - Math.exp(-11 * dt);
-    this.girlVel.x += (targetVx - this.girlVel.x) * accel;
-    this.girlVel.z += (targetVz - this.girlVel.z) * accel;
+    playerVel.x += (targetVx - playerVel.x) * accel;
+    playerVel.z += (targetVz - playerVel.z) * accel;
 
-    const nextX = this.girlPos.x + this.girlVel.x * dt;
-    const nextZ = this.girlPos.z + this.girlVel.z * dt;
+    const nextX = playerPos.x + playerVel.x * dt;
+    const nextZ = playerPos.z + playerVel.z * dt;
     const resolved = this.hall.resolveMovement(nextX, nextZ, 0.42);
-    this.girlPos.x = resolved.x;
-    this.girlPos.z = resolved.z;
+    playerPos.x = resolved.x;
+    playerPos.z = resolved.z;
 
-    const speed = Math.hypot(this.girlVel.x, this.girlVel.z);
+    const speed = Math.hypot(playerVel.x, playerVel.z);
     if (speed > 0.28) {
-      const targetYaw = Math.atan2(this.girlVel.x, this.girlVel.z);
-      this.girlYaw += shortestAngleDiff(this.girlYaw, targetYaw) * Math.min(1, 12 * dt);
-      this.girl.animator.play("walk", { loop: true, fade: 0.18 });
+      const targetYaw = Math.atan2(playerVel.x, playerVel.z);
+      roles.setPlayerYaw(
+        roles.getPlayerYaw() + shortestAngleDiff(roles.getPlayerYaw(), targetYaw) * Math.min(1, 12 * dt)
+      );
+      player.animator.play("walk", { loop: true, fade: 0.18 });
     } else {
-      this.girl.animator.play("idle", { loop: true, fade: 0.22 });
+      player.animator.play("idle", { loop: true, fade: 0.22 });
     }
   }
 
-  updateBoyFollower(dt) {
-    const offsetX = -Math.sin(this.girlYaw) * 1.42 + Math.cos(this.girlYaw) * 0.68;
-    const offsetZ = -Math.cos(this.girlYaw) * 1.42 - Math.sin(this.girlYaw) * 0.68;
-    const targetX = this.girlPos.x + offsetX;
-    const targetZ = this.girlPos.z + offsetZ;
+  updateCompanionFollower(dt) {
+    const roles = this._getRoles();
+    const { companion, playerPos, companionPos, companionVel } = roles;
+    const pYaw = roles.getPlayerYaw();
+    const minSep = 1.05;
 
-    const toTargetX = targetX - this.boyPos.x;
-    const toTargetZ = targetZ - this.boyPos.z;
+    const backX = -Math.sin(pYaw) * 1.42;
+    const backZ = -Math.cos(pYaw) * 1.42;
+    const sideX = Math.cos(pYaw) * 0.68;
+    const sideZ = -Math.sin(pYaw) * 0.68;
+
+    let targetCandidate = this.hall.resolveMovement(playerPos.x + backX + sideX, playerPos.z + backZ + sideZ, 0.42);
+    if (Math.hypot(targetCandidate.x - playerPos.x, targetCandidate.z - playerPos.z) < minSep) {
+      const altCandidate = this.hall.resolveMovement(playerPos.x + backX - sideX, playerPos.z + backZ - sideZ, 0.42);
+      if (
+        Math.hypot(altCandidate.x - playerPos.x, altCandidate.z - playerPos.z) >
+        Math.hypot(targetCandidate.x - playerPos.x, targetCandidate.z - playerPos.z)
+      ) {
+        targetCandidate = altCandidate;
+      }
+    }
+
+    const toTargetX = targetCandidate.x - companionPos.x;
+    const toTargetZ = targetCandidate.z - companionPos.z;
     const distToTarget = Math.hypot(toTargetX, toTargetZ);
 
     const maxSpeed = 3.9;
@@ -379,35 +467,38 @@ export class CharacterController {
     }
 
     const accel = 1 - Math.exp(-8 * dt);
-    this.boyVel.x += (desiredVx - this.boyVel.x) * accel;
-    this.boyVel.z += (desiredVz - this.boyVel.z) * accel;
+    companionVel.x += (desiredVx - companionVel.x) * accel;
+    companionVel.z += (desiredVz - companionVel.z) * accel;
 
-    let nextX = this.boyPos.x + this.boyVel.x * dt;
-    let nextZ = this.boyPos.z + this.boyVel.z * dt;
+    let nextX = companionPos.x + companionVel.x * dt;
+    let nextZ = companionPos.z + companionVel.z * dt;
 
-    const dxGirl = nextX - this.girlPos.x;
-    const dzGirl = nextZ - this.girlPos.z;
-    const girlDist = Math.hypot(dxGirl, dzGirl);
-    const minSep = 1.05;
-    if (girlDist < minSep && girlDist > 1e-4) {
-      const push = (minSep - girlDist) / girlDist;
-      nextX += dxGirl * push;
-      nextZ += dzGirl * push;
+    const dxPlayer = nextX - playerPos.x;
+    const dzPlayer = nextZ - playerPos.z;
+    const playerDist = Math.hypot(dxPlayer, dzPlayer);
+    if (playerDist < minSep && playerDist > 1e-4) {
+      const push = (minSep - playerDist) / playerDist;
+      nextX += dxPlayer * push;
+      nextZ += dzPlayer * push;
     }
 
     const resolved = this.hall.resolveMovement(nextX, nextZ, 0.42);
-    this.boyPos.x = resolved.x;
-    this.boyPos.z = resolved.z;
+    companionPos.x = resolved.x;
+    companionPos.z = resolved.z;
 
-    const speed = Math.hypot(this.boyVel.x, this.boyVel.z);
+    const speed = Math.hypot(companionVel.x, companionVel.z);
     if (speed > 0.26) {
-      const moveYaw = Math.atan2(this.boyVel.x, this.boyVel.z);
-      this.boyYaw += shortestAngleDiff(this.boyYaw, moveYaw) * Math.min(1, 10 * dt);
-      this.boy.animator.play("walk", { loop: true, fade: 0.2 });
+      const moveYaw = Math.atan2(companionVel.x, companionVel.z);
+      roles.setCompanionYaw(
+        roles.getCompanionYaw() + shortestAngleDiff(roles.getCompanionYaw(), moveYaw) * Math.min(1, 10 * dt)
+      );
+      companion.animator.play("walk", { loop: true, fade: 0.2 });
     } else {
-      const lookYaw = Math.atan2(this.girlPos.x - this.boyPos.x, this.girlPos.z - this.boyPos.z);
-      this.boyYaw += shortestAngleDiff(this.boyYaw, lookYaw) * Math.min(1, 5 * dt);
-      this.boy.animator.play("idle", { loop: true, fade: 0.24 });
+      const lookYaw = Math.atan2(playerPos.x - companionPos.x, playerPos.z - companionPos.z);
+      roles.setCompanionYaw(
+        roles.getCompanionYaw() + shortestAngleDiff(roles.getCompanionYaw(), lookYaw) * Math.min(1, 5 * dt)
+      );
+      companion.animator.play("idle", { loop: true, fade: 0.24 });
     }
   }
 
@@ -418,7 +509,10 @@ export class CharacterController {
     this.girlYaw += shortestAngleDiff(this.girlYaw, girlToBoyYaw) * Math.min(1, 6 * dt);
 
     const standX = this.girlPos.x;
-    const standZ = Math.max(-39.2, this.girlPos.z - 1.45);
+    let standZ = Math.max(-39.2, this.girlPos.z - 1.45);
+    if (Math.abs(standZ - this.girlPos.z) < 0.85) {
+      standZ = this.girlPos.z + 1.45;
+    }
     const dx = standX - this.boyPos.x;
     const dz = standZ - this.boyPos.z;
     const dist = Math.hypot(dx, dz);

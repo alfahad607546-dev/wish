@@ -358,6 +358,18 @@ export class AmbientAudio {
     }
   }
 
+  setCustomTrackUrl(url) {
+    const nextUrl = url || DEFAULT_BGM_URL;
+    if (this.customTrackUrl === nextUrl) return;
+    this.customTrackUrl = nextUrl;
+    if (this.audioEl) {
+      this.audioEl.src = nextUrl;
+      if (!this.userPaused && this.isPlaying) {
+        this.audioEl.play().catch(() => {});
+      }
+    }
+  }
+
   destroy() {
     this.persistState(true);
     this.isPlaying = false;
@@ -375,12 +387,15 @@ export class AmbientAudio {
   }
 }
 
-export function getSharedAmbientAudio(customTrackUrl = DEFAULT_BGM_URL) {
+export function getSharedAmbientAudio(customTrackUrl = null) {
+  const resolvedUrl = customTrackUrl || DEFAULT_BGM_URL;
   if (typeof window !== "undefined") {
     if (!window.__ourLittleWorldBgm) {
-      window.__ourLittleWorldBgm = new AmbientAudio(customTrackUrl);
+      window.__ourLittleWorldBgm = new AmbientAudio(resolvedUrl);
+    } else if (customTrackUrl) {
+      window.__ourLittleWorldBgm.setCustomTrackUrl(customTrackUrl);
     }
     return window.__ourLittleWorldBgm;
   }
-  return new AmbientAudio(customTrackUrl);
+  return new AmbientAudio(resolvedUrl);
 }

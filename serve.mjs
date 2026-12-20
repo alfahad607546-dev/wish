@@ -222,6 +222,15 @@ export function createRequestHandler(
           const requestedToken = reqUrl.searchParams.get("token") || null;
           const requestedLicenseId = reqUrl.searchParams.get("license") || null;
           const token = extractCustomerSessionToken(req);
+
+          if (action === "websites") {
+            const listRes = await activeSaas.listCustomerWebsites(token, {
+              expectedUrlToken: requestedToken,
+              expectedLicenseId: requestedLicenseId,
+            });
+            return sendJson(res, listRes.status || (listRes.ok ? 200 : 401), listRes);
+          }
+
           const valid = await activeSaas.validateCustomerSession(token, {
             expectedUrlToken: requestedToken,
             expectedLicenseId: requestedLicenseId,
@@ -243,16 +252,26 @@ export function createRequestHandler(
               res,
               200,
               { ok: true, authenticated: false, targetLicense, ...(lookupError ? { lookupError } : {}) },
-              token && !requestedToken && !requestedLicenseId ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) } : {}
+              {
+                "Cache-Control": "no-store, private",
+                ...(token && !requestedToken && !requestedLicenseId
+                  ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) }
+                  : {}),
+              }
             );
           }
-          return sendJson(res, 200, {
-            ok: true,
-            authenticated: true,
-            license: valid.license,
-            websites: valid.websites,
-            deviceLabel: valid.session?.deviceLabel || "Authorized Browser",
-          });
+          return sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              authenticated: true,
+              license: valid.license,
+              websites: valid.websites,
+              deviceLabel: valid.session?.deviceLabel || "Authorized Browser",
+            },
+            { "Cache-Control": "no-store, private" }
+          );
         }
         if (method === "POST") {
           const body = await readJsonBody(req).catch(() => ({}));
@@ -262,15 +281,29 @@ export function createRequestHandler(
               res,
               200,
               { ok: true, authenticated: false },
-              { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) }
+              {
+                "Cache-Control": "no-store, private",
+                "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }),
+              }
             );
           }
-          const rl = checkRateLimit(`license-act:${getClientIp(req)}`, { maxRequests: 15, windowMs: 300_000 });
+          const ip = getClientIp(req);
+          const rl = checkRateLimit(`license-act:${ip}`, { maxRequests: 30, windowMs: 300_000 });
           if (!rl.allowed) {
-            return sendJson(res, 429, {
-              ok: false,
-              errors: [`Too many access code attempts. Please wait ${rl.retryAfterSec}s before retrying.`],
-            });
+            return sendJson(
+              res,
+              429,
+              {
+                ok: false,
+                code: "ACCESS_LOCKED",
+                retryAfterSec: rl.retryAfterSec,
+                errors: [`Too many access code attempts. Please wait ${rl.retryAfterSec}s before retrying.`],
+              },
+              {
+                "Cache-Control": "no-store, private",
+                "Retry-After": String(rl.retryAfterSec || 60),
+              }
+            );
           }
           if (action === "recover") {
             const rec = await activeSaas.recoverSession({
@@ -281,7 +314,7 @@ export function createRequestHandler(
               deviceLabel: body.deviceLabel || "Recovered Browser",
               userAgent: req.headers?.["user-agent"] || "",
             });
-            if (!rec.ok) return sendJson(res, rec.status || 401, rec);
+            if (!rec.ok) return sendJson(res, rec.status || 401, rec, { "Cache-Control": "no-store, private" });
             return sendJson(
               res,
               200,
@@ -292,7 +325,10 @@ export function createRequestHandler(
                 license: rec.license,
                 websites: rec.websites,
               },
-              { "Set-Cookie": buildCustomerSessionCookies({ req, sessionToken: rec.sessionToken }) }
+              {
+                "Cache-Control": "no-store, private",
+                "Set-Cookie": buildCustomerSessionCookies({ req, sessionToken: rec.sessionToken }),
+              }
             );
           }
           const act = await activeSaas.activateLicense({
@@ -301,8 +337,15 @@ export function createRequestHandler(
             licenseCode: body.licenseCode,
             deviceLabel: body.deviceLabel || "Authorized Browser",
             userAgent: req.headers?.["user-agent"] || "",
+            clientIp: ip,
           });
-          if (!act.ok) return sendJson(res, act.status || 401, act);
+          if (!act.ok) {
+            const errHeaders = {
+              "Cache-Control": "no-store, private",
+              ...(act.status === 429 && act.retryAfterSec ? { "Retry-After": String(act.retryAfterSec) } : {}),
+            };
+            return sendJson(res, act.status || 401, act, errHeaders);
+          }
           return sendJson(
             res,
             200,
@@ -313,7 +356,10 @@ export function createRequestHandler(
               license: act.license,
               websites: act.websites,
             },
-            { "Set-Cookie": buildCustomerSessionCookies({ req, sessionToken: act.sessionToken }) }
+            {
+              "Cache-Control": "no-store, private",
+              "Set-Cookie": buildCustomerSessionCookies({ req, sessionToken: act.sessionToken }),
+            }
           );
         }
         return sendJson(res, 405, { ok: false, errors: ["Method not allowed."] });
@@ -456,7 +502,7 @@ export function createRequestHandler(
       let m;
       if (relPath === "/") {
         relPath = "/index.html";
-      } else if ((m = /^\/website\/[^/]+\/world\.html$/.exec(relPath)) || (m = /^\/site\/[^/]+\/world\.html$/.exec(relPath))) {
+      } else if ((m = /^\/website\/[^/]+\/world\.html\/?$/.exec(relPath)) || (m = /^\/site\/[^/]+\/world\.html\/?$/.exec(relPath))) {
         relPath = "/world.html";
       } else if ((m = /^\/(?:website|site)\/[^/]+\/([^/]+\.[^/]+)$/.exec(relPath))) {
         relPath = `/${m[1]}`;
@@ -478,10 +524,12 @@ export function createRequestHandler(
         relPath = `/${m[1]}`;
       } else if (/^\/edit\/[a-zA-Z0-9_-]{3,80}\/?$/.test(relPath)) {
         relPath = "/studio.html";
-      } else if (relPath === "/review") {
+      } else if (relPath === "/review" || relPath === "/review/") {
         relPath = "/entry.html";
-      } else if (relPath === "/review/world.html") {
+      } else if (relPath === "/review/world.html" || relPath === "/review/world.html/") {
         relPath = "/world.html";
+      } else if ((m = /^\/review\/([^/]+\.[^/]+)$/.exec(relPath))) {
+        relPath = `/${m[1]}`;
       } else if (relPath === "/admin" || relPath === "/admin/") {
         relPath = "/admin.html";
       } else if (relPath === "/edit" || relPath === "/studio" || relPath === "/studio.html") {

@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS public.licenses (
   activated_at TIMESTAMPTZ,
   revoked_at TIMESTAMPTZ,
   expires_at TIMESTAMPTZ,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  last_failed_at TIMESTAMPTZ,
+  locked_until TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CONSTRAINT licenses_usage_within_max CHECK (generations_used <= max_generations)
@@ -42,6 +45,12 @@ ALTER TABLE IF EXISTS public.licenses
   ADD COLUMN IF NOT EXISTS customer_label TEXT NOT NULL DEFAULT '';
 ALTER TABLE IF EXISTS public.licenses
   ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE IF EXISTS public.licenses
+  ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS public.licenses
+  ADD COLUMN IF NOT EXISTS last_failed_at TIMESTAMPTZ;
+ALTER TABLE IF EXISTS public.licenses
+  ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
 CREATE UNIQUE INDEX IF NOT EXISTS licenses_url_token_hash_uidx
   ON public.licenses(url_token_hash)
   WHERE url_token_hash IS NOT NULL;
@@ -127,6 +136,15 @@ CREATE TABLE IF NOT EXISTS public.generation_reservations (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 6b. Server-Side Access Attempt & Temporary Lockout Scopes (protects unknown tokens & un-targeted probes)
+CREATE TABLE IF NOT EXISTS public.access_attempt_limits (
+  scope_key TEXT PRIMARY KEY,
+  failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+  last_failed_at TIMESTAMPTZ,
+  locked_until TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- 7. Strict Row-Level Security (RLS) Across All SaaS Tables
 ALTER TABLE public.licenses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.customer_sessions ENABLE ROW LEVEL SECURITY;
@@ -134,6 +152,7 @@ ALTER TABLE public.customer_websites ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.generated_links ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.website_media ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.generation_reservations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.access_attempt_limits ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON TABLE public.licenses FROM anon, authenticated;
 REVOKE ALL ON TABLE public.customer_sessions FROM anon, authenticated;
@@ -141,6 +160,7 @@ REVOKE ALL ON TABLE public.customer_websites FROM anon, authenticated;
 REVOKE ALL ON TABLE public.generated_links FROM anon, authenticated;
 REVOKE ALL ON TABLE public.website_media FROM anon, authenticated;
 REVOKE ALL ON TABLE public.generation_reservations FROM anon, authenticated;
+REVOKE ALL ON TABLE public.access_attempt_limits FROM anon, authenticated;
 
 -- 8. Private Storage Bucket `customer-media` & Header-Scoped Policies
 -- Guarded with exception handling so managed Supabase storage.objects ownership
@@ -502,6 +522,9 @@ BEGIN
     code_prefix = COALESCE(p_new_code_prefix, 'BDAY-****'),
     activation_status = CASE WHEN l.activation_status = 'revoked' THEN 'issued' ELSE l.activation_status END,
     revoked_at = NULL,
+    failed_attempts = 0,
+    last_failed_at = NULL,
+    locked_until = NULL,
     updated_at = NOW()
   WHERE l.id = p_license_id
   RETURNING l.id, l.url_token_prefix, l.code_prefix, l.customer_label, l.activation_status,
@@ -564,25 +587,142 @@ SET search_path = public
 AS $$
 DECLARE
   v_lic public.licenses%ROWTYPE;
+  v_scope public.access_attempt_limits%ROWTYPE;
   v_sites JSONB;
+  v_max_attempts CONSTANT INTEGER := 3;
+  v_lock_minutes CONSTANT INTEGER := 15;
+  v_next_attempts INTEGER;
+  v_scope_key TEXT;
+  v_target_locked BOOLEAN := FALSE;
+  v_lic_matched BOOLEAN := FALSE;
 BEGIN
-  IF p_code_hash IS NULL OR length(p_code_hash) <> 64 THEN
-    RETURN QUERY SELECT FALSE, 'INVALID_LICENSE'::TEXT, 'Invalid customer access code.'::TEXT,
-      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
-    RETURN;
+  IF p_url_token_hash IS NOT NULL OR p_license_id IS NOT NULL THEN
+    SELECT * INTO v_lic
+    FROM public.licenses l
+    WHERE (p_url_token_hash IS NULL OR l.url_token_hash = p_url_token_hash)
+      AND (p_license_id IS NULL OR l.id = p_license_id)
+    FOR UPDATE;
+    v_target_locked := FOUND;
   END IF;
 
-  SELECT * INTO v_lic
-  FROM public.licenses l
-  WHERE l.code_hash = p_code_hash
-    AND (p_url_token_hash IS NULL OR l.url_token_hash = p_url_token_hash)
-    AND (p_license_id IS NULL OR l.id = p_license_id)
-  LIMIT 1;
+  IF v_target_locked THEN
+    IF v_lic.locked_until IS NOT NULL AND v_lic.locked_until > NOW() THEN
+      RETURN QUERY SELECT FALSE, 'ACCESS_LOCKED'::TEXT,
+        'Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.'::TEXT,
+        NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+      RETURN;
+    END IF;
 
-  IF NOT FOUND THEN
-    RETURN QUERY SELECT FALSE, 'INVALID_LICENSE'::TEXT, 'Invalid customer access code for this link.'::TEXT,
-      NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
-    RETURN;
+    IF v_lic.locked_until IS NOT NULL AND v_lic.locked_until <= NOW() THEN
+      UPDATE public.licenses
+      SET failed_attempts = 0, locked_until = NULL, last_failed_at = NULL
+      WHERE id = v_lic.id;
+      v_lic.failed_attempts := 0;
+      v_lic.locked_until := NULL;
+    END IF;
+
+    IF p_code_hash IS NULL OR length(p_code_hash) <> 64 OR v_lic.code_hash <> p_code_hash THEN
+      v_next_attempts := COALESCE(v_lic.failed_attempts, 0) + 1;
+      IF v_next_attempts >= v_max_attempts THEN
+        UPDATE public.licenses
+        SET failed_attempts = v_next_attempts,
+            last_failed_at = NOW(),
+            locked_until = NOW() + make_interval(mins => v_lock_minutes),
+            updated_at = NOW()
+        WHERE id = v_lic.id;
+
+        RETURN QUERY SELECT FALSE, 'ACCESS_LOCKED'::TEXT,
+          'Too many incorrect access code attempts. Access is temporarily locked for 15 minutes.'::TEXT,
+          NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+        RETURN;
+      END IF;
+
+      UPDATE public.licenses
+      SET failed_attempts = v_next_attempts,
+          last_failed_at = NOW(),
+          updated_at = NOW()
+      WHERE id = v_lic.id;
+
+      RETURN QUERY SELECT FALSE, 'INVALID_LICENSE'::TEXT, 'Invalid customer access code or link.'::TEXT,
+        NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+      RETURN;
+    END IF;
+  ELSE
+    v_scope_key := COALESCE(
+      CASE WHEN p_url_token_hash IS NOT NULL THEN 'tok:' || p_url_token_hash ELSE NULL END,
+      CASE WHEN p_license_id IS NOT NULL THEN 'id:' || p_license_id::TEXT ELSE NULL END,
+      'ua:' || COALESCE(NULLIF(p_user_agent_hash, ''), 'global')
+    );
+
+    INSERT INTO public.access_attempt_limits (scope_key, failed_attempts)
+    VALUES (v_scope_key, 0)
+    ON CONFLICT (scope_key) DO NOTHING;
+
+    SELECT * INTO v_scope
+    FROM public.access_attempt_limits a
+    WHERE a.scope_key = v_scope_key
+    FOR UPDATE;
+
+    IF v_scope.locked_until IS NOT NULL AND v_scope.locked_until > NOW() THEN
+      RETURN QUERY SELECT FALSE, 'ACCESS_LOCKED'::TEXT,
+        'Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.'::TEXT,
+        NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+      RETURN;
+    END IF;
+
+    IF v_scope.locked_until IS NOT NULL AND v_scope.locked_until <= NOW() THEN
+      UPDATE public.access_attempt_limits
+      SET failed_attempts = 0, locked_until = NULL, last_failed_at = NULL, updated_at = NOW()
+      WHERE scope_key = v_scope_key;
+      v_scope.failed_attempts := 0;
+      v_scope.locked_until := NULL;
+    END IF;
+
+    IF p_url_token_hash IS NULL AND p_license_id IS NULL AND p_code_hash IS NOT NULL AND length(p_code_hash) = 64 THEN
+      SELECT * INTO v_lic
+      FROM public.licenses l
+      WHERE l.code_hash = p_code_hash
+      FOR UPDATE;
+      v_lic_matched := FOUND;
+    END IF;
+
+    IF NOT v_lic_matched THEN
+      v_next_attempts := COALESCE(v_scope.failed_attempts, 0) + 1;
+      IF v_next_attempts >= v_max_attempts THEN
+        UPDATE public.access_attempt_limits
+        SET failed_attempts = v_next_attempts,
+            last_failed_at = NOW(),
+            locked_until = NOW() + make_interval(mins => v_lock_minutes),
+            updated_at = NOW()
+        WHERE scope_key = v_scope_key;
+
+        RETURN QUERY SELECT FALSE, 'ACCESS_LOCKED'::TEXT,
+          'Too many incorrect access code attempts. Access is temporarily locked for 15 minutes.'::TEXT,
+          NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+        RETURN;
+      END IF;
+
+      UPDATE public.access_attempt_limits
+      SET failed_attempts = v_next_attempts,
+          last_failed_at = NOW(),
+          updated_at = NOW()
+      WHERE scope_key = v_scope_key;
+
+      RETURN QUERY SELECT FALSE, 'INVALID_LICENSE'::TEXT, 'Invalid customer access code or link.'::TEXT,
+        NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+      RETURN;
+    END IF;
+
+    IF v_lic.locked_until IS NOT NULL AND v_lic.locked_until > NOW() THEN
+      RETURN QUERY SELECT FALSE, 'ACCESS_LOCKED'::TEXT,
+        'Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.'::TEXT,
+        NULL::UUID, NULL::TEXT, NULL::TEXT, NULL::TEXT, NULL::TEXT, 0, 0, '[]'::jsonb;
+      RETURN;
+    END IF;
+
+    UPDATE public.access_attempt_limits
+    SET failed_attempts = 0, locked_until = NULL, last_failed_at = NULL, updated_at = NOW()
+    WHERE scope_key = v_scope_key;
   END IF;
 
   IF v_lic.activation_status IN ('disabled', 'revoked') THEN
@@ -593,12 +733,15 @@ BEGIN
     RETURN;
   END IF;
 
-  IF v_lic.activation_status = 'issued' THEN
-    UPDATE public.licenses
-    SET activation_status = 'active', activated_at = NOW(), updated_at = NOW()
-    WHERE id = v_lic.id
-    RETURNING * INTO v_lic;
-  END IF;
+  UPDATE public.licenses
+  SET activation_status = CASE WHEN activation_status = 'issued' THEN 'active' ELSE activation_status END,
+      activated_at = COALESCE(activated_at, NOW()),
+      failed_attempts = 0,
+      last_failed_at = NULL,
+      locked_until = NULL,
+      updated_at = NOW()
+  WHERE id = v_lic.id
+  RETURNING * INTO v_lic;
 
   INSERT INTO public.customer_sessions (
     license_id, session_token_hash, recovery_code_hash, device_label, user_agent_hash
@@ -673,6 +816,7 @@ BEGIN
   FROM public.customer_sessions s
   WHERE s.session_token_hash = p_session_token_hash
     AND s.is_active = TRUE
+    AND s.revoked_at IS NULL
     AND s.expires_at > NOW()
   LIMIT 1;
 

@@ -172,23 +172,23 @@ function createLeafClusterGeometry() {
 }
 
 const PALETTE = Object.freeze({
-  pinkRose: 0xf48fb1,
-  rosePink: 0xe86f9a,
-  redRose: 0xc82841,
-  whiteRose: 0xfaf8f3,
-  purpleRose: 0xb185db,
-  purpleTulip: 0x9b72cf,
-  pinkTulip: 0xf7a8c4,
-  whiteLily: 0xffffff,
-  lavender: 0xa78bfa,
-  yellowDaisy: 0xfde047,
-  goldenCenter: 0xeab308,
-  hydrangeaPink: 0xfbcfe8,
-  hydrangeaLavender: 0xddd6fe,
-  hydrangeaCream: 0xfaf8f3,
-  peachPastel: 0xffccb3,
-  emeraldLeaf: 0x10b981,
-  deepLeaf: 0x0b7a53,
+  pinkRose: 0xf6b8c8,
+  rosePink: 0xee9bb2,
+  redRose: 0xdf7b96,
+  whiteRose: 0xfcf9f2,
+  purpleRose: 0xf3d4cc,
+  purpleTulip: 0xf2b5c4,
+  pinkTulip: 0xf8cad6,
+  whiteLily: 0xfffdf9,
+  lavender: 0xf7d6c4,
+  yellowDaisy: 0xfdf1d6,
+  goldenCenter: 0xd9b54a,
+  hydrangeaPink: 0xfadce4,
+  hydrangeaLavender: 0xf9e2d2,
+  hydrangeaCream: 0xfcf8ef,
+  peachPastel: 0xffcfb8,
+  emeraldLeaf: 0x157f57,
+  deepLeaf: 0x0b573b,
 });
 
 export class FloralDecor {
@@ -234,11 +234,11 @@ export class FloralDecor {
    * Adds a lush multi-species 3D floral bouquet at (cx, cy, cz).
    */
   addBouquet(cx, cy, cz, { radius = 0.36, density = 12, includeBabysBreath = true } = {}) {
-    const roseColors = [PALETTE.pinkRose, PALETTE.rosePink, PALETTE.redRose, PALETTE.whiteRose];
+    const roseColors = [PALETTE.whiteRose, PALETTE.pinkRose, PALETTE.peachPastel, PALETTE.rosePink];
     const hydrangeaColors = [
+      PALETTE.hydrangeaCream,
       PALETTE.hydrangeaPink,
       PALETTE.hydrangeaLavender,
-      PALETTE.hydrangeaCream,
     ];
 
     for (let i = 0; i < density; i += 1) {
@@ -258,15 +258,15 @@ export class FloralDecor {
           "tulips",
           new THREE.Vector3(x, y + 0.04, z),
           rot,
-          s * 1.1,
-          i % 2 === 0 ? PALETTE.purpleTulip : PALETTE.pinkTulip
+          s * 1.08,
+          i % 2 === 0 ? PALETTE.peachPastel : PALETTE.pinkTulip
         );
       } else if (mod === 2) {
-        this.pushFlower("lilies", new THREE.Vector3(x, y + 0.02, z), rot, s * 1.05, PALETTE.whiteLily);
+        this.pushFlower("lilies", new THREE.Vector3(x, y + 0.02, z), rot, s * 1.06, PALETTE.whiteLily);
       } else if (mod === 4) {
-        this.pushFlower("lavenders", new THREE.Vector3(x, y, z), rot, s * 1.1, PALETTE.lavender);
+        this.pushFlower("lavenders", new THREE.Vector3(x, y, z), rot, s * 1.05, PALETTE.lavender);
       } else if (mod === 5) {
-        this.pushFlower("daisies", new THREE.Vector3(x, y + 0.02, z), rot, s * 1.1, PALETTE.yellowDaisy);
+        this.pushFlower("daisies", new THREE.Vector3(x, y + 0.02, z), rot, s * 1.08, PALETTE.yellowDaisy);
       } else {
         this.pushFlower(
           "hydrangeas",
@@ -366,77 +366,129 @@ export class FloralDecor {
     const root = new THREE.Group();
     root.position.set(x, y, z);
 
-    const goldMat = new THREE.MeshStandardMaterial({
-      color: 0xd9b54a,
-      metalness: 0.84,
-      roughness: 0.18,
-    });
-    const crystalMat = new THREE.MeshStandardMaterial({
-      color: 0xf7fcff,
-      emissive: 0xffeacc,
-      emissiveIntensity: 0.35,
-      transparent: true,
-      opacity: 0.84,
-      roughness: 0.08,
-      metalness: 0.22,
-    });
-    const globeMat = new THREE.MeshStandardMaterial({
-      color: 0xfffef7,
-      emissive: 0xffe4b5,
-      emissiveIntensity: 0.88,
-      roughness: 0.16,
-    });
+    if (!this._chandelierAssets) {
+      this._chandelierAssets = {
+        goldMat: new THREE.MeshStandardMaterial({
+          color: 0xd6b058,
+          metalness: 0.86,
+          roughness: 0.16,
+        }),
+        crystalMat: new THREE.MeshStandardMaterial({
+          color: 0xfbfdff,
+          emissive: 0xffeacc,
+          emissiveIntensity: 0.42,
+          transparent: true,
+          opacity: 0.86,
+          roughness: 0.06,
+          metalness: 0.24,
+        }),
+        globeMat: new THREE.MeshStandardMaterial({
+          color: 0xfffef8,
+          emissive: 0xffe2ae,
+          emissiveIntensity: 0.96,
+          roughness: 0.14,
+        }),
+        canopyGeo: new THREE.CylinderGeometry(0.28, 0.42, 0.12, 16),
+        outerRingGeo: new THREE.TorusGeometry(1.08, 0.036, 10, 36),
+        midRingGeo: new THREE.TorusGeometry(0.7, 0.028, 8, 28),
+        lowerRingGeo: new THREE.TorusGeometry(0.36, 0.022, 8, 20),
+        spokeGeo: new THREE.CylinderGeometry(0.014, 0.014, 1.08, 6),
+        centerGlobeGeo: new THREE.SphereGeometry(0.21, 14, 14),
+        centerCrystalGeo: new THREE.OctahedronGeometry(0.11, 0),
+        candleGeo: new THREE.CylinderGeometry(0.022, 0.024, 0.14, 8),
+        smallGlobeGeo: new THREE.SphereGeometry(0.068, 10, 10),
+        dropCrystalGeo: new THREE.OctahedronGeometry(0.056, 0),
+      };
+    }
+    const assets = this._chandelierAssets;
 
-    const chain = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 8.0 - y, 8), goldMat);
+    const canopy = new THREE.Mesh(assets.canopyGeo, assets.goldMat);
+    canopy.position.y = 8.0 - y - 0.06;
+    root.add(canopy);
+
+    const chain = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.02, 8.0 - y, 8), assets.goldMat);
     chain.position.y = (8.0 - y) * 0.5;
     root.add(chain);
 
-    const outerRing = new THREE.Mesh(new THREE.TorusGeometry(0.95, 0.032, 10, 32), goldMat);
+    const outerRing = new THREE.Mesh(assets.outerRingGeo, assets.goldMat);
     outerRing.rotation.x = Math.PI * 0.5;
     root.add(outerRing);
 
-    const innerRing = new THREE.Mesh(new THREE.TorusGeometry(0.48, 0.025, 8, 24), goldMat);
-    innerRing.rotation.x = Math.PI * 0.5;
-    innerRing.position.y = -0.28;
-    root.add(innerRing);
+    const midRing = new THREE.Mesh(assets.midRingGeo, assets.goldMat);
+    midRing.rotation.x = Math.PI * 0.5;
+    midRing.position.y = -0.25;
+    root.add(midRing);
 
-    const centerGlobe = new THREE.Mesh(new THREE.SphereGeometry(0.18, 14, 14), globeMat);
-    centerGlobe.position.y = -0.25;
+    const lowerRing = new THREE.Mesh(assets.lowerRingGeo, assets.goldMat);
+    lowerRing.rotation.x = Math.PI * 0.5;
+    lowerRing.position.y = -0.48;
+    root.add(lowerRing);
+
+    const centerGlobe = new THREE.Mesh(assets.centerGlobeGeo, assets.globeMat);
+    centerGlobe.position.y = -0.24;
     root.add(centerGlobe);
 
-    // Cut crystal teardrop below center globe
-    const centerCrystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.095, 0), crystalMat);
-    centerCrystal.scale.set(0.65, 1.55, 0.65);
-    centerCrystal.position.y = -0.52;
+    // Central faceted crystal finial
+    const centerCrystal = new THREE.Mesh(assets.centerCrystalGeo, assets.crystalMat);
+    centerCrystal.scale.set(0.7, 1.75, 0.7);
+    centerCrystal.position.y = -0.68;
     root.add(centerCrystal);
 
-    for (let i = 0; i < 6; i += 1) {
-      const a = (i / 6) * Math.PI * 2;
-      const bx = Math.cos(a) * 0.95;
-      const bz = Math.sin(a) * 0.95;
-      const smallGlobe = new THREE.Mesh(new THREE.SphereGeometry(0.075, 10, 10), globeMat);
-      smallGlobe.position.set(bx, 0.08, bz);
+    const floralColors = [PALETTE.whiteRose, PALETTE.pinkRose, PALETTE.peachPastel, PALETTE.hydrangeaCream];
+    for (let i = 0; i < 8; i += 1) {
+      const a = (i / 8) * Math.PI * 2;
+      const cosA = Math.cos(a);
+      const sinA = Math.sin(a);
+      const bx = cosA * 1.08;
+      const bz = sinA * 1.08;
+
+      if (i % 2 === 0) {
+        const spoke = new THREE.Mesh(assets.spokeGeo, assets.goldMat);
+        spoke.position.set(cosA * 0.54, 0.04, sinA * 0.54);
+        spoke.rotation.set(0, -a, Math.PI * 0.5);
+        root.add(spoke);
+      }
+
+      const candle = new THREE.Mesh(assets.candleGeo, assets.crystalMat);
+      candle.position.set(bx, 0.08, bz);
+      root.add(candle);
+
+      const smallGlobe = new THREE.Mesh(assets.smallGlobeGeo, assets.globeMat);
+      smallGlobe.position.set(bx, 0.17, bz);
       root.add(smallGlobe);
 
-      const dropCrystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.055, 0), crystalMat);
-      dropCrystal.scale.set(0.6, 1.45, 0.6);
-      dropCrystal.position.set(bx * 0.92, -0.14, bz * 0.92);
+      const dropCrystal = new THREE.Mesh(assets.dropCrystalGeo, assets.crystalMat);
+      dropCrystal.scale.set(0.58, 1.65, 0.58);
+      dropCrystal.position.set(bx * 0.96, -0.14, bz * 0.96);
       root.add(dropCrystal);
 
-      // Hanging floral cluster around the chandelier ring
-      const colors = [PALETTE.pinkRose, PALETTE.whiteRose, PALETTE.lavender, PALETTE.peachPastel];
+      const midCrystal = new THREE.Mesh(assets.dropCrystalGeo, assets.crystalMat);
+      midCrystal.scale.set(0.52, 1.45, 0.52);
+      midCrystal.position.set(cosA * 0.7, -0.39, sinA * 0.7);
+      root.add(midCrystal);
+
+      // Royal white, blush-pink & soft-peach roses draping the chandelier crown
       this.pushFlower(
         "roses",
-        new THREE.Vector3(x + bx, y - 0.05, z + bz),
+        new THREE.Vector3(x + bx * 0.95, y - 0.04, z + bz * 0.95),
         new THREE.Euler(Math.PI, a, 0),
-        1.1,
-        colors[i % colors.length]
+        1.05,
+        floralColors[i % floralColors.length]
       );
+      if (i % 2 === 0) {
+        this.pushFlower(
+          "hydrangeas",
+          new THREE.Vector3(x + cosA * 0.72, y - 0.28, z + sinA * 0.72),
+          new THREE.Euler(Math.PI * 0.9, a, 0),
+          0.95,
+          i % 4 === 0 ? PALETTE.hydrangeaCream : PALETTE.hydrangeaPink
+        );
+      }
       this.pushFlower(
         "leaves",
-        new THREE.Vector3(x + bx * 0.92, y - 0.14, z + bz * 0.92),
+        new THREE.Vector3(x + bx * 0.88, y - 0.12, z + bz * 0.88),
         new THREE.Euler(Math.PI * 0.85, a, 0),
-        1.25,
+        1.18,
         PALETTE.emeraldLeaf
       );
     }
@@ -449,9 +501,9 @@ export class FloralDecor {
    * Adds delicate swaying hanging floral vines from ceiling beams.
    */
   addCeilingFloralGarland(z) {
-    const vineMat = new THREE.MeshStandardMaterial({ color: 0x0b7a53, roughness: 0.55 });
-    const leafMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.45 });
-    const blossomColors = [PALETTE.pinkRose, PALETTE.lavender, PALETTE.whiteRose, PALETTE.peachPastel];
+    const vineMat = new THREE.MeshStandardMaterial({ color: 0x0b573b, roughness: 0.52 });
+    const leafMat = new THREE.MeshStandardMaterial({ color: 0x157f57, roughness: 0.45 });
+    const blossomColors = [PALETTE.whiteRose, PALETTE.pinkRose, PALETTE.peachPastel, PALETTE.hydrangeaCream];
 
     for (let s = -1; s <= 1; s += 2) {
       for (let i = 0; i < 5; i += 1) {
@@ -490,22 +542,49 @@ export class FloralDecor {
   }
 
   buildAllPlacements() {
-    // 1. Decorate all 12 existing pillars (x = ±6.85) with spiral climbing flowers & leaves
+    // 1. Decorate all 12 existing pillars (x = ±6.85) with plinth collar, climbing spiral, and capital wreath
     const pillarZs = [11.5, 3, -5, -13, -21, -29];
     const spiralColors = [
-      PALETTE.pinkRose,
       PALETTE.whiteRose,
-      PALETTE.lavender,
-      PALETTE.yellowDaisy,
+      PALETTE.pinkRose,
+      PALETTE.peachPastel,
+      PALETTE.hydrangeaCream,
       PALETTE.pinkTulip,
     ];
     for (const z of pillarZs) {
       for (const side of [-1, 1]) {
         const px = side * 6.85;
+        // Base plinth & upper capital floral collar rings around every marble column
+        for (let ringIdx = 0; ringIdx < 6; ringIdx += 1) {
+          const ra = (ringIdx / 6) * Math.PI * 2;
+          const rot = new THREE.Euler(0.35, -ra, 0);
+          const bx = px + Math.cos(ra) * 0.36;
+          const bz = z + Math.sin(ra) * 0.36;
+          this.pushFlower(
+            ringIdx % 2 === 0 ? "roses" : "hydrangeas",
+            new THREE.Vector3(bx, 0.56, bz),
+            rot,
+            0.98,
+            spiralColors[ringIdx % spiralColors.length]
+          );
+          this.pushFlower("leaves", new THREE.Vector3(bx, 0.48, bz), rot, 1.18, PALETTE.deepLeaf);
+
+          const ux = px + Math.cos(ra + 0.3) * 0.36;
+          const uz = z + Math.sin(ra + 0.3) * 0.36;
+          this.pushFlower(
+            ringIdx % 3 === 0 ? "hydrangeas" : "roses",
+            new THREE.Vector3(ux, 7.12, uz),
+            rot,
+            0.96,
+            spiralColors[(ringIdx + 1) % spiralColors.length]
+          );
+          this.pushFlower("leaves", new THREE.Vector3(ux, 7.04, uz), rot, 1.14, PALETTE.emeraldLeaf);
+        }
+
         for (let step = 0; step < 12; step += 1) {
           const t = step / 11;
           const angle = t * Math.PI * 3.5;
-          const py = 0.65 + t * 5.2;
+          const py = 0.85 + t * 5.0;
           const fx = px + Math.cos(angle) * 0.31;
           const fz = z + Math.sin(angle) * 0.31;
           const rot = new THREE.Euler(0.45, -angle, 0);
@@ -593,18 +672,18 @@ export class FloralDecor {
       this.addCeilingFloralGarland(z);
     }
 
-    // 5. GRAND PROPOSAL AREA FLOWER PALACE (z = -36.5, arch z = -40.1, backdrop z = -42.2)
+    // 5. GRAND PROPOSAL AREA ROYAL FLOWER PALACE (z = -36.5, concentric arches at z = -40.05 & -40.80, backdrop z = -42.45)
     const sanctuaryZ = -36.5;
 
-    // Dense colourful arch covered in Pink, Red, White & Purple Roses + Hydrangeas + Lilies
     const archColors = [
-      PALETTE.pinkRose,
-      PALETTE.redRose,
       PALETTE.whiteRose,
-      PALETTE.purpleRose,
-      PALETTE.rosePink,
+      PALETTE.pinkRose,
       PALETTE.peachPastel,
+      PALETTE.hydrangeaCream,
+      PALETTE.rosePink,
+      PALETTE.hydrangeaPink,
     ];
+    // Inner & outer concentric royal floral arches matching MemoryHall dual arch architecture
     for (let i = 0; i <= 36; i += 1) {
       const angle = (i / 36) * Math.PI;
       const ax = Math.cos(angle) * 3.22;
@@ -612,12 +691,12 @@ export class FloralDecor {
       const az = sanctuaryZ - 3.55;
       const rot = new THREE.Euler(0.35, 0, angle - Math.PI * 0.5);
 
-      this.pushFlower("roses", new THREE.Vector3(ax, ay, az + 0.12), rot, 1.35, archColors[i % archColors.length]);
+      this.pushFlower("roses", new THREE.Vector3(ax, ay, az + 0.14), rot, 1.32, archColors[i % archColors.length]);
       this.pushFlower(
         "roses",
-        new THREE.Vector3(ax * 0.96, ay - 0.08, az - 0.1),
+        new THREE.Vector3(ax * 0.96, ay - 0.08, az - 0.12),
         rot,
-        1.15,
+        1.14,
         archColors[(i + 2) % archColors.length]
       );
       if (i % 2 === 0) {
@@ -625,45 +704,68 @@ export class FloralDecor {
           "hydrangeas",
           new THREE.Vector3(ax * 1.03, ay + 0.08, az),
           rot,
-          1.2,
-          i % 4 === 0 ? PALETTE.hydrangeaPink : PALETTE.hydrangeaLavender
+          1.18,
+          i % 4 === 0 ? PALETTE.hydrangeaCream : PALETTE.hydrangeaPink
         );
       }
       if (i % 3 === 0) {
-        this.pushFlower("lilies", new THREE.Vector3(ax, ay, az + 0.22), rot, 1.15, PALETTE.whiteLily);
-        this.pushFlower("babysBreath", new THREE.Vector3(ax * 0.94, ay + 0.1, az + 0.16), rot, 1.2, PALETTE.whiteRose);
+        this.pushFlower("lilies", new THREE.Vector3(ax, ay, az + 0.22), rot, 1.12, PALETTE.whiteLily);
+        this.pushFlower("babysBreath", new THREE.Vector3(ax * 0.94, ay + 0.1, az + 0.16), rot, 1.15, PALETTE.whiteRose);
       }
-      this.pushFlower("leaves", new THREE.Vector3(ax, ay, az), rot, 1.45, PALETTE.emeraldLeaf);
-    }
+      this.pushFlower("leaves", new THREE.Vector3(ax, ay, az), rot, 1.42, PALETTE.emeraldLeaf);
 
-    // Flower-covered backdrop wall behind the proposal arch (z = -42.4)
-    for (let bx = -5.6; bx <= 5.6; bx += 0.95) {
-      for (let by = 0.8; by <= 4.4; by += 0.9) {
-        const rot = new THREE.Euler(Math.PI * 0.45, 0, (bx + by) * 0.4);
+      // Outer second royal floral arch layer (r = 3.88, z = -40.80)
+      if (i % 2 === 0) {
+        const ox = Math.cos(angle) * 3.88;
+        const oy = 2.35 + Math.sin(angle) * 3.88;
+        const oz = sanctuaryZ - 4.3;
         this.pushFlower(
           "roses",
-          new THREE.Vector3(bx + (Math.random() - 0.5) * 0.25, by, -42.65),
+          new THREE.Vector3(ox, oy, oz + 0.12),
           rot,
-          1.25,
+          1.26,
+          archColors[(i + 1) % archColors.length]
+        );
+        this.pushFlower(
+          "hydrangeas",
+          new THREE.Vector3(ox * 1.02, oy + 0.06, oz),
+          rot,
+          1.16,
+          PALETTE.peachPastel
+        );
+        this.pushFlower("leaves", new THREE.Vector3(ox, oy, oz), rot, 1.38, PALETTE.deepLeaf);
+      }
+    }
+
+    // Framed velvet pavilion floral columns & arched crest swags (z = -42.45)
+    for (const bx of [-4.75, -2.95, 2.95, 4.75]) {
+      for (let by = 0.7; by <= 4.3; by += 0.65) {
+        const rot = new THREE.Euler(Math.PI * 0.44, 0, bx * 0.15 + by * 0.35);
+        this.pushFlower(
+          "roses",
+          new THREE.Vector3(bx + (Math.random() - 0.5) * 0.18, by, -42.48),
+          rot,
+          1.18,
           archColors[Math.abs(Math.round(bx + by)) % archColors.length]
         );
-        if (Math.round(bx + by) % 2 === 0) {
+        if (Math.round(by * 2) % 2 === 0) {
           this.pushFlower(
             "hydrangeas",
-            new THREE.Vector3(bx + 0.25, by + 0.2, -42.7),
+            new THREE.Vector3(bx, by + 0.18, -42.54),
             rot,
-            1.15,
-            PALETTE.hydrangeaPink
+            1.12,
+            PALETTE.hydrangeaCream
           );
         }
-        this.pushFlower(
-          "leaves",
-          new THREE.Vector3(bx, by, -42.82),
-          rot,
-          1.55,
-          PALETTE.deepLeaf
-        );
+        this.pushFlower("leaves", new THREE.Vector3(bx, by, -42.62), rot, 1.42, PALETTE.deepLeaf);
       }
+    }
+    for (let cx = -3.4; cx <= 3.4; cx += 0.48) {
+      const cy = 5.15 - (cx * cx) * 0.055;
+      const rot = new THREE.Euler(Math.PI * 0.45, 0, cx * 0.25);
+      this.pushFlower("roses", new THREE.Vector3(cx, cy, -42.45), rot, 1.24, archColors[Math.abs(Math.round(cx * 2)) % archColors.length]);
+      this.pushFlower("hydrangeas", new THREE.Vector3(cx, cy - 0.14, -42.52), rot, 1.12, PALETTE.hydrangeaPink);
+      this.pushFlower("leaves", new THREE.Vector3(cx, cy, -42.6), rot, 1.4, PALETTE.emeraldLeaf);
     }
 
     // Lush floral arrangements ringing the outer edge of the circular Proposal Dais (r = 4.65m, center open!)

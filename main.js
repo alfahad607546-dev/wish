@@ -1,7 +1,13 @@
 import { createLoveEngine } from "./loveEngine.js";
 import { createParticleSystem } from "./particles.js";
 import { getSharedAmbientAudio } from "./AmbientAudio.js";
-import { extractPublicSiteSlug, fetchPublicCustomerSite, fetchTemporaryReviewSite, isReviewMode } from "./publicSiteLoader.js";
+import {
+  applyCustomerToEntryDocument,
+  extractPublicSiteSlug,
+  fetchPublicCustomerSite,
+  fetchTemporaryReviewSite,
+  isReviewMode,
+} from "./publicSiteLoader.js";
 import { clearEntryGateAccess, grantEntryGateAccess } from "./entryGate.js";
 
 const RING_RADIUS = 134;
@@ -43,26 +49,25 @@ export function initLoveEntry() {
   const reviewMode = typeof window !== "undefined" ? isReviewMode(window.location) : false;
   const publicSlug = !reviewMode && typeof window !== "undefined" ? extractPublicSiteSlug(window.location) : null;
 
-  const applyEntryTrack = (data) => {
+  const applyEntryCustomization = (data) => {
+    if (!data) return;
+    applyCustomerToEntryDocument(document, data);
     if (data?.music?.url && bgAudio) {
-      bgAudio.customTrackUrl = data.music.url;
-      if (bgAudio.audioEl) {
-        bgAudio.audioEl.src = data.music.url;
-        if (!bgAudio.userPaused && bgAudio.isPlaying) {
-          bgAudio.audioEl.play().catch(() => {});
-        }
-      }
+      bgAudio.setCustomTrackUrl?.(data.music.url);
     }
   };
 
   if (reviewMode) {
-    enterBtn?.setAttribute?.("href", "/review/world.html");
-    fetchTemporaryReviewSite().then(applyEntryTrack);
+    const reviewUrl = new URL("/review/world.html", window.location.origin);
+    const scope = new URLSearchParams(window.location.search || "").get("scope");
+    if (scope) reviewUrl.searchParams.set("scope", scope);
+    enterBtn?.setAttribute?.("href", `${reviewUrl.pathname}${reviewUrl.search}`);
+    fetchTemporaryReviewSite().then(applyEntryCustomization);
   } else if (publicSlug) {
     const useWebsitePath = String(window.location?.pathname || "").startsWith("/website/");
     const prefix = useWebsitePath ? "/website" : "/site";
     enterBtn?.setAttribute?.("href", `${prefix}/${encodeURIComponent(publicSlug)}/world.html`);
-    fetchPublicCustomerSite(publicSlug).then(applyEntryTrack);
+    fetchPublicCustomerSite(publicSlug).then(applyEntryCustomization);
   }
 
   function onEnterWorldClick(event) {

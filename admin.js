@@ -157,16 +157,43 @@ class AdminConsoleController {
       try {
         const clientRequestId =
           typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
-        const res = await this.adminFetch("/api/admin/licenses", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            customerName,
-            maxGenerations,
-            clientRequestId,
-          }),
-        });
-        const raw = await res.text();
+        let res;
+        let raw;
+        try {
+          res = await this.adminFetch("/api/admin/licenses", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              customerName,
+              maxGenerations,
+              clientRequestId,
+            }),
+          });
+          raw = await res.text();
+        } catch (netErr) {
+          const origin = typeof window !== "undefined" ? window.location?.origin || "" : "";
+          let diagnostic = `Network or server error: ${netErr?.message || "Could not reach backend."}`;
+          if (typeof navigator !== "undefined" && navigator.onLine === false) {
+            diagnostic = "Network offline: Your browser appears offline. Reconnect and retry.";
+          } else if (typeof fetch === "function") {
+            const reachable = await fetch("/api/admin/licenses?action=config", {
+              credentials: "same-origin",
+              cache: "no-store",
+            })
+              .then((r) => r.ok)
+              .catch(() => false);
+            if (!reachable) {
+              diagnostic = `Network or server error: Unable to reach backend API${origin ? ` at ${origin}` : ""} (/api/admin/licenses). Ensure the server is running and accessible.`;
+            } else {
+              diagnostic = `Network or server error: Server at ${origin || "this origin"} is reachable, but POST /api/admin/licenses was interrupted or timed out (${netErr?.message || "Failed to fetch"}). Check server logs and Supabase connectivity.`;
+            }
+          }
+          console.error("[admin:create-license]", netErr?.name || "Error", netErr?.message || netErr);
+          this.createError.textContent = diagnostic;
+          this.createError.hidden = false;
+          return;
+        }
+
         let json = null;
         try {
           json = raw ? JSON.parse(raw) : null;
@@ -180,8 +207,10 @@ class AdminConsoleController {
           return;
         }
         if (!res.ok || !json?.ok || !json.license?.customerUrl || !json.license?.accessCode) {
+          const textPreview = !json && raw ? ` — ${raw.replace(/<[^>]+>/g, " ").trim().slice(0, 140)}` : "";
           this.createError.textContent =
-            (json?.errors || []).join(" ") || `Failed to generate license (HTTP ${res.status}).`;
+            (json?.errors || []).join(" ") ||
+            `Failed to generate license (HTTP ${res.status}${textPreview}).`;
           this.createError.hidden = false;
           return;
         }
@@ -193,7 +222,8 @@ class AdminConsoleController {
         this.customerNameInput.value = "";
         await this.refreshLicenses().catch(() => {});
       } catch (err) {
-        this.createError.textContent = `Network or server error: ${err?.message || "Could not reach backend."}`;
+        console.error("[admin:create-license-ui]", err);
+        this.createError.textContent = `Unexpected dashboard error: ${err?.message || "Unable to update UI."}`;
         this.createError.hidden = false;
       } finally {
         this.isCreating = false;

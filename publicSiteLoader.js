@@ -6,13 +6,35 @@
  * (no secret edit links or tokens) and injects it into the existing UI & 3D scene.
  */
 import { MEMORY_ZONES } from "./worldConfig.js";
-import { deriveGlobalCardTheme, normalizeProposalConfig } from "./mediaValidation.js";
+import { deriveGlobalCardTheme, normalizeProposalConfig, normalizeRecipientGender } from "./mediaValidation.js";
 
 const FLOWER_SLOTS = ["white", "pink", "yellow", "pink-cream", "white-gold"];
 
 export const TEMP_REVIEW_CHANNEL = "olw-temp-review";
 export const TEMP_REVIEW_TEXT_KEY = "olw_temp_review_draft_v1";
 const activeReviewObjectUrls = new Set();
+
+export function getScopedReviewStorageKey(scopeId = "") {
+  const clean = String(scopeId || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
+  return clean ? `${TEMP_REVIEW_TEXT_KEY}:${clean.slice(0, 64)}` : TEMP_REVIEW_TEXT_KEY;
+}
+
+export function getReviewScopeFromLocation(loc = typeof window !== "undefined" ? window.location : null) {
+  if (!loc) return "";
+  try {
+    const qScope = new URLSearchParams(loc.search || "").get("scope");
+    if (qScope) {
+      return String(qScope).trim().replace(/[^a-zA-Z0-9_-]/g, "");
+    }
+    const custMatch = /^\/customer\/([a-zA-Z0-9_-]{8,120})(?:\/|$)/.exec(loc.pathname || "");
+    if (custMatch) {
+      return String(custMatch[1]).trim().replace(/[^a-zA-Z0-9_-]/g, "");
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
 
 export function isReviewMode(loc = typeof window !== "undefined" ? window.location : null) {
   if (!loc) return false;
@@ -89,6 +111,7 @@ export function buildReviewCustomizationFromDraft(packet = {}) {
 }
 
 export async function fetchTemporaryReviewSite({ timeoutMs = 450 } = {}) {
+  const expectedScope = getReviewScopeFromLocation();
   // 1. Live in-memory channel from open Customer Studio tab (includes File/Blob media via URL.createObjectURL)
   const fromBridge = await new Promise((resolve) => {
     let settled = false;
@@ -98,23 +121,33 @@ export async function fetchTemporaryReviewSite({ timeoutMs = 450 } = {}) {
       resolve(val);
     };
 
-    const timer =
-      typeof window !== "undefined" ? window.setTimeout(() => finish(null), timeoutMs) : 0;
-
+    const schedule = typeof window !== "undefined" && typeof window.setTimeout === "function" ? window.setTimeout : setTimeout;
+    const cancel = typeof window !== "undefined" && typeof window.clearTimeout === "function" ? window.clearTimeout : clearTimeout;
     let ch = null;
+    const timer = schedule(() => {
+      try {
+        ch?.close();
+      } catch {}
+      finish(null);
+    }, timeoutMs);
+
     try {
       if (typeof BroadcastChannel !== "undefined") {
         ch = new BroadcastChannel(TEMP_REVIEW_CHANNEL);
         ch.addEventListener("message", (ev) => {
-          if (ev.data?.type === "TEMP_DRAFT_PAYLOAD" && ev.data.packet) {
-            if (timer) window.clearTimeout(timer);
+          if (
+            ev.data?.type === "TEMP_DRAFT_PAYLOAD" &&
+            ev.data.packet &&
+            (!expectedScope || !ev.data.scopeId || ev.data.scopeId === expectedScope)
+          ) {
+            cancel(timer);
             try {
               ch.close();
             } catch {}
             finish(buildReviewCustomizationFromDraft(ev.data.packet));
           }
         });
-        ch.postMessage({ type: "REQUEST_TEMP_DRAFT" });
+        ch.postMessage({ type: "REQUEST_TEMP_DRAFT", scopeId: expectedScope || null });
       }
     } catch {
       // Fall back to opener/sessionStorage text if BroadcastChannel unavailable
@@ -124,16 +157,20 @@ export async function fetchTemporaryReviewSite({ timeoutMs = 450 } = {}) {
       if (typeof window !== "undefined" && window.opener && !window.opener.closed) {
         window.addEventListener("message", function onOpenerReply(ev) {
           if (ev.origin !== window.location.origin) return;
-          if (ev.data?.type === "TEMP_DRAFT_PAYLOAD" && ev.data.packet) {
+          if (
+            ev.data?.type === "TEMP_DRAFT_PAYLOAD" &&
+            ev.data.packet &&
+            (!expectedScope || !ev.data.scopeId || ev.data.scopeId === expectedScope)
+          ) {
             window.removeEventListener("message", onOpenerReply);
-            if (timer) window.clearTimeout(timer);
+            cancel(timer);
             try {
               ch?.close();
             } catch {}
             finish(buildReviewCustomizationFromDraft(ev.data.packet));
           }
         });
-        window.opener.postMessage({ type: "REQUEST_TEMP_DRAFT" }, window.location.origin);
+        window.opener.postMessage({ type: "REQUEST_TEMP_DRAFT", scopeId: expectedScope || null }, window.location.origin);
       }
     } catch {
       // Ignore cross-window access restrictions
@@ -142,9 +179,10 @@ export async function fetchTemporaryReviewSite({ timeoutMs = 450 } = {}) {
 
   if (fromBridge) return fromBridge;
 
-  // 2. Same-browser ephemeral sessionStorage fallback for text customization when Studio tab was replaced
+  // 2. Same-browser ephemeral sessionStorage fallback for text customization scoped per customer session
   try {
-    const raw = typeof sessionStorage !== "undefined" ? sessionStorage.getItem(TEMP_REVIEW_TEXT_KEY) : null;
+    const scopedKey = expectedScope ? getScopedReviewStorageKey(expectedScope) : TEMP_REVIEW_TEXT_KEY;
+    const raw = typeof sessionStorage !== "undefined" ? sessionStorage.getItem(scopedKey) : null;
     if (raw) {
       return buildReviewCustomizationFromDraft({ draftConfig: JSON.parse(raw) });
     }
@@ -156,9 +194,14 @@ export async function fetchTemporaryReviewSite({ timeoutMs = 450 } = {}) {
 
 export function subscribeTemporaryReviewUpdates(onUpdate) {
   if (typeof BroadcastChannel === "undefined" || typeof onUpdate !== "function") return () => {};
+  const expectedScope = getReviewScopeFromLocation();
   const ch = new BroadcastChannel(TEMP_REVIEW_CHANNEL);
   const handler = (ev) => {
-    if (ev.data?.type === "TEMP_DRAFT_PAYLOAD" && ev.data.packet) {
+    if (
+      ev.data?.type === "TEMP_DRAFT_PAYLOAD" &&
+      ev.data.packet &&
+      (!expectedScope || !ev.data.scopeId || ev.data.scopeId === expectedScope)
+    ) {
       onUpdate(buildReviewCustomizationFromDraft(ev.data.packet));
     }
   };
@@ -192,11 +235,18 @@ export function extractPublicSiteSlug(loc = typeof window !== "undefined" ? wind
 export async function fetchPublicCustomerSite(slug) {
   if (!slug) return null;
   try {
+    const signal =
+      typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(8000)
+        : undefined;
     const res = await fetch(`/api/public/sites/${encodeURIComponent(slug)}`, {
       cache: "no-store",
+      ...(signal ? { signal } : {}),
     });
     if (!res.ok) return null;
-    return await res.json();
+    const data = await res.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    return data;
   } catch {
     return null;
   }
@@ -270,24 +320,60 @@ function setCardMessageParagraphs(containerEl, messageText, doc = null, secondar
 
 export function applyGlobalCardTheme(doc, cardTheme) {
   if (!doc || !cardTheme?.primaryColor) return null;
-  const grid = typeof doc.querySelector === "function" ? doc.querySelector(".letters-grid") : null;
-  if (!grid?.style) return null;
-
   const tokens = deriveGlobalCardTheme(cardTheme.primaryColor);
-  grid.classList?.add("has-custom-card-theme");
-  grid.style.setProperty("--ct-cover-bg", tokens.coverBg);
-  grid.style.setProperty("--ct-cover-text", tokens.coverText);
-  grid.style.setProperty("--ct-cover-muted", tokens.coverMuted);
-  grid.style.setProperty("--ct-back-bg", tokens.backBg);
-  grid.style.setProperty("--ct-back-heading", tokens.backHeading);
-  grid.style.setProperty("--ct-back-text", tokens.backText);
-  grid.style.setProperty("--ct-back-sig", tokens.backSig);
-  grid.style.setProperty("--ct-accent", tokens.accent);
-  grid.style.setProperty("--ct-accent-soft", tokens.accentSoft);
-  grid.style.setProperty("--ct-btn-bg", tokens.btnBg);
-  grid.style.setProperty("--ct-btn-text", tokens.btnText);
-  grid.style.setProperty("--ct-shadow", tokens.shadow);
+  const grid = typeof doc.querySelector === "function" ? doc.querySelector(".letters-grid") : null;
+  const targets = [doc.documentElement, grid].filter((el) => Boolean(el?.style?.setProperty));
+
+  if (targets.length === 0) return null;
+  doc.body?.classList?.add?.("has-customer-theme");
+  grid?.classList?.add?.("has-custom-card-theme");
+
+  for (const el of targets) {
+    el.style.setProperty("--ct-primary", tokens.primaryColor);
+    el.style.setProperty("--ct-cover-bg", tokens.coverBg);
+    el.style.setProperty("--ct-cover-text", tokens.coverText);
+    el.style.setProperty("--ct-cover-muted", tokens.coverMuted);
+    el.style.setProperty("--ct-back-bg", tokens.backBg);
+    el.style.setProperty("--ct-back-heading", tokens.backHeading);
+    el.style.setProperty("--ct-back-text", tokens.backText);
+    el.style.setProperty("--ct-back-sig", tokens.backSig);
+    el.style.setProperty("--ct-accent", tokens.accent);
+    el.style.setProperty("--ct-accent-soft", tokens.accentSoft);
+    el.style.setProperty("--ct-btn-bg", tokens.btnBg);
+    el.style.setProperty("--ct-btn-text", tokens.btnText);
+    el.style.setProperty("--ct-shadow", tokens.shadow);
+  }
   return tokens;
+}
+
+export function applyCustomerToEntryDocument(doc, publicData) {
+  if (!doc || !publicData) return {};
+  const personName = String(publicData.personName || "").trim();
+  if (personName) {
+    doc.title = `Happy Birthday ${personName} — A Little Love Is Waiting`;
+    const eyebrow = typeof doc.querySelector === "function" ? doc.querySelector(".stage-header .eyebrow") : null;
+    if (eyebrow) {
+      eyebrow.textContent = `A Private Birthday Experience For ${personName}`;
+    }
+  }
+  if (publicData.cardTheme?.primaryColor) {
+    const tokens = deriveGlobalCardTheme(publicData.cardTheme.primaryColor);
+    const metaTheme = typeof doc.querySelector === "function" ? doc.querySelector('meta[name="theme-color"]') : null;
+    metaTheme?.setAttribute?.("content", tokens.primaryColor);
+    if (doc.documentElement?.style?.setProperty) {
+      doc.documentElement.style.setProperty("--ct-primary", tokens.primaryColor);
+      doc.documentElement.style.setProperty("--ct-accent", tokens.accent);
+      doc.documentElement.style.setProperty("--ct-btn-bg", tokens.btnBg);
+      doc.documentElement.style.setProperty("--ct-btn-text", tokens.btnText);
+    }
+  }
+  return {
+    personName,
+    recipientGender: normalizeRecipientGender(
+      publicData?.recipientGender ?? publicData?.personalDetails?.recipientGender,
+      "female"
+    ),
+  };
 }
 
 export function buildCustomizedZones(publicData) {
@@ -320,7 +406,10 @@ export function applyCustomerToWorldDocument(doc, publicData) {
   const personName = String(publicData.personName || "").trim();
   const partnerName = String(publicData.partnerName || "").trim();
 
-  // 1. Butterfly birthday showcase heading & greeting
+  // 1. Butterfly birthday showcase heading, greeting & page metadata
+  if (personName) {
+    doc.title = `Happy Birthday ${personName} — Our Little World`;
+  }
   const headingEl = doc.getElementById("birthday-name");
   if (headingEl && personUpper) {
     renderCustomizedHeadingLetters(headingEl, personUpper, doc);
@@ -362,7 +451,11 @@ export function applyCustomerToWorldDocument(doc, publicData) {
   }
 
   if (publicData.cardTheme) {
-    applyGlobalCardTheme(doc, publicData.cardTheme);
+    const appliedTokens = applyGlobalCardTheme(doc, publicData.cardTheme);
+    if (appliedTokens?.primaryColor) {
+      const metaTheme = typeof doc.querySelector === "function" ? doc.querySelector('meta[name="theme-color"]') : null;
+      metaTheme?.setAttribute?.("content", appliedTokens.primaryColor);
+    }
   }
 
   // 3. Preserve Stage 01 & Replay links scoped cleanly to review mode or this customer's public URL
@@ -434,5 +527,9 @@ export function applyCustomerToWorldDocument(doc, publicData) {
     customZones: buildCustomizedZones(publicData),
     portraitUrl: publicData.portrait?.url || null,
     customTrackUrl: publicData.music?.url || null,
+    recipientGender: normalizeRecipientGender(
+      publicData?.recipientGender ?? publicData?.personalDetails?.recipientGender,
+      "female"
+    ),
   };
 }

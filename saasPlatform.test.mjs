@@ -1212,18 +1212,19 @@ test("Regression: saas_commit_generation and saas_abort_generation avoid PL/pgSQ
   assert.equal(committedSites.length, 1);
 });
 
-test("Studio editor prevents accidental auto-generation via Enter key, form submit, or rapid duplicate clicks", async () => {
+test("Studio editor prevents accidental auto-generation via Enter key, Space, form submit, or rapid duplicate clicks", async () => {
   const studioHtml = await fs.readFile(path.join(__dirname, "studio.html"), "utf8");
   const studioJs = await fs.readFile(path.join(__dirname, "studio.js"), "utf8");
 
   // 1. Primary generate button inside customization-form must NOT be type="submit" (prevents HTML5 implicit Enter submit)
   assert.match(studioHtml, /<button\s+type="button"\s+id="create-website-btn"/);
   assert.doesNotMatch(studioHtml, /<button\s+type="submit"\s+id="create-website-btn"/);
+  assert.match(studioHtml, /<form[^>]*id="customization-form"[^>]*onsubmit="return false;"/);
 
-  // 2. StudioController must require explicitButtonClick === true, suppress implicit submit & input Enter key, and debounce double-clicks
+  // 2. StudioController must require explicitButtonClick === true, suppress implicit submit, Enter, & Space on Generate button
   assert.match(studioJs, /this\.formEl\.addEventListener\("submit",\s*\(e\)\s*=>\s*\{[\s\S]*?e\.preventDefault\(\)/);
-  assert.match(studioJs, /e\.key\s*===\s*"Enter"\s*&&\s*e\.target\?\.tagName\s*===\s*"INPUT"/);
-  assert.match(studioJs, /this\.submitBtn\?\.addEventListener\("click",\s*\(e\)\s*=>\s*this\.handleSubmit\(e,\s*\{\s*explicitButtonClick:\s*true\s*\}\)\)/);
+  assert.match(studioJs, /e\.key\s*===\s*"Enter"\s*&&\s*e\.target\?\.tagName\s*!==\s*"TEXTAREA"/);
+  assert.match(studioJs, /this\.handleSubmit\(e,\s*\{\s*explicitButtonClick:\s*true\s*\}\)/);
   assert.match(studioJs, /async handleSubmit\(e,\s*\{\s*explicitButtonClick\s*=\s*false\s*\}\s*=\s*\{\}\)\s*\{[\s\S]*?if\s*\(explicitButtonClick\s*!==\s*true\)\s*return;/);
   assert.match(studioJs, /now\s*-\s*this\.lastSubmitAttemptAt\s*<\s*1200/);
 
@@ -1233,4 +1234,1979 @@ test("Studio editor prevents accidental auto-generation via Enter key, form subm
     studioJs.indexOf("async initModeFromUrl(")
   );
   assert.doesNotMatch(liveReviewRegion, /websites\/generate|fetch\(/);
+
+  // 4. Runtime StudioController test with mocked DOM & fetch (0 real credits consumed)
+  const makeMockEl = (tagName = "div", value = "") => {
+    const listeners = new Map();
+    const classes = new Set();
+    return {
+      tagName: tagName.toUpperCase(),
+      value,
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      checked: false,
+      href: "",
+      files: [],
+      dataset: {},
+      style: { setProperty() {}, overflow: "" },
+      classList: {
+        add: (...c) => c.forEach((k) => classes.add(k)),
+        remove: (...c) => c.forEach((k) => classes.delete(k)),
+        toggle: (k, f) => (f ? classes.add(k) : classes.delete(k)),
+        contains: (k) => classes.has(k),
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, eventObj = {}) {
+        const ev = {
+          preventDefaultCalled: false,
+          stopPropagationCalled: false,
+          preventDefault() { this.preventDefaultCalled = true; },
+          stopPropagation() { this.stopPropagationCalled = true; },
+          currentTarget: this,
+          target: this,
+          ...eventObj,
+        };
+        for (const fn of listeners.get(type) || []) fn(ev);
+        return ev;
+      },
+      closest: () => null,
+      getAttribute: () => null,
+      removeAttribute: () => {},
+      appendChild: () => {},
+      blur: () => {},
+      focus: () => {},
+      select: () => {},
+    };
+  };
+
+  const elements = new Map();
+  const getOrCreate = (id, tag = "div", val = "") => {
+    if (!elements.has(id)) elements.set(id, makeMockEl(tag, val));
+    return elements.get(id);
+  };
+  // Pre-seed required form inputs & buttons cleanly
+  getOrCreate("person-name-input", "INPUT", "Ananya");
+  getOrCreate("partner-name-input", "INPUT", "Rohan");
+  getOrCreate("card1-heading-input", "INPUT", "Happy Birthday!");
+  getOrCreate("card1-message-input", "TEXTAREA", "Wishing you all happiness.");
+  getOrCreate("card1-secondary-input", "TEXTAREA", "With care");
+  getOrCreate("card1-signature-input", "INPUT", "Rohan");
+  getOrCreate("card2-heading-input", "INPUT", "All About You");
+  getOrCreate("card2-message-input", "TEXTAREA", "You shine brightly.");
+  getOrCreate("card2-secondary-input", "TEXTAREA", "Forever");
+  getOrCreate("card2-signature-input", "INPUT", "Yours");
+  getOrCreate("proposal-question-input", "INPUT", "Will You Be Mine Forever?");
+  getOrCreate("proposal-description-input", "TEXTAREA", "A lifetime together.");
+  getOrCreate("proposal-yes-input", "INPUT", "YES");
+  getOrCreate("proposal-no-input", "INPUT", "NO");
+  getOrCreate("celebration-heading-input", "INPUT", "You Said YES!");
+  getOrCreate("celebration-message-input", "TEXTAREA", "Cheers!");
+  getOrCreate("card-theme-hex", "INPUT", "#064E3B");
+  getOrCreate("card-theme-picker", "INPUT", "#064e3b");
+  getOrCreate("create-website-btn", "BUTTON", "");
+  getOrCreate("customization-form", "FORM", "");
+
+  const apiCalls = [];
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origFetch = globalThis.fetch;
+
+  globalThis.document = {
+    body: { style: {} },
+    getElementById: (id) => getOrCreate(id),
+    querySelectorAll: () => [],
+    createElement: (t) => makeMockEl(t),
+  };
+  globalThis.window = {
+    location: { pathname: "/customer/tok12345678/studio", search: "", origin: "https://example.test", replace() {} },
+    innerWidth: 1280,
+    addEventListener: () => {},
+    open: () => null,
+    setTimeout,
+  };
+  globalThis.fetch = async (url) => {
+    apiCalls.push(String(url));
+    if (String(url).includes("/api/license/session")) {
+      return new Response(JSON.stringify({
+        authenticated: true,
+        license: { id: "lic-1", codePrefix: "BDAY-****", activationStatus: "active", maxGenerations: 3, generationsUsed: 0, generationsRemaining: 3 },
+        websites: [],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (String(url).includes("/api/websites/generate")) {
+      return new Response(JSON.stringify({
+        ok: true,
+        publicUrl: "/website/ananya-test",
+        generationNumber: 1,
+        maxGenerations: 3,
+        generationsUsed: 1,
+        generationsRemaining: 2,
+        websites: [],
+      }), { status: 201, headers: { "content-type": "application/json" } });
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  let ctrl = null;
+  try {
+    const { StudioController } = await import("./studio.js");
+    ctrl = new StudioController();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const genCalls = () => apiCalls.filter((u) => u.includes("/api/websites/generate")).length;
+    assert.equal(genCalls(), 0, "Page initialization must never trigger website generation");
+
+    // Typing, focus, blur, Enter in inputs, form submit, Live Review, Space/Enter on Generate button -> ALL 0 gen calls
+    getOrCreate("person-name-input").value = "Ananya Updated";
+    getOrCreate("person-name-input").dispatch("input");
+    getOrCreate("card1-message-input").dispatch("input");
+    getOrCreate("card-theme-hex").dispatch("blur");
+    const enterInputEv = getOrCreate("customization-form").dispatch("keydown", { key: "Enter", target: getOrCreate("person-name-input") });
+    assert.equal(enterInputEv.preventDefaultCalled, true);
+
+    const submitEv = getOrCreate("customization-form").dispatch("submit");
+    assert.equal(submitEv.preventDefaultCalled, true);
+
+    getOrCreate("open-live-review-btn").dispatch("click");
+    await ctrl.handleSubmit({ preventDefault() {} }); // direct call without explicitButtonClick
+
+    // Programmatic/untrusted script click must NEVER trigger generation
+    const btn = getOrCreate("create-website-btn");
+    btn.dispatch("click", { isTrusted: false, detail: 1 });
+    assert.equal(genCalls(), 0, "Untrusted/synthetic click must NEVER trigger generation");
+
+    // Keyboard Enter or Space while focused on GENERATE WEBSITE button must NOT trigger generation
+    const keyEnterBtn = btn.dispatch("keydown", { key: "Enter" });
+    assert.equal(keyEnterBtn.preventDefaultCalled, true);
+    btn.dispatch("click", { isTrusted: true, detail: 0 });
+    const keySpaceBtn = btn.dispatch("keydown", { key: " ", code: "Space" });
+    assert.equal(keySpaceBtn.preventDefaultCalled, true);
+    btn.dispatch("click", { isTrusted: true, detail: 0 });
+
+    assert.equal(genCalls(), 0, "Editing, Enter, Space, Live Review, and form submit must NEVER call /api/websites/generate");
+
+    // Wait past 500ms blocked-key window, then perform genuine physical pointer/touch click -> generates ONCE, second click debounced
+    await new Promise((r) => setTimeout(r, 520));
+    btn.dispatch("pointerdown");
+    btn.dispatch("click", { isTrusted: true, detail: 1 });
+    btn.dispatch("pointerdown");
+    btn.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(genCalls(), 1, "Only explicit physical button click generates (and duplicate click is ignored)");
+  } finally {
+    ctrl?.reviewChannel?.close?.();
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Continuous Studio editing across 3 generations, newest-first website history, zero-credit editor access, and customer isolation", async () => {
+  const { saasService: saas, handler } = createSaasHarness();
+
+  // Issue two isolated customer licenses (Customer A has 3 credits, Customer B has 3 credits)
+  const licARes = await saas.adminCreateLicense({
+    customerName: "Ananya",
+    maxGenerations: 3,
+    baseUrl: "https://wish-rouge-tau.vercel.app",
+  });
+  const licBRes = await saas.adminCreateLicense({
+    customerName: "Kavya",
+    maxGenerations: 3,
+    baseUrl: "https://wish-rouge-tau.vercel.app",
+  });
+  const tokenA = decodeURIComponent(licARes.license.customerPath.split("/").pop());
+  const tokenB = decodeURIComponent(licBRes.license.customerPath.split("/").pop());
+
+  const actA = await callHttp(handler, "POST", "/api/license/activate", {
+    licenseCode: licARes.license.accessCode,
+    urlToken: tokenA,
+  });
+  const cookieA = cookiePairHeader(actA.headers["set-cookie"] || actA.headers["Set-Cookie"]);
+  const actB = await callHttp(handler, "POST", "/api/license/activate", {
+    licenseCode: licBRes.license.accessCode,
+    urlToken: tokenB,
+  });
+  const cookieB = cookiePairHeader(actB.headers["set-cookie"] || actB.headers["Set-Cookie"]);
+
+  // Build real-enough DOM harness backed by actual live local HTTP handler via fetch mock
+  const makeNode = (tag = "div", value = "") => {
+    const listeners = new Map();
+    const classes = new Set();
+    let _innerHTML = "";
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      value,
+      textContent: "",
+      get innerHTML() {
+        return _innerHTML;
+      },
+      set innerHTML(v) {
+        _innerHTML = String(v ?? "");
+        if (!_innerHTML) this.children = [];
+      },
+      href: "",
+      hidden: false,
+      disabled: false,
+      readOnly: false,
+      checked: false,
+      style: { setProperty() {} },
+      dataset: {},
+      children: [],
+      className: "",
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (x, f) => (f ? classes.add(x) : classes.delete(x)),
+        contains: (x) => classes.has(x),
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, eventObj = {}) {
+        const ev = {
+          type,
+          preventDefaultCalled: false,
+          preventDefault() { this.preventDefaultCalled = true; },
+          stopPropagation() {},
+          stopImmediatePropagation() {},
+          isTrusted: true,
+          detail: 1,
+          currentTarget: el,
+          target: el,
+          ...eventObj,
+        };
+        for (const fn of listeners.get(type) || []) fn(ev);
+        return ev;
+      },
+      setAttribute() {},
+      getAttribute: () => null,
+      removeAttribute() {},
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      append(...nodes) {
+        this.children.push(...nodes);
+      },
+      closest: () => null,
+      scrollIntoView() {},
+      blur() {},
+      focus() {},
+      select() {},
+    };
+    return el;
+  };
+
+  const elements = new Map();
+  const getOrCreate = (id, tag = "div", val = "") => {
+    if (!elements.has(id)) elements.set(id, makeNode(tag, val));
+    return elements.get(id);
+  };
+  getOrCreate("person-name-input", "INPUT", "Ananya");
+  getOrCreate("partner-name-input", "INPUT", "Rohan");
+  getOrCreate("card1-heading-input", "INPUT", "Happy Birthday v1");
+  getOrCreate("card1-message-input", "TEXTAREA", "First version heartfelt birthday wish.");
+  getOrCreate("card1-secondary-input", "TEXTAREA", "Warmth always");
+  getOrCreate("card1-signature-input", "INPUT", "Rohan");
+  getOrCreate("card2-heading-input", "INPUT", "About You");
+  getOrCreate("card2-message-input", "TEXTAREA", "Every moment shines with you.");
+  getOrCreate("card2-secondary-input", "TEXTAREA", "Forever");
+  getOrCreate("card2-signature-input", "INPUT", "Yours");
+  getOrCreate("proposal-question-input", "INPUT", "Will You Be Mine Forever?");
+  getOrCreate("proposal-description-input", "TEXTAREA", "A lifetime together.");
+  getOrCreate("proposal-yes-input", "INPUT", "YES");
+  getOrCreate("proposal-no-input", "INPUT", "NO");
+  getOrCreate("celebration-heading-input", "INPUT", "You Said YES!");
+  getOrCreate("celebration-message-input", "TEXTAREA", "Cheers to forever!");
+  getOrCreate("card-theme-hex", "INPUT", "#064E3B");
+  getOrCreate("card-theme-picker", "INPUT", "#064e3b");
+  getOrCreate("create-website-btn", "BUTTON", "");
+  getOrCreate("customization-form", "FORM", "");
+
+  const historyCalls = [];
+  const generateCalls = [];
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origFetch = globalThis.fetch;
+
+  globalThis.document = {
+    body: { style: {} },
+    getElementById: (id) => getOrCreate(id),
+    querySelectorAll: () => [],
+    createElement: (t) => makeNode(t),
+  };
+  globalThis.window = {
+    location: { pathname: `/customer/${tokenA}/studio`, search: "", origin: "https://wish-rouge-tau.vercel.app", replace() {} },
+    innerWidth: 1280,
+    addEventListener: () => {},
+    open: () => null,
+    setTimeout,
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    const rawUrl = String(url);
+    const parsedUrl = new URL(rawUrl, "https://wish-rouge-tau.vercel.app");
+    if (rawUrl.includes("/api/license/websites")) historyCalls.push(rawUrl);
+    if (rawUrl.includes("/api/websites/generate")) generateCalls.push(rawUrl);
+    const method = (init?.method || "GET").toUpperCase();
+    const body = init?.body ? JSON.parse(init.body) : undefined;
+    const res = await callHttp(handler, method, parsedUrl.pathname + parsedUrl.search, body, { cookie: cookieA });
+    return new Response(res.body, { status: res.statusCode, headers: { "content-type": "application/json" } });
+  };
+
+  let ctrl = null;
+  try {
+    const { StudioController } = await import("./studio.js");
+    ctrl = new StudioController();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Initial state: 0 generated websites, empty state visible, editor visible
+    assert.equal(getOrCreate("studio-workspace").hidden, false);
+    assert.equal(getOrCreate("generated-websites-card").hidden, false);
+    assert.equal(getOrCreate("generated-websites-empty").hidden, false);
+    assert.equal(generateCalls.length, 0);
+
+    // Verify studio.html places MY GENERATED WEBSITES directly below #studio-workspace
+    const studioHtmlRaw = await fs.readFile(path.join(__dirname, "studio.html"), "utf8");
+    const wsCloseIdx = studioHtmlRaw.indexOf("</section>", studioHtmlRaw.indexOf('id="studio-workspace"'));
+    const histIdx = studioHtmlRaw.indexOf('id="generated-websites-card"');
+    assert.ok(histIdx > wsCloseIdx && wsCloseIdx > 0, "MY GENERATED WEBSITES must sit directly below #studio-workspace");
+
+    // 1. First generation (3 -> 2 credits)
+    const genBtn = getOrCreate("create-website-btn");
+    genBtn.dispatch("pointerdown");
+    genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(generateCalls.length, 1);
+    assert.equal(historyCalls.length, 1, "GET /api/license/websites must run automatically after Version 1 generation");
+    assert.equal(ctrl.activeLicense.generationsUsed, 1);
+    assert.equal(ctrl.activeLicense.generationsRemaining, 2);
+    assert.match(getOrCreate("saas-credits-pill").textContent, /2 of 3 Credits Remaining/);
+    // CRITICAL: Editor MUST stay visible & editable right after generation
+    assert.equal(getOrCreate("studio-workspace").hidden, false);
+    assert.equal(getOrCreate("success-screen").hidden, false);
+    assert.equal(getOrCreate("inline-generation-notice").hidden, false);
+    assert.equal(genBtn.disabled, false);
+
+    // Verify website #1 rendered directly into MY GENERATED WEBSITES DOM with URL, Copy, Open, Edit/Next Version
+    const listBox = getOrCreate("generated-websites-list");
+    assert.equal(listBox.children.length, 1);
+    assert.equal(listBox.children[0].dataset.versionNumber, "1");
+    assert.match(listBox.children[0].children[3].children[0].value, /\/website\/w-/);
+    assert.equal(listBox.children[0].children[3].children[1].textContent, "Copy");
+    assert.match(listBox.children[0].children[4].children[0].textContent, /OPEN WEBSITE/);
+    assert.equal(listBox.children[0].children[4].children[1].textContent, "EDIT / CREATE NEXT VERSION");
+
+    // Verify failed generation (validation error) consumes 0 credits & leaves editor unlocked
+    const badNamePrev = getOrCreate("person-name-input").value;
+    getOrCreate("person-name-input").value = "";
+    await new Promise((r) => setTimeout(r, 1250));
+    genBtn.dispatch("pointerdown");
+    genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(ctrl.activeLicense.generationsRemaining, 2);
+    assert.equal(generateCalls.length, 1);
+
+    // 2. Continue editing right in Studio & generate Version 2 (2 -> 1 credits)
+    getOrCreate("person-name-input").value = badNamePrev;
+    getOrCreate("card1-heading-input").value = "Happy Birthday v2";
+    getOrCreate("card1-heading-input").dispatch("input");
+    assert.equal(generateCalls.length, 1, "Editing must not trigger generation");
+    await new Promise((r) => setTimeout(r, 1250));
+    genBtn.dispatch("pointerdown");
+    genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(generateCalls.length, 2);
+    assert.equal(ctrl.activeLicense.generationsUsed, 2);
+    assert.equal(ctrl.activeLicense.generationsRemaining, 1);
+    assert.equal(getOrCreate("studio-workspace").hidden, false);
+    assert.equal(genBtn.disabled, false);
+    assert.equal(listBox.children.length, 2);
+    assert.equal(listBox.children[0].dataset.versionNumber, "2");
+    assert.equal(listBox.children[1].dataset.versionNumber, "1");
+
+    // 3. Load Version 1 into draft via EDIT / CREATE NEXT VERSION (0 credits used, no generate call)
+    const v1EditBtn = listBox.children[1].children[4].children[1];
+    assert.equal(v1EditBtn.textContent, "EDIT / CREATE NEXT VERSION");
+    v1EditBtn.dispatch("click");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(generateCalls.length, 2, "Loading previous version must NEVER trigger generation");
+    assert.equal(getOrCreate("card1-heading-input").value, "Happy Birthday v1");
+    assert.equal(getOrCreate("draft-version-banner").hidden, false);
+
+    // 4. Generate final allowed Version 3 (1 -> 0 credits)
+    getOrCreate("card1-heading-input").value = "Happy Birthday v3 Final";
+    await new Promise((r) => setTimeout(r, 1250));
+    genBtn.dispatch("pointerdown");
+    genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(generateCalls.length, 3);
+    assert.equal(historyCalls.length, 3, "GET /api/license/websites must run automatically after every generation");
+    assert.equal(ctrl.activeLicense.generationsUsed, 3);
+    assert.equal(ctrl.activeLicense.generationsRemaining, 0);
+    // Editor stays open & inputs remain accessible even at 0 credits; only generate button is disabled
+    assert.equal(getOrCreate("studio-workspace").hidden, false);
+    assert.equal(getOrCreate("person-name-input").disabled, false);
+    assert.equal(genBtn.disabled, true);
+    assert.match(genBtn.textContent, /GENERATION LIMIT REACHED/);
+
+    // Check all 3 versions appear in newest-first order: 3 -> 2 -> 1 with complete URLs & action buttons
+    assert.equal(listBox.children.length, 3);
+    assert.deepEqual(
+      listBox.children.map((c) => c.dataset.versionNumber),
+      ["3", "2", "1"]
+    );
+    for (const card of listBox.children) {
+      const slug = card.dataset.publicSlug;
+      assert.equal(card.children[3].children[0].value, `https://wish-rouge-tau.vercel.app/website/${slug}`);
+      assert.equal(card.children[4].children[0].href, `/website/${slug}`);
+      assert.equal(card.children[4].children[1].textContent, "EDIT / CREATE NEXT VERSION");
+    }
+
+    // Returning to studio via Continue Editing / Dismiss never triggers generation
+    getOrCreate("continue-editing-btn").dispatch("click");
+    getOrCreate("create-another-btn").dispatch("click");
+    assert.equal(getOrCreate("success-screen").hidden, true);
+    assert.equal(getOrCreate("studio-workspace").hidden, false);
+    assert.equal(generateCalls.length, 3);
+
+    // Verify Customer B's Studio DOM shows ONLY Customer B's own generated websites (zero cross-customer leakage)
+    elements.clear();
+    getOrCreate("person-name-input", "INPUT", "Kavya");
+    getOrCreate("partner-name-input", "INPUT", "Meera");
+    getOrCreate("card1-heading-input", "INPUT", "Happy Birthday Kavya");
+    getOrCreate("card1-message-input", "TEXTAREA", "Wishing Kavya joy.");
+    getOrCreate("card2-heading-input", "INPUT", "Always Kavya");
+    getOrCreate("card2-message-input", "TEXTAREA", "Special celebration.");
+    getOrCreate("card-theme-hex", "INPUT", "#064E3B");
+    getOrCreate("card-theme-picker", "INPUT", "#064e3b");
+    getOrCreate("create-website-btn", "BUTTON", "");
+    getOrCreate("customization-form", "FORM", "");
+
+    globalThis.window.location = {
+      pathname: `/customer/${tokenB}/studio`,
+      search: "",
+      origin: "https://wish-rouge-tau.vercel.app",
+      replace() {},
+    };
+    globalThis.fetch = async (url, init = {}) => {
+      const rawUrl = String(url);
+      const parsedUrl = new URL(rawUrl, "https://wish-rouge-tau.vercel.app");
+      const method = (init?.method || "GET").toUpperCase();
+      const body = init?.body ? JSON.parse(init.body) : undefined;
+      const res = await callHttp(handler, method, parsedUrl.pathname + parsedUrl.search, body, { cookie: cookieB });
+      return new Response(res.body, { status: res.statusCode, headers: { "content-type": "application/json" } });
+    };
+
+    const ctrlB = new StudioController();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(getOrCreate("generated-websites-list").children.length, 0, "Customer B must start with 0 cards in DOM");
+    assert.equal(getOrCreate("generated-websites-empty").hidden, false);
+
+    const btnB = getOrCreate("create-website-btn");
+    btnB.dispatch("pointerdown");
+    btnB.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 60));
+
+    const bCards = getOrCreate("generated-websites-list").children;
+    assert.equal(bCards.length, 1, "Customer B must immediately see only Customer B's Version 1 in DOM");
+    assert.match(bCards[0].children[1].textContent, /Kavya/);
+    ctrlB?.reviewChannel?.close?.();
+
+    // Verify customer A cannot retrieve websites using Customer B's session or missing session
+    const unauthHist = await callHttp(handler, "GET", `/api/license/websites?token=${tokenA}`);
+    assert.equal(unauthHist.statusCode, 401);
+    const crossTokenAttempt = await callHttp(handler, "GET", `/api/license/websites?token=${tokenA}`, undefined, { cookie: cookieB });
+    assert.equal(crossTokenAttempt.statusCode, 401, "Customer B cannot query Customer A's website history");
+
+    // Returning to studio via Continue Editing / Dismiss never triggers generation
+    ctrl.personNameInput = makeNode("INPUT", "Ananya");
+    assert.equal(generateCalls.length, 3);
+    assert.equal(historyCalls.length, 3);
+  } finally {
+    ctrl?.reviewChannel?.close?.();
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Generated public website /website/:slug renders saved customer snapshot content without auth or credit consumption", async () => {
+  const { handler, saasService } = createSaasHarness();
+  const { applyCustomerToWorldDocument } = await import("./publicSiteLoader.js");
+
+  const lic = await saasService.adminCreateLicense({ customerName: "Riya", maxGenerations: 3 });
+  const tok = decodeURIComponent(lic.license.customerPath.split("/").pop());
+  const act = await callHttp(handler, "POST", "/api/license/activate", {
+    licenseCode: lic.license.accessCode,
+    urlToken: tok,
+  });
+  const cookie = cookiePairHeader(act.headers["set-cookie"] || act.headers["Set-Cookie"]);
+
+  const genRes = await callHttp(
+    handler,
+    "POST",
+    "/api/websites/generate",
+    sampleSitePayload("Riya", {
+      partnerName: "Aarav",
+      portrait: { action: "set", fileName: "portrait.png", mimeType: "image/png", data: TINY_PNG_DATA_URL },
+      music: { action: "set", fileName: "song.mp3", mimeType: "audio/mpeg", data: TINY_MP3_DATA_URL },
+    }),
+    { cookie }
+  );
+  assert.equal(genRes.statusCode, 201);
+  const generated = JSON.parse(genRes.body);
+  assert.equal(generated.generationsUsed, 1);
+
+  // Public access (NO cookie / NO login) serves entry.html, world.html, static assets, and API snapshot
+  for (const pubPath of [
+    generated.publicUrl,
+    `${generated.publicUrl}/`,
+    generated.worldUrl,
+    "/website/styles.css",
+    "/website/main.js",
+    `/website/${generated.publicSlug}/world.css`,
+    `/website/${generated.publicSlug}/worldMain.js`,
+  ]) {
+    const r = await callHttp(handler, "GET", pubPath);
+    assert.equal(r.statusCode, 200, `${pubPath} must return HTTP 200`);
+  }
+
+  const entryRes = await callHttp(handler, "GET", generated.publicUrl);
+  const entryHtml = Buffer.isBuffer(entryRes.body) ? entryRes.body.toString("utf8") : String(entryRes.body);
+  assert.match(entryHtml, /id="heart-button"/);
+  assert.match(entryHtml, /src="\/main\.js\?v=[^"]+"/);
+
+  const apiRes = await callHttp(handler, "GET", `/api/public/sites/${generated.publicSlug}`);
+  assert.equal(apiRes.statusCode, 200);
+  const pubJson = JSON.parse(apiRes.body);
+  assert.equal(pubJson.personName, "Riya");
+  assert.equal(pubJson.partnerName, "Aarav");
+  assert.match(pubJson.photos[0].url, /^\/api\/media\//);
+  assert.match(pubJson.portrait.url, /^\/api\/media\//);
+  assert.match(pubJson.music.url, /^\/api\/media\//);
+
+  // Viewing public site and media does NOT consume any license credits
+  const sessAfter = await callHttp(handler, "GET", `/api/license/session?token=${tok}`, undefined, { cookie });
+  assert.equal(JSON.parse(sessAfter.body).license.generationsUsed, 1);
+  assert.equal(JSON.parse(sessAfter.body).license.generationsRemaining, 2);
+
+  // Supabase stringified snapshot_config parsing check
+  const supaRepo = new SupabaseSaasRepository({
+    supabaseUrl: "https://example.supabase.co",
+    apiKey: "anon-key-placeholder-len-20-ok",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify([
+          {
+            website_id: "w-1",
+            public_slug: "riya-snap",
+            generation_number: 1,
+            display_name: "Riya",
+            partner_name: "Aarav",
+            snapshot_config: JSON.stringify({ personName: "Riya", partnerName: "Aarav", cards: [{ heading: "Hi", message: "Msg" }] }),
+            created_at: new Date().toISOString(),
+          },
+        ]),
+        { status: 200, headers: { "content-type": "application/json" } }
+      ),
+  });
+  const parsedRow = await supaRepo.getPublishedWebsiteBySlug("riya-snap");
+  assert.equal(parsedRow.snapshot.personName, "Riya");
+
+  // Hydrate world DOM and confirm personalized heading, letter, proposal, and media URLs actually render
+  const mkEl = (tag = "div") => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      textContent: "",
+      innerHTML: "",
+      attrs: {},
+      children: [],
+      hidden: true,
+      dataset: {},
+      style: { setProperty(k, v) { this[k] = v; } },
+      classList: { add() {}, remove() {} },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      appendChild(c) { this.children.push(c); return c; },
+      querySelector() { return null; },
+    };
+    return el;
+  };
+  const headingEl = mkEl("h1");
+  const msgEl = mkEl("p");
+  const wishHeading = mkEl("h3");
+  const wishBody = mkEl("div");
+  const wishSig = mkEl("span");
+  const wishCard = { querySelector: (s) => (s === ".letter-inside-heading" ? wishHeading : s === ".letter-signature" ? wishSig : null) };
+  const lettersGrid = mkEl("div");
+  const propQ = mkEl("h2");
+  const propD = mkEl("p");
+  const finalWrap = mkEl("div");
+  const mockDoc = {
+    createElement: (t) => mkEl(t),
+    getElementById: (id) =>
+      id === "birthday-name" ? headingEl :
+      id === "wish-message-body" ? wishBody :
+      id === "proposal-question-heading" ? propQ :
+      id === "proposal-description" ? propD :
+      id === "final-birthday-message" ? finalWrap : null,
+    querySelector: (s) =>
+      s === ".birthday-message" ? msgEl :
+      s === '[data-letter-card="wish"]' ? wishCard :
+      s === ".letters-grid" ? lettersGrid : null,
+    querySelectorAll: () => [],
+  };
+  const applied = applyCustomerToWorldDocument(mockDoc, pubJson);
+  assert.equal(headingEl.attrs["aria-label"], "RIYA");
+  assert.equal(msgEl.textContent, "Happy Birthday Riya!");
+  assert.equal(wishHeading.textContent, "Happy Birthday Riya");
+  assert.equal(propQ.textContent, "Forever with Riya?");
+  assert.equal(applied.customZones[0].photos[0].src, pubJson.photos[0].url);
+  assert.equal(applied.portraitUrl, pubJson.portrait.url);
+  assert.equal(applied.customTrackUrl, pubJson.music.url);
+
+  // Verify vercel.json supports trailing slash routes & worldMain readyState bootstrap
+  const vercelCfg = JSON.parse(await fs.readFile(path.join(__dirname, "vercel.json"), "utf8"));
+  assert.ok(vercelCfg.rewrites.some((r) => r.source === "/website/:slug/" && r.destination === "/entry.html"));
+  const worldMainSrc = await fs.readFile(path.join(__dirname, "worldMain.js"), "utf8");
+  assert.match(worldMainSrc, /document\.readyState === "loading"/);
+});
+
+test("Strict temporary-preview vs final-publish separation: zero DB/Storage writes during text, theme, media selection & Live Preview; rollback on failed generation", async () => {
+  clearRateLimitsForTest();
+  const { saasRepo, saasService, handler } = createSaasHarness();
+  const { fetchTemporaryReviewSite } = await import("./publicSiteLoader.js");
+
+  const licA = await saasService.adminCreateLicense({ customerName: "Diya", maxGenerations: 3 });
+  const licB = await saasService.adminCreateLicense({ customerName: "Tara", maxGenerations: 3 });
+  const tokenA = decodeURIComponent(licA.license.customerPath.split("/").pop());
+  const tokenB = decodeURIComponent(licB.license.customerPath.split("/").pop());
+
+  const actA = await callHttp(handler, "POST", "/api/license/activate", { licenseCode: licA.license.accessCode, urlToken: tokenA });
+  const cookieA = cookiePairHeader(actA.headers["set-cookie"] || actA.headers["Set-Cookie"]);
+  const actB = await callHttp(handler, "POST", "/api/license/activate", { licenseCode: licB.license.accessCode, urlToken: tokenB });
+  const cookieB = cookiePairHeader(actB.headers["set-cookie"] || actB.headers["Set-Cookie"]);
+
+  // Build ephemeral Studio DOM + sessionStorage + FileReader + URL.createObjectURL harness
+  const memSessionStorage = new Map();
+  const sessionStorageMock = {
+    getItem: (k) => (memSessionStorage.has(k) ? memSessionStorage.get(k) : null),
+    setItem: (k, v) => memSessionStorage.set(k, String(v)),
+    removeItem: (k) => memSessionStorage.delete(k),
+  };
+
+  const makeEl = (tag = "div", value = "") => {
+    const listeners = new Map();
+    const classes = new Set();
+    let _html = "";
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      value,
+      textContent: "",
+      files: [],
+      children: [],
+      hidden: false,
+      disabled: false,
+      checked: false,
+      dataset: {},
+      style: { setProperty() {} },
+      get innerHTML() {
+        return _html;
+      },
+      set innerHTML(v) {
+        _html = String(v ?? "");
+        if (!_html) this.children = [];
+      },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (x, f) => (f ? classes.add(x) : classes.delete(x)),
+        contains: (x) => classes.has(x),
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, evObj = {}) {
+        const ev = {
+          type,
+          preventDefault() {},
+          stopPropagation() {},
+          stopImmediatePropagation() {},
+          isTrusted: true,
+          detail: 1,
+          currentTarget: el,
+          target: el,
+          ...evObj,
+        };
+        for (const fn of listeners.get(type) || []) fn(ev);
+        return ev;
+      },
+      setAttribute() {},
+      getAttribute: () => null,
+      removeAttribute() {},
+      appendChild(c) {
+        this.children.push(c);
+        return c;
+      },
+      closest: () => null,
+      scrollIntoView() {},
+      blur() {},
+      focus() {},
+      select() {},
+    };
+    return el;
+  };
+
+  const elements = new Map();
+  const el = (id, tag = "div", val = "") => {
+    if (!elements.has(id)) elements.set(id, makeEl(tag, val));
+    return elements.get(id);
+  };
+  el("person-name-input", "INPUT", "Diya");
+  el("partner-name-input", "INPUT", "Arjun");
+  el("card1-heading-input", "INPUT", "Happy Birthday Diya");
+  el("card1-message-input", "TEXTAREA", "Wishing you sunshine.");
+  el("card1-secondary-input", "TEXTAREA", "Warmth");
+  el("card1-signature-input", "INPUT", "Arjun");
+  el("card2-heading-input", "INPUT", "About You");
+  el("card2-message-input", "TEXTAREA", "Forever wonderful.");
+  el("card2-secondary-input", "TEXTAREA", "Care");
+  el("card2-signature-input", "INPUT", "Yours");
+  el("proposal-question-input", "INPUT", "Be Mine?");
+  el("proposal-description-input", "TEXTAREA", "Forever.");
+  el("proposal-yes-input", "INPUT", "YES");
+  el("proposal-no-input", "INPUT", "NO");
+  el("celebration-heading-input", "INPUT", "Yay!");
+  el("celebration-message-input", "TEXTAREA", "Celebrate!");
+  el("card-theme-hex", "INPUT", "#064E3B");
+  el("card-theme-picker", "INPUT", "#064e3b");
+  el("create-website-btn", "BUTTON", "");
+  el("customization-form", "FORM", "");
+
+  const networkLog = [];
+  const createdBlobUrls = [];
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+  const origFetch = globalThis.fetch;
+  const origSessionStorage = globalThis.sessionStorage;
+  const origFileReader = globalThis.FileReader;
+  const origCreateObjUrl = URL.createObjectURL;
+  const origRevokeObjUrl = URL.revokeObjectURL;
+
+  URL.createObjectURL = (blob) => {
+    const u = `blob:temp-${createdBlobUrls.length + 1}-${blob?.size || 0}`;
+    createdBlobUrls.push(u);
+    return u;
+  };
+  URL.revokeObjectURL = () => {};
+  globalThis.FileReader = class {
+    readAsDataURL(blob) {
+      Promise.resolve(blob.arrayBuffer()).then((buf) => {
+        const b64 = Buffer.from(buf).toString("base64");
+        this.result = `data:${blob.type || "application/octet-stream"};base64,${b64}`;
+        this.onload?.();
+      });
+    }
+  };
+  globalThis.sessionStorage = sessionStorageMock;
+  globalThis.document = {
+    body: { style: {} },
+    getElementById: (id) => el(id),
+    querySelectorAll: () => [],
+    createElement: (t) => makeEl(t),
+  };
+  globalThis.window = {
+    location: { pathname: `/customer/${tokenA}/studio`, search: "", origin: "https://wish-rouge-tau.vercel.app", replace() {} },
+    innerWidth: 1280,
+    addEventListener: () => {},
+    open: () => null,
+    setTimeout,
+    clearTimeout,
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    const method = (init?.method || "GET").toUpperCase();
+    const parsedUrl = new URL(String(url), "https://wish-rouge-tau.vercel.app");
+    networkLog.push(`${method} ${parsedUrl.pathname}${parsedUrl.search}`);
+    const body = init?.body ? JSON.parse(init.body) : undefined;
+    const res = await callHttp(handler, method, parsedUrl.pathname + parsedUrl.search, body, { cookie: cookieA });
+    return new Response(res.body, { status: res.statusCode, headers: { "content-type": "application/json" } });
+  };
+
+  let ctrl = null;
+  try {
+    const { StudioController } = await import("./studio.js");
+    ctrl = new StudioController();
+    await new Promise((r) => setTimeout(r, 40));
+
+    const snapshotDbState = () => ({
+      websites: saasRepo.websitesById.size,
+      links: saasRepo.linkBySlug.size,
+      media: saasRepo.mediaByKey.size,
+      reservations: saasRepo.reservations.size,
+      usedA: saasRepo.licensesById.get(licA.license.id).generationsUsed,
+    });
+    const baseline = snapshotDbState();
+    assert.deepEqual(baseline, { websites: 0, links: 0, media: 0, reservations: 0, usedA: 0 });
+    const countWriteRequests = () => networkLog.filter((l) => l.startsWith("POST ") || l.startsWith("PUT ") || l.startsWith("PATCH ")).length;
+    assert.equal(countWriteRequests(), 0, "Opening Studio must trigger ZERO DB write requests");
+
+    // 1. Typing text edits -> ZERO network requests & ZERO DB writes
+    el("person-name-input").value = "Diya Live Edit";
+    el("person-name-input").dispatch("input");
+    el("card1-message-input").value = "Temporary preview draft only!";
+    el("card1-message-input").dispatch("input");
+    el("proposal-question-input").value = "Will You Be Mine Live?";
+    el("proposal-question-input").dispatch("input");
+    assert.equal(countWriteRequests(), 0);
+    assert.deepEqual(snapshotDbState(), baseline);
+
+    // 2. Changing themes -> ZERO DB writes
+    el("card-theme-picker").value = "#7c2d12";
+    el("card-theme-picker").dispatch("input");
+    el("card-theme-hex").value = "#4C1D95";
+    el("card-theme-hex").dispatch("input");
+    assert.equal(ctrl.cardTheme.primaryColor, "#4c1d95");
+    assert.equal(countWriteRequests(), 0);
+    assert.deepEqual(snapshotDbState(), baseline);
+
+    // 3. Selecting preview photo, portrait, and music -> uses temporary object URLs ONLY, ZERO uploads or DB writes
+    const pngBytes = Buffer.from(TINY_PNG_DATA_URL.split(",")[1], "base64");
+    const mp3Bytes = Buffer.from(TINY_MP3_DATA_URL.split(",")[1], "base64");
+    const photoFile = new File([pngBytes], "preview-shot.png", { type: "image/png" });
+    const portraitFile = new File([pngBytes], "preview-portrait.png", { type: "image/png" });
+    const musicFile = new File([mp3Bytes], "preview-bgm.mp3", { type: "audio/mpeg" });
+
+    el("photo-slots-grid").dispatch("change", {
+      target: { getAttribute: (n) => (n === "data-slot-input" ? "0" : null), files: [photoFile] },
+    });
+    el("portrait-file-input").files = [portraitFile];
+    el("portrait-file-input").dispatch("change");
+    el("music-file-input").files = [musicFile];
+    el("music-file-input").dispatch("change");
+
+    assert.match(ctrl.photoSlots[0].objectUrl, /^blob:temp-/);
+    assert.match(ctrl.portraitState.objectUrl, /^blob:temp-/);
+    assert.match(ctrl.musicState.objectUrl, /^blob:temp-/);
+    assert.equal(countWriteRequests(), 0, "Selecting preview media must never upload to Storage");
+    assert.deepEqual(snapshotDbState(), baseline);
+
+    // 4. Opening Live Preview / Live Review -> uses ephemeral sessionStorage only, ZERO DB writes or credit usage
+    el("open-live-review-btn").dispatch("click");
+    el("open-live-review-top-btn").dispatch("click");
+    const loadedReviewDraft = await fetchTemporaryReviewSite({ timeoutMs: 25 });
+    assert.equal(loadedReviewDraft.personName, "Diya Live Edit");
+    assert.equal(loadedReviewDraft.cardTheme.primaryColor, "#4c1d95");
+    assert.equal(loadedReviewDraft.isReviewDraft, true);
+    assert.equal(countWriteRequests(), 0, "Opening Live Review must never write to DB");
+    assert.deepEqual(snapshotDbState(), baseline);
+
+    // 5. Clicking GENERATE WEBSITE -> executes exactly ONE generation workflow & saves final snapshot + media
+    const genBtn = el("create-website-btn");
+    genBtn.dispatch("pointerdown");
+    genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(countWriteRequests(), 1, "Explicit Generate click executes exactly one POST /api/websites/generate");
+    assert.equal(saasRepo.websitesById.size, 1);
+    assert.equal(saasRepo.linkBySlug.size, 1);
+    assert.equal(saasRepo.mediaByKey.size, 3); // photo-01 + portrait-artwork + background-music
+    assert.equal(saasRepo.licensesById.get(licA.license.id).generationsUsed, 1);
+    assert.equal(saasRepo.licensesById.get(licB.license.id).generationsUsed, 0, "Customer B remains untouched");
+
+    // 6. Failed generation rolls back reserved credit & cleans partial uploads, preserving existing Version 1
+    const sessionTokenA = decodeURIComponent(cookieA.split("=")[1]);
+    const failedRes = await saasService.generateWebsite({
+      sessionToken: sessionTokenA,
+      payload: sampleSitePayload("Diya Fail"),
+      simulateUploadFailureForTest: async () => {
+        throw new Error("Simulated storage outage");
+      },
+    });
+    assert.equal(failedRes.ok, false);
+    assert.equal(failedRes.rolledBack, true);
+    assert.equal(saasRepo.websitesById.size, 1, "Failed generation must not publish a website");
+    assert.equal(saasRepo.mediaByKey.size, 3, "Failed upload must not leave orphaned permanent media");
+    assert.equal(saasRepo.licensesById.get(licA.license.id).generationsUsed, 1, "Credit must roll back cleanly");
+
+    // Customer B isolation on /api/license/websites
+    const histB = await callHttp(handler, "GET", `/api/license/websites?token=${tokenB}`, undefined, { cookie: cookieB });
+    assert.equal(histB.statusCode, 200);
+    assert.equal(JSON.parse(histB.body).websites.length, 0);
+  } finally {
+    ctrl?.reviewChannel?.close?.();
+    URL.createObjectURL = origCreateObjUrl;
+    URL.revokeObjectURL = origRevokeObjUrl;
+    globalThis.FileReader = origFileReader;
+    globalThis.sessionStorage = origSessionStorage;
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Strict 3-attempt access code limit persists across reloads, blocks valid code during lockout, prevents enumeration & concurrent races", async () => {
+  const os = await import("node:os");
+  const tempDir = await fs.mkdtemp(path.join(os.default.tmpdir(), "olw-lockout-"));
+  const loggedLines = [];
+  const origWarn = console.warn;
+  const origInfo = console.info;
+  console.warn = (...a) => loggedLines.push(a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "));
+  console.info = (...a) => loggedLines.push(a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "));
+
+  try {
+    const repo1 = new MockSaasRepository({ persistenceDir: tempDir, maxAttempts: 3, lockoutMs: 120 });
+    const svc1 = new SaasService(repo1, { adminSecret: ADMIN_SECRET });
+    const handler1 = createRequestHandler(new CustomizationService(new MockCustomerRepository({ persistenceDir: null })), {
+      saasService: svc1,
+    });
+    const { license } = await svc1.adminCreateLicense({ customerLabel: "Aarav", maxGenerations: 3 });
+    const extractTok = (lic) => /^https:\/\/wish-rouge-tau\.vercel\.app\/customer\/([A-Za-z0-9_-]{24,64})$/.exec(lic.customerUrl)[1];
+    const urlTok = extractTok(license);
+
+    // Wrong try #1 (normal format) & #2 (short input cannot bypass!)
+    const w1 = await callHttp(handler1, "POST", "/api/license/activate", { urlToken: urlTok, licenseCode: "BDAY-WRONG-0001" });
+    const w2 = await callHttp(handler1, "POST", "/api/license/activate", { urlToken: urlTok, licenseCode: "BAD" });
+    assert.equal(w1.statusCode, 401);
+    assert.equal(w2.statusCode, 401);
+    assert.equal(JSON.parse(w1.body).errors[0], JSON.parse(w2.body).errors[0]);
+
+    // Reload / fresh server instance reading persisted disk state
+    const repo2 = new MockSaasRepository({ persistenceDir: tempDir, maxAttempts: 3, lockoutMs: 120 });
+    const svc2 = new SaasService(repo2, { adminSecret: ADMIN_SECRET });
+    const handler2 = createRequestHandler(new CustomizationService(new MockCustomerRepository({ persistenceDir: null })), {
+      saasService: svc2,
+    });
+
+    // Wrong try #3 -> triggers temporary lockout (429)
+    const w3 = await callHttp(handler2, "POST", "/api/license/activate", { urlToken: urlTok, licenseCode: "BDAY-WRONG-0003" });
+    assert.equal(w3.statusCode, 429);
+    assert.equal(JSON.parse(w3.body).code, "ACCESS_LOCKED");
+    assert.ok(w3.headers["Retry-After"], "Expected Retry-After header on 429 lockout");
+
+    // 4th try EVEN WITH CORRECT ACCESS CODE is blocked while lockout is active
+    const blockedValid = await callHttp(handler2, "POST", "/api/license/activate", {
+      urlToken: urlTok,
+      licenseCode: license.accessCode,
+    });
+    assert.equal(blockedValid.statusCode, 429);
+    assert.equal(JSON.parse(blockedValid.body).authenticated, undefined);
+
+    // Unknown token returns identical non-enumerating responses & also locks at 3 attempts
+    const fakeToken = "nonexistent-customer-token-999999";
+    const f1 = await callHttp(handler2, "POST", "/api/license/activate", { urlToken: fakeToken, licenseCode: "BDAY-0000-1111" });
+    const f2 = await callHttp(handler2, "POST", "/api/license/activate", { urlToken: fakeToken, licenseCode: "BDAY-0000-2222" });
+    const f3 = await callHttp(handler2, "POST", "/api/license/activate", { urlToken: fakeToken, licenseCode: "BDAY-0000-3333" });
+    assert.equal(f1.statusCode, 401);
+    assert.equal(f2.statusCode, 401);
+    assert.equal(f3.statusCode, 429);
+    assert.equal(JSON.parse(f1.body).errors[0], JSON.parse(w1.body).errors[0], "Must not leak whether customer token exists");
+
+    // Once temporary lockout expires, correct code succeeds & resets counter
+    await new Promise((r) => setTimeout(r, 150));
+    const afterExpiry = await callHttp(handler2, "POST", "/api/license/activate", {
+      urlToken: urlTok,
+      licenseCode: license.accessCode,
+    });
+    assert.equal(afterExpiry.statusCode, 200);
+    assert.equal(JSON.parse(afterExpiry.body).authenticated, true);
+
+    // Verify correct code works cleanly before 3rd failure (2 wrong tries then right)
+    const { license: lic2 } = await svc2.adminCreateLicense({ customerLabel: "Meera", maxGenerations: 3 });
+    const tok2 = extractTok(lic2);
+    assert.equal((await callHttp(handler2, "POST", "/api/license/activate", { urlToken: tok2, licenseCode: "BAD-1" })).statusCode, 401);
+    assert.equal((await callHttp(handler2, "POST", "/api/license/activate", { urlToken: tok2, licenseCode: "BAD-2" })).statusCode, 401);
+    const okBeforeLock = await callHttp(handler2, "POST", "/api/license/activate", { urlToken: tok2, licenseCode: lic2.accessCode });
+    assert.equal(okBeforeLock.statusCode, 200);
+
+    // Concurrent requests cannot bypass the 3-attempt limit
+    const { license: licRace } = await svc2.adminCreateLicense({ customerLabel: "RaceTest", maxGenerations: 3 });
+    const tokRace = extractTok(licRace);
+    const raceCalls = Array.from({ length: 8 }, (_, idx) =>
+      callHttp(handler2, "POST", "/api/license/activate", {
+        urlToken: tokRace,
+        licenseCode: `BDAY-RACE-${String(idx).padStart(4, "0")}`,
+      })
+    );
+    const raceResults = await Promise.all(raceCalls);
+    const count401 = raceResults.filter((r) => r.statusCode === 401).length;
+    const count429 = raceResults.filter((r) => r.statusCode === 429).length;
+    assert.equal(count401, 2, "Only first 2 failures return 401");
+    assert.equal(count429, 6, "3rd through 8th concurrent attempts must all be locked (429)");
+
+    // Ensure diagnostic logs never contain plaintext access code or URL token
+    const allLogs = loggedLines.join("\n");
+    assert.equal(allLogs.includes(license.accessCode), false);
+    assert.equal(allLogs.includes(licRace.accessCode), false);
+    assert.equal(allLogs.includes(urlTok), false);
+  } finally {
+    console.warn = origWarn;
+    console.info = origInfo;
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("SupabaseSaasRepository enforces 3-attempt fallback & RPC ACCESS_LOCKED without exposing secrets", async () => {
+  let rpcCount = 0;
+  const fakeFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/rest/v1/rpc/saas_activate_license")) {
+      rpcCount += 1;
+      const code = rpcCount >= 3 ? "ACCESS_LOCKED" : "INVALID_LICENSE";
+      return new Response(
+        JSON.stringify([
+          {
+            ok: false,
+            error_code: code,
+            error_message: code === "ACCESS_LOCKED" ? "Too many incorrect access code attempts." : "Invalid customer access code or link.",
+          },
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  const supaRepo = new SupabaseSaasRepository({
+    supabaseUrl: "https://example.supabase.co",
+    apiKey: "anon-test-key",
+    fetchImpl: fakeFetch,
+    maxAttempts: 3,
+    lockoutMs: 1000,
+  });
+  const svc = new SaasService(supaRepo, { adminSecret: ADMIN_SECRET });
+
+  const r1 = await svc.activateLicense({ urlToken: "tok-a", licenseCode: "BDAY-WRONG-0001" });
+  const r2 = await svc.activateLicense({ urlToken: "tok-a", licenseCode: "BDAY-WRONG-0002" });
+  const r3 = await svc.activateLicense({ urlToken: "tok-a", licenseCode: "BDAY-WRONG-0003" });
+  const r4 = await svc.activateLicense({ urlToken: "tok-a", licenseCode: "BDAY-RIGHT-9999" });
+
+  assert.equal(r1.status, 401);
+  assert.equal(r2.status, 401);
+  assert.equal(r3.status, 429);
+  assert.equal(r4.status, 429);
+  assert.equal(rpcCount, 3, "Locked 4th request is blocked before calling Supabase RPC again");
+});
+
+test("Persistent same-device HttpOnly session auto-restores after browser restart, rejects expired/revoked/logged-out sessions, and never stores plaintext codes", async () => {
+  const os = await import("node:os");
+  const tempDir = await fs.mkdtemp(path.join(os.default.tmpdir(), "olw-persist-sess-"));
+
+  try {
+    const repo1 = new MockSaasRepository({ persistenceDir: tempDir });
+    const svc1 = new SaasService(repo1, { adminSecret: ADMIN_SECRET });
+    const handler1 = createRequestHandler(new CustomizationService(new MockCustomerRepository({ persistenceDir: null })), {
+      saasService: svc1,
+    });
+
+    const { license: licA } = await svc1.adminCreateLicense({ customerLabel: "Customer A", maxGenerations: 3 });
+    const { license: licB } = await svc1.adminCreateLicense({ customerLabel: "Customer B", maxGenerations: 3 });
+    const tokA = /^https:\/\/wish-rouge-tau\.vercel\.app\/customer\/([A-Za-z0-9_-]{24,64})$/.exec(licA.customerUrl)[1];
+    const tokB = /^https:\/\/wish-rouge-tau\.vercel\.app\/customer\/([A-Za-z0-9_-]{24,64})$/.exec(licB.customerUrl)[1];
+
+    // Login over HTTPS (as in Vercel production) -> verify HttpOnly, SameSite=Lax, Secure, persistent Max-Age cookie
+    const actRes = await callHttp(
+      handler1,
+      "POST",
+      "/api/license/activate",
+      { urlToken: tokA, licenseCode: licA.accessCode },
+      { "x-forwarded-proto": "https" }
+    );
+    assert.equal(actRes.statusCode, 200);
+    const setCookies = Array.isArray(actRes.headers["Set-Cookie"])
+      ? actRes.headers["Set-Cookie"]
+      : [actRes.headers["Set-Cookie"]];
+    const cookieAttrStr = setCookies[0] || "";
+    assert.match(cookieAttrStr, /olw_saas_session=/);
+    assert.match(cookieAttrStr, /HttpOnly/i);
+    assert.match(cookieAttrStr, /SameSite=Lax/i);
+    assert.match(cookieAttrStr, /Secure/i);
+    assert.match(cookieAttrStr, /Max-Age=7776000/i);
+
+    const cookieA = cookiePairHeader(actRes.headers["Set-Cookie"]);
+
+    // Verify customerVerify.js auto-redirects on same-device revisit without access code, and never stores access code in storage
+    const origWin = globalThis.window;
+    const origDoc = globalThis.document;
+    const origSession = globalThis.sessionStorage;
+    const origLocal = globalThis.localStorage;
+    const origFetch = globalThis.fetch;
+    const lsStore = new Map();
+    const ssStore = new Map();
+    const fakeLocalStorage = {
+      getItem: (k) => lsStore.get(k) ?? null,
+      setItem: (k, v) => lsStore.set(k, String(v)),
+      removeItem: (k) => lsStore.delete(k),
+    };
+    const fakeSessionStorage = {
+      getItem: (k) => ssStore.get(k) ?? null,
+      setItem: (k, v) => ssStore.set(k, String(v)),
+      removeItem: (k) => ssStore.delete(k),
+    };
+    let redirectedTo = null;
+    try {
+      let domContentLoadedCb = null;
+      globalThis.localStorage = fakeLocalStorage;
+      globalThis.sessionStorage = fakeSessionStorage;
+      globalThis.document = {
+        getElementById: () => ({ hidden: false, textContent: "", value: "", disabled: false, classList: { toggle: () => {} }, addEventListener: () => {} }),
+      };
+      globalThis.window = {
+        location: {
+          pathname: `/customer/${tokA}`,
+          search: "",
+          replace: (u) => {
+            redirectedTo = u;
+          },
+        },
+        addEventListener: (ev, fn) => {
+          if (ev === "DOMContentLoaded") domContentLoadedCb = fn;
+        },
+      };
+
+      // Simulate browser reopen + fresh server restart with persisted session cookie
+      const repo2 = new MockSaasRepository({ persistenceDir: tempDir });
+      const svc2 = new SaasService(repo2, { adminSecret: ADMIN_SECRET });
+      const handler2 = createRequestHandler(new CustomizationService(new MockCustomerRepository({ persistenceDir: null })), {
+        saasService: svc2,
+      });
+
+      globalThis.fetch = async (url, init = {}) => {
+        const out = await callHttp(handler2, init.method || "GET", url, init.body ? JSON.parse(init.body) : null, {
+          cookie: cookieA,
+        });
+        return new Response(out.body, { status: out.statusCode, headers: { "Content-Type": "application/json" } });
+      };
+
+      await import(`./customerVerify.js?reopen=${Date.now()}`);
+      await domContentLoadedCb?.();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(redirectedTo, `/customer/${encodeURIComponent(tokA)}/studio`, "Reopened browser auto-restores into Studio without code prompt");
+
+      // Never store plaintext access code in localStorage or sessionStorage
+      const combinedStorage = JSON.stringify([...lsStore.entries(), ...ssStore.entries()]);
+      assert.equal(combinedStorage.includes(licA.accessCode), false);
+
+      // Customer isolation: Customer A cookie must NOT unlock Customer B
+      const cross = await callHttp(handler2, "GET", `/api/license/session?token=${tokB}`, null, { cookie: cookieA });
+      assert.equal(JSON.parse(cross.body).authenticated, false);
+
+      // Expired session requires authentication again
+      for (const s of repo2.sessionsByTokenHash.values()) {
+        s.expiresAt = new Date(Date.now() - 60_000).toISOString();
+      }
+      const expCheck = await callHttp(handler2, "GET", `/api/license/session?token=${tokA}`, null, { cookie: cookieA });
+      assert.equal(JSON.parse(expCheck.body).authenticated, false);
+
+      // Restore expiry & verify logout revokes session permanently
+      for (const s of repo2.sessionsByTokenHash.values()) {
+        s.expiresAt = new Date(Date.now() + 3600_000).toISOString();
+      }
+      assert.equal(JSON.parse((await callHttp(handler2, "GET", `/api/license/session?token=${tokA}`, null, { cookie: cookieA })).body).authenticated, true);
+
+      const logoutRes = await callHttp(handler2, "POST", "/api/license/logout", {}, { cookie: cookieA });
+      assert.equal(logoutRes.statusCode, 200);
+      assert.match(String(logoutRes.headers["Set-Cookie"]), /Max-Age=0/i);
+      const afterLogout = await callHttp(handler2, "GET", `/api/license/session?token=${tokA}`, null, { cookie: cookieA });
+      assert.equal(JSON.parse(afterLogout.body).authenticated, false);
+    } finally {
+      globalThis.window = origWin;
+      globalThis.document = origDoc;
+      globalThis.sessionStorage = origSession;
+      globalThis.localStorage = origLocal;
+      globalThis.fetch = origFetch;
+    }
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("Admin Generate Customer Link surfaces actionable backend/network diagnostics and creates license when backend responds", async () => {
+  const { handler } = createSaasHarness();
+  const loginRes = await callHttp(handler, "POST", "/api/admin/licenses?action=login", { secret: ADMIN_SECRET });
+  assert.equal(loginRes.statusCode, 200);
+  const adminCookie = cookiePairHeader(loginRes.headers["Set-Cookie"]);
+
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+
+  const makeEl = (id) => {
+    const listeners = new Map();
+    return {
+      id,
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      hidden: true,
+      disabled: false,
+      classList: { toggle: () => {} },
+      children: [],
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      append(...nodes) {
+        this.children.push(...nodes);
+      },
+      querySelector() {
+        return makeEl("q");
+      },
+      querySelectorAll() {
+        return [];
+      },
+      setAttribute() {},
+      addEventListener: (ev, fn) => {
+        const list = listeners.get(ev) || [];
+        list.push(fn);
+        listeners.set(ev, list);
+      },
+      dispatch: async (ev, eventObj = {}) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn({ preventDefault: () => {}, ...eventObj });
+        }
+      },
+    };
+  };
+
+  const els = new Map(
+    [
+      "admin-status-pill",
+      "admin-logout-btn",
+      "admin-login-section",
+      "admin-workspace",
+      "admin-login-form",
+      "admin-passcode-input",
+      "admin-login-btn",
+      "admin-login-error",
+      "create-license-form",
+      "lic-customer-name",
+      "lic-max-gen",
+      "create-license-btn",
+      "create-license-error",
+      "newly-issued-banner",
+      "result-banner-title",
+      "issued-customer-name",
+      "issued-customer-url",
+      "issued-access-code",
+      "issued-max-gen",
+      "issued-used-gen",
+      "issued-rem-gen",
+      "copy-new-link-btn",
+      "copy-new-code-btn",
+      "admin-search-input",
+      "admin-refresh-btn",
+      "licenses-table-body",
+    ].map((id) => [id, makeEl(id)])
+  );
+  els.get("lic-customer-name").value = "Kavya";
+  els.get("lic-max-gen").value = "4";
+
+  try {
+    let mode = "ok";
+    let domLoadedCb = null;
+    globalThis.document = {
+      getElementById: (id) => els.get(id) || makeEl(id),
+      createElement: (tag) => makeEl(tag),
+    };
+    globalThis.window = {
+      location: { origin: "http://127.0.0.1:4173", pathname: "/admin", replace: () => {} },
+      addEventListener: (ev, fn) => {
+        if (ev === "DOMContentLoaded") domLoadedCb = fn;
+      },
+    };
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (mode === "down") {
+        throw new TypeError("Failed to fetch");
+      }
+      if (mode === "post-dropped" && u === "/api/admin/licenses" && init.method === "POST") {
+        throw new TypeError("Failed to fetch");
+      }
+      if (mode === "bad-gateway" && u === "/api/admin/licenses" && init.method === "POST") {
+        return new Response("<html>504 Gateway Time-out</html>", { status: 504 });
+      }
+      const out = await callHttp(handler, init.method || "GET", u, init.body ? JSON.parse(init.body) : null, {
+        cookie: adminCookie,
+      });
+      return new Response(out.body, { status: out.statusCode, headers: { "Content-Type": "application/json" } });
+    };
+
+    await import(`./admin.js?t=${Date.now()}`);
+    await domLoadedCb?.();
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 1. Real backend creates customer license cleanly
+    await els.get("create-license-form").dispatch("submit");
+    assert.equal(els.get("create-license-error").hidden, true);
+    assert.match(els.get("issued-customer-url").value, /^https:\/\/wish-rouge-tau\.vercel\.app\/customer\//);
+    assert.match(els.get("issued-access-code").value, /^BDAY-/);
+
+    // 2. Unreachable backend prints clear origin guidance
+    els.get("lic-customer-name").value = "Kavya";
+    mode = "down";
+    await els.get("create-license-form").dispatch("submit");
+    assert.equal(els.get("create-license-error").hidden, false);
+    assert.match(els.get("create-license-error").textContent, /Unable to reach backend API at http:\/\/127\.0\.0\.1:4173/);
+
+    // 3. Server reachable but POST dropped reports exact POST interruption
+    mode = "post-dropped";
+    await els.get("create-license-form").dispatch("submit");
+    assert.match(els.get("create-license-error").textContent, /POST \/api\/admin\/licenses was interrupted or timed out/);
+
+    // 4. Non-JSON 504 response preserves HTTP status and text preview
+    mode = "bad-gateway";
+    await els.get("create-license-form").dispatch("submit");
+    assert.match(els.get("create-license-error").textContent, /HTTP 504.*Gateway Time-out/);
+  } finally {
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Canonical Memory Hall & asset versioning apply identically across Live Review (A), fresh customer site (B), and older customer snapshot (C)", async () => {
+  const { saasRepo, saasService, handler } = createSaasHarness();
+  const { license: licNew } = await saasService.adminCreateLicense({ customerName: "Neha", maxGenerations: 3 });
+  const { license: licOld } = await saasService.adminCreateLicense({ customerName: "LegacyCustomer", maxGenerations: 3 });
+
+  const actNew = await saasService.activateLicense({ licenseCode: licNew.accessCode });
+  assert.equal(actNew.ok, true);
+
+  // Scenario A: Current / Live Review Hall
+  const reviewWorldRes = await callHttp(handler, "GET", "/review/world.html");
+  const reviewHtml = Buffer.from(reviewWorldRes.body).toString("utf8");
+  assert.equal(reviewWorldRes.statusCode, 200);
+
+  // Scenario B: Generate a fresh customer website
+  const genRes = await callHttp(
+    handler,
+    "POST",
+    "/api/websites/generate",
+    {
+      personName: "Neha",
+      partnerName: "Rohan",
+      cards: [
+        { heading: "Happy Birthday Neha", message: "Fresh card 1", signature: "Rohan" },
+        { heading: "Always You", message: "Fresh card 2", signature: "Rohan" },
+      ],
+      photos: [{ slotIndex: 0, fileName: "neha.png", mimeType: "image/png", data: TINY_PNG_DATA_URL, title: "Neha Moment 1" }],
+    },
+    { cookie: `olw_saas_session=${encodeURIComponent(actNew.sessionToken)}` }
+  );
+  assert.equal(genRes.statusCode, 201);
+  const generated = JSON.parse(genRes.body);
+  const freshWorldRes = await callHttp(handler, "GET", generated.worldUrl);
+  const freshWorldTrailingRes = await callHttp(handler, "GET", `${generated.worldUrl}/`);
+  assert.equal(freshWorldRes.statusCode, 200);
+  assert.equal(freshWorldTrailingRes.statusCode, 200);
+  const freshHtml = Buffer.from(freshWorldRes.body).toString("utf8");
+
+  // Scenario C: Older customer website record (schemaVersion 3) preserves legacy snapshot content while serving identical canonical redesigned Hall
+  const oldWebsiteId = "11111111-1111-4111-8111-111111111111";
+  const oldSlug = "legacy-customer-01";
+  saasRepo.websitesById.set(oldWebsiteId, {
+    id: oldWebsiteId,
+    licenseId: licOld.id,
+    generationNumber: 1,
+    displayName: "Sana (Old)",
+    partnerName: "Kabir",
+    snapshotConfig: {
+      schemaVersion: 3,
+      personName: "Sana (Old)",
+      partnerName: "Kabir",
+      cards: [
+        { heading: "Old Letter 1", message: "Preserved legacy message 1", signature: "Kabir" },
+        { heading: "Old Letter 2", message: "Preserved legacy message 2", signature: "Kabir" },
+      ],
+      photos: [{ slotIndex: 0, url: "/api/media/legacy-customer-01/photo-01", title: "Legacy Photo 1" }],
+    },
+    status: "published",
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  saasRepo.linkBySlug.set(oldSlug, { websiteId: oldWebsiteId, licenseId: licOld.id, publicSlug: oldSlug, isActive: true, viewCount: 0 });
+  saasRepo.linkByWebsiteId.set(oldWebsiteId, saasRepo.linkBySlug.get(oldSlug));
+
+  const oldWorldRes = await callHttp(handler, "GET", `/website/${oldSlug}/world.html`);
+  assert.equal(oldWorldRes.statusCode, 200);
+  const oldHtml = Buffer.from(oldWorldRes.body).toString("utf8");
+  const oldPublicApi = await callHttp(handler, "GET", `/api/public/sites/${oldSlug}`);
+  assert.equal(oldPublicApi.statusCode, 200);
+  const oldSnapshot = JSON.parse(oldPublicApi.body);
+  assert.equal(oldSnapshot.personName, "Sana (Old)");
+  assert.equal(oldSnapshot.cards[0].message, "Preserved legacy message 1");
+  assert.equal(oldSnapshot.photos[0].url, "/api/media/legacy-customer-01/photo-01");
+
+  // All 3 scenarios serve the IDENTICAL canonical redesigned Hall + mobile landscape + versioned cache-busted assets
+  assert.equal(freshHtml, reviewHtml);
+  assert.equal(oldHtml, reviewHtml);
+  assert.match(freshHtml, /href="\/world\.css\?v=[^"]+"/);
+  assert.match(freshHtml, /src="\/worldMain\.js\?v=[^"]+"/);
+  assert.match(freshHtml, /id="mobile-rotate-overlay"/);
+  assert.match(freshHtml, /"\/MemoryHall\.js":\s*"\/MemoryHall\.js\?v=[^"]+"/);
+  assert.match(freshHtml, /"\/FloralDecor\.js":\s*"\/FloralDecor\.js\?v=[^"]+"/);
+  assert.match(freshHtml, /"\/mobileLandscape\.js":\s*"\/mobileLandscape\.js\?v=[^"]+"/);
+
+  // Confirm root canonical assets + Vercel rewrites & cache headers all resolve cleanly
+  for (const assetPath of [
+    "/world.css?v=20261221",
+    "/worldMain.js?v=20261221",
+    "/MemoryHall.js?v=20261221",
+    "/FloralDecor.js?v=20261221",
+    "/CharacterController.js?v=20261221",
+    "/mobileLandscape.js?v=20261221",
+    "/publicSiteLoader.js?v=20261221",
+    "/styles.css?v=20261221",
+    "/main.js?v=20261221",
+    "/boy.glb",
+    "/girl.glb",
+    "/gift-box.glb",
+    "/portrait-artwork.jpg",
+    "/background-music.mp3",
+    "/review/entry.html",
+    `/website/${generated.publicSlug}/entry.html`,
+  ]) {
+    const res = await callHttp(handler, "GET", assetPath);
+    assert.equal(res.statusCode, 200, `${assetPath} must serve HTTP 200`);
+  }
+
+  const vercelCfg = JSON.parse(await fs.readFile(path.join(__dirname, "vercel.json"), "utf8"));
+  assert.ok(
+    vercelCfg.headers?.some(
+      (h) => String(h.source).includes("html") && h.headers?.some((kv) => kv.key === "Cache-Control" && /must-revalidate/i.test(kv.value))
+    ),
+    "vercel.json must revalidate HTML/CSS/JS assets cleanly on updates"
+  );
+});
+
+test("Studio required recipientGender selection, backend persistence across male/female sites, and legacy website fallback", async () => {
+  const studioHtml = await fs.readFile(path.join(__dirname, "studio.html"), "utf8");
+  assert.match(studioHtml, /Who is receiving this gift\?/);
+  assert.match(studioHtml, /id="recipient-gender-male"[^>]*value="male"[^>]*required/);
+  assert.match(studioHtml, /id="recipient-gender-female"[^>]*value="female"[^>]*required/);
+
+  const { validateCustomizationFields } = await import("./mediaValidation.js");
+  assert.equal(validateCustomizationFields({
+    personName: "Aarav",
+    partnerName: "Meera",
+    recipientGender: "male",
+    cards: [
+      { heading: "Wish", message: "Happy Birthday!" },
+      { heading: "You", message: "Best friend forever." },
+    ],
+  }).cleaned.recipientGender, "male");
+
+  assert.equal(validateCustomizationFields({
+    personName: "Meera",
+    partnerName: "Aarav",
+    cards: [
+      { heading: "Wish", message: "Happy Birthday!" },
+      { heading: "You", message: "Best friend forever." },
+    ],
+  }).cleaned.recipientGender, "female");
+
+  assert.equal(validateCustomizationFields({
+    personName: "Meera",
+    partnerName: "Aarav",
+    recipientGender: "invalid-value",
+    cards: [
+      { heading: "Wish", message: "Happy Birthday!" },
+      { heading: "You", message: "Best friend forever." },
+    ],
+  }).valid, false);
+
+  const { saasService: saas, saasRepo, handler } = createSaasHarness();
+  const licRes = await saas.adminCreateLicense({
+    customerName: "Zayd",
+    maxGenerations: 3,
+    baseUrl: "https://wish-rouge-tau.vercel.app",
+  });
+  const urlToken = decodeURIComponent(licRes.license.customerPath.split("/").pop());
+  const actRes = await callHttp(handler, "POST", "/api/license/activate", {
+    licenseCode: licRes.license.accessCode,
+    urlToken,
+  });
+  const cookieHeader = cookiePairHeader(actRes.headers["set-cookie"] || actRes.headers["Set-Cookie"]);
+
+  // Mock Studio DOM WITH real <INPUT> radio elements so required recipientGender validation runs live
+  const makeEl = (tagName = "div", value = "") => {
+    const listeners = new Map();
+    const classes = new Set();
+    return {
+      tagName: tagName.toUpperCase(),
+      value,
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      checked: false,
+      href: "",
+      files: [],
+      dataset: {},
+      style: { setProperty() {}, overflow: "" },
+      classList: {
+        add: (...c) => c.forEach((k) => classes.add(k)),
+        remove: (...c) => c.forEach((k) => classes.delete(k)),
+        toggle: (k, f) => (f ? classes.add(k) : classes.delete(k)),
+        contains: (k) => classes.has(k),
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, eventObj = {}) {
+        const ev = {
+          preventDefaultCalled: false,
+          stopPropagationCalled: false,
+          preventDefault() { this.preventDefaultCalled = true; },
+          stopPropagation() { this.stopPropagationCalled = true; },
+          currentTarget: this,
+          target: this,
+          ...eventObj,
+        };
+        for (const fn of listeners.get(type) || []) fn(ev);
+        return ev;
+      },
+      closest: () => null,
+      getAttribute: () => null,
+      removeAttribute: () => {},
+      appendChild: () => {},
+      blur: () => {},
+      focus: () => {},
+      select: () => {},
+    };
+  };
+
+  const els = new Map();
+  const el = (id, tag = "div", val = "") => {
+    if (!els.has(id)) els.set(id, makeEl(tag, val));
+    return els.get(id);
+  };
+  el("person-name-input", "INPUT", "Zayd");
+  el("partner-name-input", "INPUT", "Noor");
+  el("recipient-gender-male", "INPUT", "male");
+  el("recipient-gender-female", "INPUT", "female");
+  el("card1-heading-input", "INPUT", "Happy Birthday Zayd");
+  el("card1-message-input", "TEXTAREA", "May your year shine.");
+  el("card1-secondary-input", "TEXTAREA", "Warmth");
+  el("card1-signature-input", "INPUT", "Noor");
+  el("card2-heading-input", "INPUT", "About You");
+  el("card2-message-input", "TEXTAREA", "So grateful for you.");
+  el("card2-secondary-input", "TEXTAREA", "Always");
+  el("card2-signature-input", "INPUT", "Yours");
+  el("proposal-question-input", "INPUT", "Be Mine?");
+  el("proposal-description-input", "TEXTAREA", "Forever.");
+  el("proposal-yes-input", "INPUT", "YES");
+  el("proposal-no-input", "INPUT", "NO");
+  el("celebration-heading-input", "INPUT", "Celebration!");
+  el("celebration-message-input", "TEXTAREA", "Together always.");
+  el("card-theme-hex", "INPUT", "#064E3B");
+  el("card-theme-picker", "INPUT", "#064e3b");
+  el("create-website-btn", "BUTTON", "");
+  el("customization-form", "FORM", "");
+
+  const apiLog = [];
+  const origWin = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+  globalThis.document = {
+    body: { style: {} },
+    getElementById: (id) => el(id),
+    querySelectorAll: () => [],
+    createElement: (t) => makeEl(t),
+  };
+  globalThis.window = {
+    location: { pathname: `/customer/${urlToken}/studio`, search: "", origin: "https://wish-rouge-tau.vercel.app", replace() {} },
+    innerWidth: 1280,
+    addEventListener: () => {},
+    open: () => null,
+    setTimeout,
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    const rawUrl = String(url);
+    apiLog.push(rawUrl);
+    const parsed = new URL(rawUrl, "https://wish-rouge-tau.vercel.app");
+    const method = (init?.method || "GET").toUpperCase();
+    const body = init?.body ? JSON.parse(init.body) : undefined;
+    const res = await callHttp(handler, method, parsed.pathname + parsed.search, body, { cookie: cookieHeader });
+    return new Response(res.body, { status: res.statusCode, headers: { "content-type": "application/json" } });
+  };
+
+  let ctrl = null;
+  try {
+    const { StudioController } = await import("./studio.js");
+    ctrl = new StudioController();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. Clicking Generate with neither Male nor Female selected is blocked & displays required error
+    const genBtn = el("create-website-btn");
+    genBtn.dispatch("pointerdown");
+    genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(apiLog.filter((u) => u.includes("/api/websites/generate")).length, 0);
+    assert.match(el("recipient-gender-error").textContent, /select who is receiving this gift/i);
+    assert.equal(el("recipient-gender-error").hidden, false);
+
+    // 2. Select Male & generate -> persists recipientGender = "male" in generated website & public API
+    el("recipient-gender-male").checked = true;
+    el("recipient-gender-female").checked = false;
+    el("recipient-gender-male").dispatch("change");
+    assert.equal(ctrl.buildTemporaryReviewPacket().draftConfig.recipientGender, "male");
+
+    await new Promise((r) => setTimeout(r, 1250));
+    genBtn.dispatch("pointerdown");
+    genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(ctrl.generatedWebsites.length, 1);
+    const maleSlug = ctrl.generatedWebsites[0].publicSlug;
+    const pubMale = JSON.parse((await callHttp(handler, "GET", `/api/public/sites/${maleSlug}`)).body);
+    assert.equal(pubMale.recipientGender, "male");
+
+    // 3. Apply public data to world document -> preserves recipientGender = "male"
+    const { applyCustomerToWorldDocument } = await import("./publicSiteLoader.js");
+    const mockWorldDoc = {
+      title: "",
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => ({ className: "", textContent: "" }),
+      documentElement: { style: { setProperty() {} } },
+    };
+    assert.equal(applyCustomerToWorldDocument(mockWorldDoc, pubMale).recipientGender, "male");
+
+    // 4. Generate Version 2 as Female -> persists "female" & Draft loader restores Male when reloading Version 1
+    el("recipient-gender-male").checked = false;
+    el("recipient-gender-female").checked = true;
+    el("recipient-gender-female").dispatch("change");
+    await new Promise((r) => setTimeout(r, 1250));
+    genBtn.dispatch("pointerdown");
+    genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+    await new Promise((r) => setTimeout(r, 60));
+
+    const femaleSlug = ctrl.generatedWebsites[0].publicSlug;
+    const pubFemale = JSON.parse((await callHttp(handler, "GET", `/api/public/sites/${femaleSlug}`)).body);
+    assert.equal(pubFemale.recipientGender, "female");
+    assert.equal(applyCustomerToWorldDocument(mockWorldDoc, pubFemale).recipientGender, "female");
+
+    await ctrl.loadWebsiteVersionIntoDraft(maleSlug, 1);
+    assert.equal(el("recipient-gender-male").checked, true);
+    assert.equal(el("recipient-gender-female").checked, false);
+
+    // 5. Legacy snapshot with NO recipientGender falls back cleanly to "female"
+    const legacySlug = "w-legacy-no-gender";
+    const legacyId = "web-legacy-no-gender";
+    saasRepo.websitesById.set(legacyId, {
+      id: legacyId,
+      licenseId: licRes.license.id,
+      publicSlug: legacySlug,
+      generationNumber: 3,
+      displayName: "Tara",
+      partnerName: "Dev",
+      snapshotConfig: {
+        schemaVersion: 4,
+        personName: "Tara",
+        partnerName: "Dev",
+        cards: [{ heading: "Hi", message: "Legacy birthday" }, { heading: "You", message: "Forever" }],
+      },
+      status: "published",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    });
+    saasRepo.linkBySlug.set(legacySlug, { websiteId: legacyId, licenseId: licRes.license.id, publicSlug: legacySlug, isActive: true, viewCount: 0 });
+    const pubLegacy = JSON.parse((await callHttp(handler, "GET", `/api/public/sites/${legacySlug}`)).body);
+    assert.equal(pubLegacy.recipientGender, "female");
+    assert.equal(applyCustomerToWorldDocument(mockWorldDoc, pubLegacy).recipientGender, "female");
+  } finally {
+    ctrl?.reviewChannel?.close?.();
+    globalThis.window = origWin;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Admin customerName transfer, top character-control placement, full entry+world customization transfer, and strict customer draft isolation", async () => {
+  const studioHtml = await fs.readFile(path.join(__dirname, "studio.html"), "utf8");
+  const genderIdx = studioHtml.indexOf('id="recipient-gender-field"');
+  const personInputIdx = studioHtml.indexOf('id="person-name-input"');
+  assert.ok(genderIdx > 0 && personInputIdx > genderIdx, "Character control selector must appear clearly near the top of Section 01");
+
+  const { saasService: saas, saasRepo, handler } = createSaasHarness();
+  const licA = await saas.adminCreateLicense({ customerName: "Rahul", maxGenerations: 3, baseUrl: "https://wish-rouge-tau.vercel.app" });
+  const licB = await saas.adminCreateLicense({ customerName: "Priya", maxGenerations: 3, baseUrl: "https://wish-rouge-tau.vercel.app" });
+  const tokA = decodeURIComponent(licA.license.customerPath.split("/").pop());
+  const tokB = decodeURIComponent(licB.license.customerPath.split("/").pop());
+
+  const actA = await callHttp(handler, "POST", "/api/license/activate", { licenseCode: licA.license.accessCode, urlToken: tokA });
+  const actB = await callHttp(handler, "POST", "/api/license/activate", { licenseCode: licB.license.accessCode, urlToken: tokB });
+  const cookieA = cookiePairHeader(actA.headers["set-cookie"] || actA.headers["Set-Cookie"]);
+  const cookieB = cookiePairHeader(actB.headers["set-cookie"] || actB.headers["Set-Cookie"]);
+
+  const sharedSessionStore = new Map();
+  const origSession = globalThis.sessionStorage;
+  globalThis.sessionStorage = {
+    getItem: (k) => (sharedSessionStore.has(k) ? sharedSessionStore.get(k) : null),
+    setItem: (k, v) => sharedSessionStore.set(k, String(v)),
+    removeItem: (k) => sharedSessionStore.delete(k),
+  };
+
+  const makeMockNode = (tagName = "div", value = "") => {
+    const listeners = new Map();
+    const classes = new Set();
+    const attrs = new Map();
+    const styles = new Map();
+    return {
+      tagName: tagName.toUpperCase(),
+      value,
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      checked: false,
+      href: "",
+      files: [],
+      dataset: {},
+      style: {
+        setProperty: (k, v) => styles.set(k, v),
+        getPropertyValue: (k) => styles.get(k) || "",
+        overflow: "",
+      },
+      classList: {
+        add: (...c) => c.forEach((k) => classes.add(k)),
+        remove: (...c) => c.forEach((k) => classes.delete(k)),
+        toggle: (k, f) => (f ? classes.add(k) : classes.delete(k)),
+        contains: (k) => classes.has(k),
+      },
+      addEventListener: (t, fn) => {
+        if (!listeners.has(t)) listeners.set(t, []);
+        listeners.get(t).push(fn);
+      },
+      dispatch(t, evObj = {}) {
+        const ev = {
+          preventDefaultCalled: false,
+          preventDefault() { this.preventDefaultCalled = true; },
+          currentTarget: this,
+          target: this,
+          ...evObj,
+        };
+        for (const fn of listeners.get(t) || []) fn(ev);
+        return ev;
+      },
+      closest: () => null,
+      getAttribute: (k) => attrs.get(k) || null,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      appendChild: () => {},
+      querySelector: () => null,
+      focus: () => {},
+      select: () => {},
+      _styles: styles,
+      _classes: classes,
+    };
+  };
+
+  const runCustomerStudio = async ({ token, cookie, partnerName, gender, hex, heading1, propQ, celebH }) => {
+    const map = new Map();
+    const get = (id, tag = "div", val = "") => {
+      if (!map.has(id)) map.set(id, makeMockNode(tag, val));
+      return map.get(id);
+    };
+    // Simulate default HTML initial value "Someone Special" so Admin Customer Name transfers automatically
+    get("person-name-input", "INPUT", "Someone Special");
+    get("partner-name-input", "INPUT", partnerName);
+    get("recipient-gender-male", "INPUT", "male");
+    get("recipient-gender-female", "INPUT", "female");
+    get("card1-heading-input", "INPUT", heading1);
+    get("card1-message-input", "TEXTAREA", `Heartfelt wishes (${heading1})`);
+    get("card1-secondary-input", "TEXTAREA", "Second note");
+    get("card1-signature-input", "INPUT", partnerName);
+    get("card2-heading-input", "INPUT", "About You");
+    get("card2-message-input", "TEXTAREA", "Every memory matters.");
+    get("card2-secondary-input", "TEXTAREA", "Always");
+    get("card2-signature-input", "INPUT", partnerName);
+    get("proposal-question-input", "INPUT", propQ);
+    get("proposal-description-input", "TEXTAREA", "Forever desc");
+    get("proposal-yes-input", "INPUT", "YES!");
+    get("proposal-no-input", "INPUT", "NO");
+    get("celebration-heading-input", "INPUT", celebH);
+    get("celebration-message-input", "TEXTAREA", "Celebrate forever!");
+    get("card-theme-hex", "INPUT", hex);
+    get("card-theme-picker", "INPUT", hex.toLowerCase());
+    get("create-website-btn", "BUTTON", "");
+    get("customization-form", "FORM", "");
+
+    const origW = globalThis.window;
+    const origD = globalThis.document;
+    const origF = globalThis.fetch;
+    globalThis.document = {
+      body: makeMockNode("BODY"),
+      getElementById: (id) => get(id),
+      querySelectorAll: () => [],
+      createElement: (t) => makeMockNode(t),
+    };
+    globalThis.window = {
+      location: { pathname: `/customer/${token}/studio`, search: "", origin: "https://wish-rouge-tau.vercel.app", replace() {} },
+      innerWidth: 1280,
+      addEventListener: () => {},
+      open: () => null,
+      setTimeout,
+    };
+    globalThis.fetch = async (url, init = {}) => {
+      const u = new URL(String(url), "https://wish-rouge-tau.vercel.app");
+      const m = (init?.method || "GET").toUpperCase();
+      const b = init?.body ? JSON.parse(init.body) : undefined;
+      const r = await callHttp(handler, m, u.pathname + u.search, b, { cookie });
+      return new Response(r.body, { status: r.statusCode, headers: { "content-type": "application/json" } });
+    };
+
+    const { StudioController } = await import("./studio.js");
+    const ctrl = new StudioController();
+    try {
+      await new Promise((r) => setTimeout(r, 35));
+      const transferredPersonName = get("person-name-input").value;
+      const countBeforeGenerate = saasRepo.websitesById.size;
+
+      get("card-theme-hex").value = hex;
+      get("card-theme-hex").dispatch("input");
+      get(gender === "male" ? "recipient-gender-male" : "recipient-gender-female").checked = true;
+      get(gender === "male" ? "recipient-gender-male" : "recipient-gender-female").dispatch("change");
+
+      const genBtn = get("create-website-btn");
+      genBtn.dispatch("pointerdown");
+      genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+      await new Promise((r) => setTimeout(r, 70));
+
+      return {
+        transferredPersonName,
+        countBeforeGenerate,
+        slug: ctrl.generatedWebsites[0]?.publicSlug,
+      };
+    } finally {
+      ctrl.reviewChannel?.close?.();
+      globalThis.window = origW;
+      globalThis.document = origD;
+      globalThis.fetch = origF;
+    }
+  };
+
+  try {
+    const resA = await runCustomerStudio({
+      token: tokA,
+      cookie: cookieA,
+      partnerName: "Ananya",
+      gender: "male",
+      hex: "#7F1D1D",
+      heading1: "Happy Birthday Rahul",
+      propQ: "Rahul, Stay Forever?",
+      celebH: "Rahul Said YES!",
+    });
+    assert.equal(resA.transferredPersonName, "Rahul", "Admin Customer Name must transfer automatically into Studio");
+    assert.equal(resA.countBeforeGenerate, 0, "Nothing saved to DB before Generate click");
+
+    const resB = await runCustomerStudio({
+      token: tokB,
+      cookie: cookieB,
+      partnerName: "Kabir",
+      gender: "female",
+      hex: "#064E3B",
+      heading1: "Happy Birthday Priya",
+      propQ: "Priya, Be Mine?",
+      celebH: "Priya Said YES!",
+    });
+    assert.equal(resB.transferredPersonName, "Priya", "Customer B receives Priya, isolated from Rahul");
+    assert.equal(resB.countBeforeGenerate, 1, "Only Customer A exists before Customer B clicks Generate");
+
+    // Verify scoped temporary review storage never mixed Customer A and Customer B
+    const { fetchTemporaryReviewSite, applyCustomerToEntryDocument, applyCustomerToWorldDocument } = await import("./publicSiteLoader.js");
+    const reviewA = await fetchTemporaryReviewSite.call(null, { timeoutMs: 10 });
+    assert.equal(reviewA, null); // unscoped global window without ?scope= does not leak Customer A/B scoped drafts!
+
+    const origW2 = globalThis.window;
+    globalThis.window = { location: { pathname: "/review", search: `?scope=${tokA}` }, setTimeout, clearTimeout };
+    const scopedReviewA = await fetchTemporaryReviewSite({ timeoutMs: 15 });
+    globalThis.window = { location: { pathname: "/review", search: `?scope=${tokB}` }, setTimeout, clearTimeout };
+    const scopedReviewB = await fetchTemporaryReviewSite({ timeoutMs: 15 });
+    globalThis.window = origW2;
+    assert.equal(scopedReviewA.personName, "Rahul");
+    assert.equal(scopedReviewA.recipientGender, "male");
+    assert.equal(scopedReviewB.personName, "Priya");
+    assert.equal(scopedReviewB.recipientGender, "female");
+
+    // Verify published API + Entry hydration + World hydration match each customer independently
+    const pubA = JSON.parse((await callHttp(handler, "GET", `/api/public/sites/${resA.slug}`)).body);
+    const pubB = JSON.parse((await callHttp(handler, "GET", `/api/public/sites/${resB.slug}`)).body);
+
+    const buildEntryDoc = () => {
+      const root = makeMockNode("HTML");
+      const metaTheme = makeMockNode("META");
+      const eyebrow = makeMockNode("P");
+      return {
+        title: "",
+        documentElement: root,
+        querySelector: (sel) => (sel === 'meta[name="theme-color"]' ? metaTheme : sel === ".stage-header .eyebrow" ? eyebrow : null),
+        _metaTheme: metaTheme,
+        _eyebrow: eyebrow,
+      };
+    };
+    const buildWorldDoc = () => {
+      const root = makeMockNode("HTML");
+      const body = makeMockNode("BODY");
+      const grid = makeMockNode("DIV");
+      const metaTheme = makeMockNode("META");
+      const qHeading = makeMockNode("H2");
+      const cHeading = makeMockNode("H2");
+      const bdayMsg = makeMockNode("P");
+      const els = new Map([
+        ["proposal-question-heading", qHeading],
+        ["celebration-heading", cHeading],
+      ]);
+      return {
+        title: "",
+        documentElement: root,
+        body,
+        getElementById: (id) => els.get(id) || null,
+        querySelector: (sel) => (sel === ".letters-grid" ? grid : sel === 'meta[name="theme-color"]' ? metaTheme : sel === ".birthday-message" ? bdayMsg : null),
+        querySelectorAll: () => [],
+        createElement: (t) => makeMockNode(t),
+        _grid: grid,
+        _metaTheme: metaTheme,
+        _qHeading: qHeading,
+        _cHeading: cHeading,
+        _bdayMsg: bdayMsg,
+      };
+    };
+
+    const entryDocA = buildEntryDoc();
+    applyCustomerToEntryDocument(entryDocA, pubA);
+    assert.match(entryDocA.title, /Rahul/);
+    assert.match(entryDocA._eyebrow.textContent, /Rahul/);
+    assert.equal(entryDocA._metaTheme.getAttribute("content"), "#7f1d1d");
+
+    const worldDocA = buildWorldDoc();
+    const outA = applyCustomerToWorldDocument(worldDocA, pubA);
+    assert.equal(outA.recipientGender, "male");
+    assert.match(worldDocA.title, /Rahul/);
+    assert.equal(worldDocA._bdayMsg.textContent, "Happy Birthday Rahul!");
+    assert.equal(worldDocA._qHeading.textContent, "Rahul, Stay Forever?");
+    assert.equal(worldDocA._cHeading.textContent, "Rahul Said YES!");
+    assert.equal(worldDocA.body._classes.has("has-customer-theme"), true);
+    assert.equal(worldDocA.documentElement._styles.get("--ct-primary"), "#7f1d1d");
+    assert.equal(worldDocA._grid._styles.get("--ct-primary"), "#7f1d1d");
+
+    const worldDocB = buildWorldDoc();
+    const outB = applyCustomerToWorldDocument(worldDocB, pubB);
+    assert.equal(outB.recipientGender, "female");
+    assert.equal(worldDocB._bdayMsg.textContent, "Happy Birthday Priya!");
+    assert.equal(worldDocB.documentElement._styles.get("--ct-primary"), "#064e3b");
+  } finally {
+    globalThis.sessionStorage = origSession;
+  }
 });

@@ -55,9 +55,31 @@ export function buildSaasStoragePath(licenseId, websiteId, slotKey, ext = "") {
   return `${licenseId}/${websiteId}/${slotKey}${safeExt}`;
 }
 
+async function runWithKeyLock(lockMap, key, fn) {
+  const lockKey = String(key || "default");
+  const prev = lockMap.get(lockKey) || Promise.resolve();
+  let release;
+  const next = new Promise((resolve) => {
+    release = resolve;
+  });
+  const queued = prev.then(() => next);
+  lockMap.set(lockKey, queued);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (lockMap.get(lockKey) === queued) {
+      lockMap.delete(lockKey);
+    }
+  }
+}
+
 export class MockSaasRepository {
-  constructor({ persistenceDir = null } = {}) {
+  constructor({ persistenceDir = null, maxAttempts = 3, lockoutMs = 15 * 60 * 1000 } = {}) {
     this.persistenceDir = persistenceDir;
+    this.maxAttempts = Math.max(1, Number(maxAttempts) || 3);
+    this.lockoutMs = Math.max(100, Number(lockoutMs) || 15 * 60 * 1000);
     this.licensesById = new Map();
     this.licenseIdByUrlTokenHash = new Map();
     this.licenseIdByCodeHash = new Map();
@@ -67,6 +89,8 @@ export class MockSaasRepository {
     this.linkByWebsiteId = new Map();
     this.reservations = new Map();
     this.mediaByKey = new Map();
+    this.attemptLimitsByScope = new Map();
+    this._activationLocks = new Map();
     this._loaded = false;
   }
 
@@ -98,6 +122,15 @@ export class MockSaasRepository {
       for (const m of parsed.media || []) {
         this.mediaByKey.set(`${m.websiteId}/${m.slotKey}`, { meta: m, bytes: null });
       }
+      for (const lim of parsed.attemptLimits || []) {
+        if (lim?.scopeKey) {
+          this.attemptLimitsByScope.set(lim.scopeKey, {
+            failedAttempts: Number(lim.failedAttempts || 0),
+            lastFailedAt: lim.lastFailedAt || null,
+            lockedUntil: lim.lockedUntil || null,
+          });
+        }
+      }
     } catch {
       // Fresh empty mock repository
     }
@@ -121,6 +154,10 @@ export class MockSaasRepository {
           websites: Array.from(this.websitesById.values()),
           links: Array.from(this.linkBySlug.values()),
           media: mediaMeta,
+          attemptLimits: Array.from(this.attemptLimitsByScope.entries()).map(([scopeKey, val]) => ({
+            scopeKey,
+            ...val,
+          })),
         },
         null,
         2
@@ -230,6 +267,9 @@ export class MockSaasRepository {
       lic.revokedAt = null;
     }
     lic.updatedAt = new Date().toISOString();
+    lic.failedAttempts = 0;
+    lic.lastFailedAt = null;
+    lic.lockedUntil = null;
     this.licenseIdByCodeHash.set(newCodeHash, lic.id);
     for (const sess of this.sessionsByTokenHash.values()) {
       if (sess.licenseId === licenseId && sess.isActive) {
@@ -246,43 +286,168 @@ export class MockSaasRepository {
     expectedLicenseId = null,
     expectedUrlTokenHash = null,
     sessionRecord,
+    clientIp = "",
   }) {
-    await this.ensureLoaded();
-    const lic = await this.findLicenseByCodeHash(codeHash, expectedLicenseId, expectedUrlTokenHash);
-    if (!lic) {
-      return { ok: false, errorCode: "INVALID_LICENSE", errorMessage: "Invalid customer access code for this link." };
-    }
-    if (lic.activationStatus === "disabled" || lic.activationStatus === "revoked") {
-      return {
-        ok: false,
-        errorCode: `LICENSE_${lic.activationStatus.toUpperCase()}`,
-        errorMessage: `This license has been ${lic.activationStatus}. Contact administrator.`,
-      };
-    }
-    const storedLic = this.licensesById.get(lic.id);
-    if (storedLic.activationStatus === "issued") {
-      storedLic.activationStatus = "active";
-      storedLic.activatedAt = storedLic.activatedAt || new Date().toISOString();
-      storedLic.updatedAt = new Date().toISOString();
-    }
-    const storedSess = structuredClone(sessionRecord);
-    storedSess.licenseId = storedLic.id;
-    this.sessionsByTokenHash.set(storedSess.sessionTokenHash, storedSess);
-    await this._persist();
+    const scopeKey = expectedUrlTokenHash
+      ? `tok:${expectedUrlTokenHash}`
+      : expectedLicenseId
+        ? `id:${expectedLicenseId}`
+        : `ip:${clientIp || "local"}`;
 
-    const websites = await this.listWebsitesForLicense(storedLic.id);
-    return {
-      ok: true,
-      license: structuredClone(storedLic),
-      session: storedSess,
-      websites,
-    };
+    return runWithKeyLock(this._activationLocks, scopeKey, async () => {
+      await this.ensureLoaded();
+      const now = Date.now();
+      const maxAttempts = this.maxAttempts;
+      const lockoutMs = this.lockoutMs;
+
+      let storedLic = null;
+      if (expectedLicenseId || expectedUrlTokenHash) {
+        if (expectedLicenseId) {
+          const byId = this.licensesById.get(expectedLicenseId) || null;
+          if (byId && (!expectedUrlTokenHash || byId.urlTokenHash === expectedUrlTokenHash)) {
+            storedLic = byId;
+          }
+        } else if (expectedUrlTokenHash) {
+          const idByTok = this.licenseIdByUrlTokenHash.get(expectedUrlTokenHash);
+          storedLic = idByTok ? this.licensesById.get(idByTok) || null : null;
+        }
+      }
+
+      if (storedLic) {
+        const lockedMs = storedLic.lockedUntil ? Date.parse(storedLic.lockedUntil) : 0;
+        if (lockedMs > now) {
+          return {
+            ok: false,
+            errorCode: "ACCESS_LOCKED",
+            retryAfterSec: Math.max(1, Math.ceil((lockedMs - now) / 1000)),
+            errorMessage: "Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.",
+          };
+        }
+        if (lockedMs && lockedMs <= now) {
+          storedLic.failedAttempts = 0;
+          storedLic.lastFailedAt = null;
+          storedLic.lockedUntil = null;
+        }
+
+        if (!codeHash || codeHash !== storedLic.codeHash) {
+          const nextAttempts = Number(storedLic.failedAttempts || 0) + 1;
+          storedLic.failedAttempts = nextAttempts;
+          storedLic.lastFailedAt = new Date(now).toISOString();
+          if (nextAttempts >= maxAttempts) {
+            storedLic.lockedUntil = new Date(now + lockoutMs).toISOString();
+            await this._persist();
+            return {
+              ok: false,
+              errorCode: "ACCESS_LOCKED",
+              retryAfterSec: Math.max(1, Math.ceil(lockoutMs / 1000)),
+              errorMessage: "Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.",
+            };
+          }
+          await this._persist();
+          return {
+            ok: false,
+            errorCode: "INVALID_LICENSE",
+            attemptsRemaining: Math.max(0, maxAttempts - nextAttempts),
+            errorMessage: "Invalid customer access code or link.",
+          };
+        }
+      } else {
+        let scopeEntry = this.attemptLimitsByScope.get(scopeKey) || {
+          failedAttempts: 0,
+          lastFailedAt: null,
+          lockedUntil: null,
+        };
+        const scopeLockedMs = scopeEntry.lockedUntil ? Date.parse(scopeEntry.lockedUntil) : 0;
+        if (scopeLockedMs > now) {
+          return {
+            ok: false,
+            errorCode: "ACCESS_LOCKED",
+            retryAfterSec: Math.max(1, Math.ceil((scopeLockedMs - now) / 1000)),
+            errorMessage: "Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.",
+          };
+        }
+        if (scopeLockedMs && scopeLockedMs <= now) {
+          scopeEntry = { failedAttempts: 0, lastFailedAt: null, lockedUntil: null };
+        }
+
+        if (!expectedLicenseId && !expectedUrlTokenHash && codeHash) {
+          const idByCode = this.licenseIdByCodeHash.get(codeHash);
+          storedLic = idByCode ? this.licensesById.get(idByCode) || null : null;
+        }
+
+        if (!storedLic) {
+          const nextAttempts = Number(scopeEntry.failedAttempts || 0) + 1;
+          scopeEntry.failedAttempts = nextAttempts;
+          scopeEntry.lastFailedAt = new Date(now).toISOString();
+          if (nextAttempts >= maxAttempts) {
+            scopeEntry.lockedUntil = new Date(now + lockoutMs).toISOString();
+            this.attemptLimitsByScope.set(scopeKey, scopeEntry);
+            await this._persist();
+            return {
+              ok: false,
+              errorCode: "ACCESS_LOCKED",
+              retryAfterSec: Math.max(1, Math.ceil(lockoutMs / 1000)),
+              errorMessage: "Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.",
+            };
+          }
+          this.attemptLimitsByScope.set(scopeKey, scopeEntry);
+          await this._persist();
+          return {
+            ok: false,
+            errorCode: "INVALID_LICENSE",
+            attemptsRemaining: Math.max(0, maxAttempts - nextAttempts),
+            errorMessage: "Invalid customer access code or link.",
+          };
+        }
+
+        const licLockedMs = storedLic.lockedUntil ? Date.parse(storedLic.lockedUntil) : 0;
+        if (licLockedMs > now) {
+          return {
+            ok: false,
+            errorCode: "ACCESS_LOCKED",
+            retryAfterSec: Math.max(1, Math.ceil((licLockedMs - now) / 1000)),
+            errorMessage: "Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.",
+          };
+        }
+      }
+
+      this.attemptLimitsByScope.delete(scopeKey);
+      if (storedLic.activationStatus === "disabled" || storedLic.activationStatus === "revoked") {
+        await this._persist();
+        return {
+          ok: false,
+          errorCode: `LICENSE_${storedLic.activationStatus.toUpperCase()}`,
+          errorMessage: `This license has been ${storedLic.activationStatus}. Contact administrator.`,
+        };
+      }
+
+      storedLic.failedAttempts = 0;
+      storedLic.lastFailedAt = null;
+      storedLic.lockedUntil = null;
+      if (storedLic.activationStatus === "issued") {
+        storedLic.activationStatus = "active";
+        storedLic.activatedAt = storedLic.activatedAt || new Date(now).toISOString();
+      }
+      storedLic.updatedAt = new Date(now).toISOString();
+      const storedSess = structuredClone(sessionRecord);
+      storedSess.licenseId = storedLic.id;
+      this.sessionsByTokenHash.set(storedSess.sessionTokenHash, storedSess);
+      await this._persist();
+
+      const websites = await this.listWebsitesForLicense(storedLic.id);
+      return {
+        ok: true,
+        license: structuredClone(storedLic),
+        session: storedSess,
+        websites,
+      };
+    });
   }
 
   async findValidSessionByTokenHash(sessionTokenHash, { expectedUrlTokenHash = null, expectedLicenseId = null } = {}) {
     await this.ensureLoaded();
     const sess = this.sessionsByTokenHash.get(sessionTokenHash);
-    if (!sess || !sess.isActive) return null;
+    if (!sess || !sess.isActive || sess.revokedAt) return null;
     if (new Date(sess.expiresAt).getTime() <= Date.now()) return null;
     const lic = this.licensesById.get(sess.licenseId);
     if (!lic || lic.activationStatus === "disabled" || lic.activationStatus === "revoked") return null;
@@ -347,6 +512,8 @@ export class MockSaasRepository {
           generationNumber: w.generationNumber,
           displayName: w.displayName,
           partnerName: w.partnerName,
+          status: w.status || "published",
+          isActive: link ? link.isActive !== false : true,
           publicSlug: link?.publicSlug || null,
           publicUrl: link?.publicSlug ? `/website/${link.publicSlug}` : null,
           worldUrl: link?.publicSlug ? `/website/${link.publicSlug}/world.html` : null,
@@ -354,7 +521,7 @@ export class MockSaasRepository {
         });
       }
     }
-    results.sort((a, b) => a.generationNumber - b.generationNumber);
+    results.sort((a, b) => (b.generationNumber - a.generationNumber) || (Date.parse(b.createdAt || "") - Date.parse(a.createdAt || "")));
     return results;
   }
 
@@ -740,14 +907,26 @@ async function nodeHttpsFetch(input, init = {}, { timeoutMs = 15_000 } = {}) {
 }
 
 export class SupabaseSaasRepository {
-  constructor({ supabaseUrl, apiKey, serviceRoleKey = "", bucketName = SAAS_STORAGE_BUCKET, fetchImpl = null } = {}) {
+  constructor({
+    supabaseUrl,
+    apiKey,
+    serviceRoleKey = "",
+    bucketName = SAAS_STORAGE_BUCKET,
+    fetchImpl = null,
+    maxAttempts = 3,
+    lockoutMs = 15 * 60 * 1000,
+  } = {}) {
     this.baseUrl = String(supabaseUrl || "").replace(/\/$/, "");
     this.anonKey = String(apiKey || serviceRoleKey || "");
     this.apiKey = String(serviceRoleKey || apiKey || "");
     this.bucketName = bucketName;
     this.fetch = fetchImpl || null;
+    this.maxAttempts = Math.max(1, Number(maxAttempts) || 3);
+    this.lockoutMs = Math.max(100, Number(lockoutMs) || 15 * 60 * 1000);
     this._pendingCreates = new Map();
     this._completedCreates = new Map();
+    this._activationLocks = new Map();
+    this._fallbackAttemptLimits = new Map();
     this.client = this._makeClient();
     this.readClient = this._makeClient({}, { idempotent: true });
   }
@@ -762,16 +941,17 @@ export class SupabaseSaasRepository {
       }
     })();
 
+    const perAttemptTimeoutMs = process.env?.VERCEL ? 4_500 : 12_000;
     const doSingleAttempt = async (useHttpsFallback) => {
       if (this.fetch) {
         return await this.fetch(input, init);
       }
       if (useHttpsFallback) {
-        return await nodeHttpsFetch(input, init, { timeoutMs: 15_000 });
+        return await nodeHttpsFetch(input, init, { timeoutMs: perAttemptTimeoutMs });
       }
       const timeoutSignal =
         typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-          ? AbortSignal.timeout(15_000)
+          ? AbortSignal.timeout(perAttemptTimeoutMs)
           : null;
       const mergedInit =
         init?.signal || !timeoutSignal
@@ -1167,39 +1347,107 @@ export class SupabaseSaasRepository {
     return row ? this._rowToLicense(row) : null;
   }
 
-  async activateLicenseWithSession({ codeHash, expectedLicenseId = null, expectedUrlTokenHash = null, sessionRecord }) {
-    const { data, error } = await this.client.rpc("saas_activate_license", {
-      p_code_hash: codeHash,
-      p_session_token_hash: sessionRecord.sessionTokenHash,
-      p_recovery_code_hash: sessionRecord.recoveryCodeHash,
-      p_url_token_hash: expectedUrlTokenHash || null,
-      p_license_id: expectedLicenseId || null,
-      p_device_label: sessionRecord.deviceLabel || "Authorized Browser",
-      p_user_agent_hash: sessionRecord.userAgentHash || "",
-    });
-    if (error) throw this._diag("Supabase license activation failed", error);
-    const row = Array.isArray(data) ? data[0] : data;
-    if (!row || !row.ok) {
+  async activateLicenseWithSession({
+    codeHash,
+    expectedLicenseId = null,
+    expectedUrlTokenHash = null,
+    sessionRecord,
+    clientIp = "",
+  }) {
+    const scopeKey = expectedUrlTokenHash
+      ? `tok:${expectedUrlTokenHash}`
+      : expectedLicenseId
+        ? `id:${expectedLicenseId}`
+        : `ip:${clientIp || sessionRecord?.userAgentHash || "global"}`;
+
+    return runWithKeyLock(this._activationLocks, scopeKey, async () => {
+      const now = Date.now();
+      let entry = this._fallbackAttemptLimits.get(scopeKey) || { failedAttempts: 0, lockedUntilMs: 0 };
+      if (entry.lockedUntilMs > now) {
+        return {
+          ok: false,
+          errorCode: "ACCESS_LOCKED",
+          retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntilMs - now) / 1000)),
+          errorMessage: "Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.",
+        };
+      }
+      if (entry.lockedUntilMs && entry.lockedUntilMs <= now) {
+        entry = { failedAttempts: 0, lockedUntilMs: 0 };
+        this._fallbackAttemptLimits.delete(scopeKey);
+      }
+
+      const { data, error } = await this.client.rpc("saas_activate_license", {
+        p_code_hash: codeHash,
+        p_session_token_hash: sessionRecord.sessionTokenHash,
+        p_recovery_code_hash: sessionRecord.recoveryCodeHash,
+        p_url_token_hash: expectedUrlTokenHash || null,
+        p_license_id: expectedLicenseId || null,
+        p_device_label: sessionRecord.deviceLabel || "Authorized Browser",
+        p_user_agent_hash: sessionRecord.userAgentHash || "",
+      });
+      if (error) throw this._diag("Supabase license activation failed", error);
+      const row = Array.isArray(data) ? data[0] : data;
+      if (!row || !row.ok) {
+        const code = row?.error_code || "INVALID_LICENSE";
+        if (code === "ACCESS_LOCKED") {
+          const lockUntil = now + this.lockoutMs;
+          this._fallbackAttemptLimits.set(scopeKey, { failedAttempts: this.maxAttempts, lockedUntilMs: lockUntil });
+          return {
+            ok: false,
+            errorCode: "ACCESS_LOCKED",
+            retryAfterSec: Math.max(1, Math.ceil(this.lockoutMs / 1000)),
+            errorMessage:
+              row?.error_message ||
+              "Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.",
+          };
+        }
+        if (code === "LICENSE_DISABLED" || code === "LICENSE_REVOKED") {
+          return {
+            ok: false,
+            errorCode: code,
+            errorMessage: row?.error_message || "This license cannot be activated.",
+          };
+        }
+
+        const nextAttempts = Number(entry.failedAttempts || 0) + 1;
+        if (nextAttempts >= this.maxAttempts) {
+          this._fallbackAttemptLimits.set(scopeKey, {
+            failedAttempts: nextAttempts,
+            lockedUntilMs: now + this.lockoutMs,
+          });
+          return {
+            ok: false,
+            errorCode: "ACCESS_LOCKED",
+            retryAfterSec: Math.max(1, Math.ceil(this.lockoutMs / 1000)),
+            errorMessage:
+              "Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.",
+          };
+        }
+        this._fallbackAttemptLimits.set(scopeKey, { failedAttempts: nextAttempts, lockedUntilMs: 0 });
+        return {
+          ok: false,
+          errorCode: "INVALID_LICENSE",
+          attemptsRemaining: Math.max(0, this.maxAttempts - nextAttempts),
+          errorMessage: "Invalid customer access code or link.",
+        };
+      }
+
+      this._fallbackAttemptLimits.delete(scopeKey);
       return {
-        ok: false,
-        errorCode: row?.error_code || "INVALID_LICENSE",
-        errorMessage: row?.error_message || "Invalid customer access code for this link.",
+        ok: true,
+        license: {
+          id: row.license_id,
+          urlTokenPrefix: row.url_token_prefix || "",
+          codePrefix: row.code_prefix,
+          customerLabel: row.customer_label || "",
+          activationStatus: row.activation_status,
+          maxGenerations: Number(row.max_generations || 3),
+          generationsUsed: Number(row.generations_used || 0),
+        },
+        session: sessionRecord,
+        websites: Array.isArray(row.websites) ? row.websites : [],
       };
-    }
-    return {
-      ok: true,
-      license: {
-        id: row.license_id,
-        urlTokenPrefix: row.url_token_prefix || "",
-        codePrefix: row.code_prefix,
-        customerLabel: row.customer_label || "",
-        activationStatus: row.activation_status,
-        maxGenerations: Number(row.max_generations || 3),
-        generationsUsed: Number(row.generations_used || 0),
-      },
-      session: sessionRecord,
-      websites: Array.isArray(row.websites) ? row.websites : [],
-    };
+    });
   }
 
   async findValidSessionByTokenHash(sessionTokenHash, { expectedUrlTokenHash = null, expectedLicenseId = null } = {}) {
@@ -1208,7 +1456,11 @@ export class SupabaseSaasRepository {
       p_expected_url_token_hash: expectedUrlTokenHash || null,
       p_expected_license_id: expectedLicenseId || null,
     });
-    if (error || !data) return null;
+    if (error) {
+      console.error("[supabase:session]", redactDiagnosticText(error.message || "saas_validate_session failed"));
+      return null;
+    }
+    if (!data) return null;
     const row = Array.isArray(data) ? data[0] : data;
     if (!row || !row.valid) return null;
     return {
@@ -1267,7 +1519,9 @@ export class SupabaseSaasRepository {
 
   async listWebsitesForLicense(licenseId, { sessionTokenHash = null, adminJwt = null } = {}) {
     if (sessionTokenHash) {
-      const sess = await this.findValidSessionByTokenHash(sessionTokenHash);
+      const sess = await this.findValidSessionByTokenHash(sessionTokenHash, {
+        expectedLicenseId: licenseId || null,
+      });
       return sess?.websites || [];
     }
     const list = await this.listLicensesWithWebsites({ adminJwt });
@@ -1380,16 +1634,28 @@ export class SupabaseSaasRepository {
   async getPublishedWebsiteBySlug(publicSlug) {
     if (!isSafeIdentifier(publicSlug)) return null;
     const { data, error } = await this.readClient.rpc("saas_get_published_site", { p_slug: publicSlug });
-    if (error || !data) return null;
+    if (error) {
+      console.error("[supabase:public]", redactDiagnosticText(error.message || "saas_get_published_site failed"));
+      return null;
+    }
+    if (!data) return null;
     const row = Array.isArray(data) ? data[0] : data;
     if (!row) return null;
+    let parsedSnapshot = row.snapshot_config;
+    if (typeof parsedSnapshot === "string") {
+      try {
+        parsedSnapshot = JSON.parse(parsedSnapshot);
+      } catch {
+        parsedSnapshot = {};
+      }
+    }
     return {
       websiteId: row.website_id,
       publicSlug: row.public_slug,
       generationNumber: row.generation_number,
       displayName: row.display_name,
       partnerName: row.partner_name,
-      snapshot: row.snapshot_config,
+      snapshot: parsedSnapshot && typeof parsedSnapshot === "object" ? parsedSnapshot : {},
       createdAt: row.created_at,
     };
   }

@@ -17,6 +17,14 @@ import { CharacterController } from "./CharacterController.js";
 import { HallCelebration3D } from "./HallCelebration3D.js";
 import { FireflySystem } from "./FireflySystem.js";
 import {
+  canLockOrientation,
+  exitLandscapeFullscreen,
+  getViewportMetrics,
+  isMobileDevice,
+  isPortraitOrientation,
+  tryEnterLandscapeFullscreen,
+} from "./mobileLandscape.js";
+import {
   applyCustomerToWorldDocument,
   cleanupReviewObjectUrls,
   extractPublicSiteSlug,
@@ -28,9 +36,9 @@ import {
 
 export const NEXT_STAGE_TARGET = Object.freeze({ x: 0, z: -36.5 });
 
-export function computeNextStageArrowAngleDeg(girlPos, destPos, cameraYaw = 0) {
-  const dx = destPos.x - girlPos.x;
-  const dz = destPos.z - girlPos.z;
+export function computeNextStageArrowAngleDeg(playerPos, destPos, cameraYaw = 0) {
+  const dx = destPos.x - playerPos.x;
+  const dz = destPos.z - playerPos.z;
   if (Math.hypot(dx, dz) < 1e-4) return 0;
 
   const camFwdX = -Math.sin(cameraYaw);
@@ -48,6 +56,7 @@ class MemoryWorldExperience {
     const overrides = customization ? applyCustomerToWorldDocument(document, customization) : {};
     this.customZones = overrides.customZones || null;
     this.customPortraitUrl = overrides.portraitUrl || null;
+    this.recipientGender = overrides.recipientGender === "male" ? "male" : "female";
     this.audio = getSharedAmbientAudio(overrides.customTrackUrl || AUDIO_CONFIG.customTrackUrl);
     this.lettersEl = document.getElementById("letters-stage");
     this.hallStageEl = document.getElementById("hall-stage");
@@ -70,6 +79,14 @@ class MemoryWorldExperience {
     this.openDoorBtn = document.getElementById("open-door-btn");
     this.hallHudTop = document.querySelector(".hall-hud-top");
     this.hallHudBottom = document.querySelector(".hall-hud-bottom");
+    this.rotateOverlayEl = document.getElementById("mobile-rotate-overlay");
+    this.rotateLockBtn = document.getElementById("rotate-lock-btn");
+    this.rotateBackBtn = document.getElementById("rotate-back-btn");
+
+    this.isInMemoryHall = false;
+    this.isBlockedByPortrait = false;
+    this.isMobileClient = isMobileDevice();
+    this._orientationTimers = [];
 
     this.lettersStage = new LettersStage(this.lettersEl, {
       audio: this.audio,
@@ -84,7 +101,7 @@ class MemoryWorldExperience {
     this.photoViewer = new PhotoViewer(document.getElementById("photo-viewer-modal"), {
       audio: this.audio,
       onClose: () => {
-        if (this.characters?.surprisePhase === "exploring") {
+        if (this.characters?.surprisePhase === "exploring" && !this.isBlockedByPortrait) {
           this.joystick.setEnabled(true);
         }
       },
@@ -130,7 +147,8 @@ class MemoryWorldExperience {
     this.cameraYaw = 0;
     this.targetCameraPitch = 0.28;
     this.cameraPitch = 0.28;
-    const isPortrait = window.innerWidth / Math.max(1, window.innerHeight) < 0.85;
+    const initialMetrics = getViewportMetrics(window);
+    const isPortrait = initialMetrics.aspect < 0.85;
     this.targetCameraDistance = isPortrait ? 6.2 : 4.9;
     this.cameraDistance = this.targetCameraDistance;
 
@@ -139,7 +157,7 @@ class MemoryWorldExperience {
     this.pointerDownPos = { x: 0, y: 0 };
     this.dragMoved = false;
 
-    this.quality = detectQualityProfile({ viewportWidth: window.innerWidth });
+    this.quality = detectQualityProfile({ viewportWidth: initialMetrics.width });
     this._projVec = new THREE.Vector3();
     this._desiredTarget = new THREE.Vector3();
     this._rawDesiredPos = new THREE.Vector3();
@@ -161,11 +179,42 @@ class MemoryWorldExperience {
     this.audio.initAutoplay();
 
     document.getElementById("back-to-letters-btn")?.addEventListener("click", () => {
-      this.running = false;
-      window.cancelAnimationFrame(this.rafId);
-      this.hallStageEl.hidden = true;
-      this.lettersStage.show();
+      this.exitMemoryHallToLetters();
     });
+
+    this.rotateBackBtn?.addEventListener("click", () => {
+      this.exitMemoryHallToLetters();
+    });
+
+    this.rotateLockBtn?.addEventListener("click", () => {
+      tryEnterLandscapeFullscreen({ rootEl: document.documentElement }).finally(() => {
+        this.scheduleOrientationRefresh();
+      });
+    });
+
+    const handleViewportUpdate = () => {
+      this.onResize();
+    };
+    window.addEventListener("resize", handleViewportUpdate);
+    window.addEventListener("orientationchange", () => this.scheduleOrientationRefresh());
+    window.screen?.orientation?.addEventListener?.("change", () => this.scheduleOrientationRefresh());
+    window.visualViewport?.addEventListener?.("resize", handleViewportUpdate);
+    document.addEventListener("fullscreenchange", () => this.scheduleOrientationRefresh());
+    document.addEventListener("webkitfullscreenchange", () => this.scheduleOrientationRefresh());
+
+    const preventMobileScrollOrZoom = (e) => {
+      if (!this.isInMemoryHall) return;
+      const t = e.target;
+      if (t?.closest?.(".celebration-overlay, .photo-viewer-modal, .gentle-decline-modal")) {
+        return;
+      }
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+    };
+    document.addEventListener("gesturestart", preventMobileScrollOrZoom, { passive: false });
+    document.addEventListener("gesturechange", preventMobileScrollOrZoom, { passive: false });
+    document.addEventListener("touchmove", preventMobileScrollOrZoom, { passive: false });
 
     document.getElementById("zoom-in-btn")?.addEventListener("click", () => {
       this.adjustZoom(-0.8);
@@ -205,18 +254,96 @@ class MemoryWorldExperience {
     this.targetCameraDistance = Math.max(2.7, Math.min(8.8, this.targetCameraDistance + delta));
   }
 
+  scheduleOrientationRefresh() {
+    for (const id of this._orientationTimers) {
+      window.clearTimeout(id);
+    }
+    this._orientationTimers = [];
+    this.onResize();
+    // iOS Safari & Android Chrome often settle visual viewport dimensions a frame after orientationchange.
+    for (const delay of [80, 220, 400]) {
+      this._orientationTimers.push(window.setTimeout(() => this.onResize(), delay));
+    }
+  }
+
+  updateMobileOrientationGate() {
+    const mobileNow = isMobileDevice();
+    this.isMobileClient = mobileNow;
+    document.body?.classList?.toggle("is-mobile-hall", Boolean(this.isInMemoryHall && mobileNow));
+
+    const shouldBlock = Boolean(this.isInMemoryHall && mobileNow && isPortraitOrientation(window));
+    const wasBlocked = this.isBlockedByPortrait;
+    this.isBlockedByPortrait = shouldBlock;
+
+    if (this.rotateOverlayEl) {
+      this.rotateOverlayEl.hidden = !shouldBlock;
+    }
+    if (this.rotateLockBtn) {
+      this.rotateLockBtn.hidden = !(shouldBlock && canLockOrientation(window));
+    }
+
+    if (shouldBlock) {
+      this.activePointers.clear();
+      this.lastPinchDist = null;
+      this.joystick.setEnabled(false);
+    } else if (wasBlocked && this.characters?.surprisePhase === "exploring" && !this.photoViewer.isOpen()) {
+      this.joystick.setEnabled(true);
+    }
+  }
+
+  exitMemoryHallToLetters() {
+    this.isInMemoryHall = false;
+    this.isBlockedByPortrait = false;
+    this.running = false;
+    window.cancelAnimationFrame(this.rafId);
+    for (const id of this._orientationTimers) {
+      window.clearTimeout(id);
+    }
+    this._orientationTimers = [];
+    this.activePointers.clear();
+    this.lastPinchDist = null;
+    this.joystick.setEnabled(false);
+    if (this.rotateOverlayEl) {
+      this.rotateOverlayEl.hidden = true;
+    }
+    document.documentElement?.classList?.remove("is-hall-gameplay");
+    document.body?.classList?.remove("is-hall-gameplay", "is-mobile-hall");
+    this.hallStageEl.hidden = true;
+    exitLandscapeFullscreen();
+    this.lettersStage.show();
+  }
+
   async enterMemoryHall() {
+    this.isInMemoryHall = true;
+    this.isMobileClient = isMobileDevice();
+    document.documentElement?.classList?.add("is-hall-gameplay");
+    document.body?.classList?.add("is-hall-gameplay");
+    if (this.isMobileClient) {
+      document.body?.classList?.add("is-mobile-hall");
+    }
+
+    // Request fullscreen + landscape lock inside active user click gesture before async asset loading.
+    const lockPromise = tryEnterLandscapeFullscreen({ rootEl: document.documentElement });
+    this.updateMobileOrientationGate();
+
     this.lettersStage.hide();
     this.loadingOverlay.show("Preparing our little world…");
 
     try {
-      if (!this.hallInitialized) {
-        await this.init3DWorld();
-        this.hallInitialized = true;
-      }
+      await Promise.all([
+        lockPromise.catch(() => {}),
+        (async () => {
+          if (!this.hallInitialized) {
+            await this.init3DWorld();
+            this.hallInitialized = true;
+          }
+        })(),
+      ]);
+      if (!this.isInMemoryHall) return;
       this.loadingOverlay.setProgress(1, "Welcome home");
       this.hallStageEl.hidden = false;
       this.loadingOverlay.hide();
+      this.onResize();
       this.startLoop();
     } catch (err) {
       console.error("Failed to initialize 3D Memory Hall:", err);
@@ -228,12 +355,13 @@ class MemoryWorldExperience {
 
   async init3DWorld() {
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xeef6f1);
-    this.scene.fog = new THREE.Fog(0xeef6f1, 24, 65);
+    this.scene.background = new THREE.Color(0xf5ede0);
+    this.scene.fog = new THREE.Fog(0xf5ede0, 24, 65);
 
+    const viewMetrics = getViewportMetrics(window);
     this.camera = new THREE.PerspectiveCamera(
       54,
-      window.innerWidth / Math.max(1, window.innerHeight),
+      viewMetrics.aspect,
       0.1,
       95
     );
@@ -246,7 +374,7 @@ class MemoryWorldExperience {
     this.renderer.setPixelRatio(
       Math.min(window.devicePixelRatio || 1, this.quality.maxPixelRatio)
     );
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setSize(viewMetrics.width, viewMetrics.height, false);
     this.renderer.shadowMap.enabled = Boolean(this.quality.shadowsEnabled);
     this.renderer.shadowMap.type =
       this.quality.tier === "high" ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
@@ -266,7 +394,7 @@ class MemoryWorldExperience {
       pmrem.dispose();
     }
 
-    this.loadingOverlay.setProgress(0.12, "Building sunlit floral palace…");
+    this.loadingOverlay.setProgress(0.12, "Building sunlit royal floral palace…");
     this.hall = new MemoryHall(this.scene, this.quality, {
       portraitUrl: this.customPortraitUrl,
     });
@@ -280,7 +408,9 @@ class MemoryWorldExperience {
     this.fireflies = new FireflySystem(this.scene, this.quality);
     this.photoViewer.setCatalog(this.frames.getCatalog());
 
-    this.characters = new CharacterController(this.scene, this.hall);
+    this.characters = new CharacterController(this.scene, this.hall, {
+      recipientGender: this.recipientGender,
+    });
     await this.characters.load((p) => {
       this.loadingOverlay.setProgress(p, "Bringing YOU & ME to life…");
     });
@@ -288,13 +418,13 @@ class MemoryWorldExperience {
     this.setupEntranceExperience();
 
     this.raycaster = new THREE.Raycaster();
-    const isPortrait = window.innerWidth / Math.max(1, window.innerHeight) < 0.85;
+    const camMetrics = getViewportMetrics(window);
+    const isPortrait = camMetrics.aspect < 0.85;
     this.cameraTarget = new THREE.Vector3(0, 1.85, 16.0);
     this.cameraPos = new THREE.Vector3(0.45, 2.3, isPortrait ? 23.4 : 22.1);
     this.camera.position.copy(this.cameraPos);
 
     this.bindCanvasInteractions();
-    window.addEventListener("resize", () => this.onResize());
   }
 
   setupEntranceExperience() {
@@ -313,6 +443,11 @@ class MemoryWorldExperience {
     if (!this.openDoorBound && this.openDoorBtn) {
       this.openDoorBound = true;
       this.openDoorBtn.addEventListener("click", () => {
+        if (this.isMobileClient && !document.fullscreenElement && !document.webkitFullscreenElement) {
+          tryEnterLandscapeFullscreen({ rootEl: document.documentElement }).finally(() => {
+            this.scheduleOrientationRefresh();
+          });
+        }
         this.audio.playCardFlip();
         this.entrancePromptEl?.classList.add("is-leaving");
         window.setTimeout(() => {
@@ -442,7 +577,7 @@ class MemoryWorldExperience {
         this.nextStageCompassEl.classList.remove("is-fading-out");
         if (this.characters) {
           this.compassAngleDeg = computeNextStageArrowAngleDeg(
-            this.characters.girlPos,
+            this.characters.getPlayerPosition(),
             NEXT_STAGE_TARGET,
             this.cameraYaw
           );
@@ -452,6 +587,11 @@ class MemoryWorldExperience {
         }
       }
     }
+  }
+
+  setRecipientGender(gender) {
+    this.recipientGender = String(gender || "").trim().toLowerCase() === "male" ? "male" : "female";
+    this.characters?.setRecipientGender(this.recipientGender);
   }
 
   triggerGrandCelebration() {
@@ -473,7 +613,7 @@ class MemoryWorldExperience {
 
   updateZoneProgress() {
     if (this.characters.surprisePhase !== "exploring") return;
-    const pz = this.characters.girlPos.z;
+    const pz = this.characters.getPlayerPosition().z;
     for (const z of MEMORY_ZONES) {
       const d = Math.abs(pz - z.zCenter);
       if (d < 3.6) {
@@ -561,7 +701,7 @@ class MemoryWorldExperience {
     }
 
     const targetDeg = computeNextStageArrowAngleDeg(
-      this.characters.girlPos,
+      this.characters.getPlayerPosition(),
       NEXT_STAGE_TARGET,
       this.cameraYaw
     );
@@ -578,28 +718,28 @@ class MemoryWorldExperience {
     this.cameraPitch += (this.targetCameraPitch - this.cameraPitch) * smooth;
     this.cameraDistance += (this.targetCameraDistance - this.cameraDistance) * smooth;
 
-    const girlPos = this.characters.girlPos;
-    const boyPos = this.characters.boyPos;
-    const isPortrait = window.innerWidth / Math.max(1, window.innerHeight) < 0.85;
+    const playerPos = this.characters.getPlayerPosition();
+    const companionPos = this.characters.getCompanionPosition();
+    const isPortrait = getViewportMetrics(window).aspect < 0.85;
     let safeDesiredPos;
 
     if (this.characters.surprisePhase === "outside_waiting") {
       this._desiredTarget.set(0, 1.85, 16.0);
       safeDesiredPos = this._rawDesiredPos.set(0.45, 2.3, isPortrait ? 23.4 : 22.1);
     } else if (this.characters.surprisePhase === "entering_hall") {
-      this._desiredTarget.set(girlPos.x, 1.35, girlPos.z - 0.9);
+      this._desiredTarget.set(playerPos.x, 1.35, playerPos.z - 0.9);
       safeDesiredPos = this._rawDesiredPos.set(
-        girlPos.x * 0.55,
+        playerPos.x * 0.55,
         2.55,
-        girlPos.z + (isPortrait ? 5.6 : 4.7)
+        playerPos.z + (isPortrait ? 5.6 : 4.7)
       );
     } else {
       if (this.characters.surprisePhase !== "exploring") {
-        const midX = (girlPos.x + boyPos.x) * 0.5;
-        const midZ = (girlPos.z + boyPos.z) * 0.5;
+        const midX = (playerPos.x + companionPos.x) * 0.5;
+        const midZ = (playerPos.z + companionPos.z) * 0.5;
         this._desiredTarget.set(midX, 0.92, midZ);
       } else {
-        this._desiredTarget.set(girlPos.x, 1.15, girlPos.z);
+        this._desiredTarget.set(playerPos.x, 1.15, playerPos.z);
       }
 
       const horiz = Math.cos(this.cameraPitch) * this.cameraDistance;
@@ -631,8 +771,9 @@ class MemoryWorldExperience {
       return;
     }
 
-    const x = (this._projVec.x * 0.5 + 0.5) * window.innerWidth;
-    const y = (-this._projVec.y * 0.5 + 0.5) * window.innerHeight;
+    const { width, height } = getViewportMetrics(window);
+    const x = (this._projVec.x * 0.5 + 0.5) * width;
+    const y = (-this._projVec.y * 0.5 + 0.5) * height;
     badgeEl.style.opacity = "1";
     badgeEl.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0) translate(-50%, -100%)`;
   }
@@ -643,8 +784,9 @@ class MemoryWorldExperience {
     this._projVec.copy(this.characters.getGiftWorldPosition());
     this._projVec.y += 0.55;
     this._projVec.project(this.camera);
-    const x = (this._projVec.x * 0.5 + 0.5) * window.innerWidth;
-    const y = (-this._projVec.y * 0.5 + 0.5) * window.innerHeight;
+    const { width, height } = getViewportMetrics(window);
+    const x = (this._projVec.x * 0.5 + 0.5) * width;
+    const y = (-this._projVec.y * 0.5 + 0.5) * height;
     this.celebrationModal.updateGiftAnchor(x, y);
   }
 
@@ -659,20 +801,31 @@ class MemoryWorldExperience {
       if (avgFps < 36) {
         this._fpsWindow.downgraded = true;
         this.quality = stepDownQualityTier(this.quality.tier);
+        const { width, height } = getViewportMetrics(window);
         this.renderer.setPixelRatio(
           Math.min(window.devicePixelRatio || 1, this.quality.maxPixelRatio)
         );
         this.renderer.shadowMap.enabled = Boolean(this.quality.shadowsEnabled);
-        this.renderer.setSize(window.innerWidth, window.innerHeight);
+        this.renderer.setSize(width, height, false);
       }
     }
   }
 
   onResize() {
+    this.updateMobileOrientationGate();
     if (!this.renderer || !this.camera) return;
-    this.camera.aspect = window.innerWidth / Math.max(1, window.innerHeight);
+    const { width, height, aspect } = getViewportMetrics(window);
+    this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, this.quality.maxPixelRatio)
+    );
+    this.renderer.setSize(width, height, false);
+    if (this.characters && this.scene) {
+      this.projectBadge(this.characters.getPlayerPosition(), this.badgeYouEl);
+      this.projectBadge(this.characters.getCompanionPosition(), this.badgeMeEl);
+      this.projectProposalAnchor();
+    }
   }
 
   startLoop() {
@@ -698,16 +851,17 @@ class MemoryWorldExperience {
           this.cameraYaw = 0;
           this.hallHudTop?.classList.remove("is-hidden-hud");
           this.hallHudBottom?.classList.remove("is-hidden-hud");
-          this.joystick.setEnabled(true);
+          this.joystick.setEnabled(!this.isBlockedByPortrait);
           this.audio.playCelebrationChime();
         });
       }
 
       const inputVec = this.joystick.getInputVector();
       this.characters.update(dt, inputVec, this.cameraYaw);
+      const activePlayerPos = this.characters.getPlayerPosition();
       if (this.entranceDoor.sparkPoints) {
         this.entranceDoor.sparkPoints.visible =
-          this.entranceDoor.isOpening || this.characters.girlPos.z > 5;
+          this.entranceDoor.isOpening || activePlayerPos.z > 5;
       }
       this.entranceDoor.update(dt, timeSec);
       this.hall.update(timeSec, this.camera.position.z, dt);
@@ -730,9 +884,9 @@ class MemoryWorldExperience {
       this.celebration3D.update(dt, timeSec);
       this.monitorPerformance(dt);
 
-      this.frames.ensureLazyLoaded(this.characters.girlPos);
+      this.frames.ensureLazyLoaded(activePlayerPos);
       if (this.characters.surprisePhase === "exploring" && !this.photoViewer.isOpen()) {
-        this.nearestFrame = this.frames.findNearestInRange(this.characters.girlPos);
+        this.nearestFrame = this.frames.findNearestInRange(activePlayerPos);
         if (this.nearestFrame && this.framePromptBtn) {
           this.framePromptBtn.hidden = false;
           const promptLabel = this.framePromptBtn.querySelector("span");
@@ -753,8 +907,8 @@ class MemoryWorldExperience {
       this.updateCamera(dt);
 
       this.renderer.render(this.scene, this.camera);
-      this.projectBadge(this.characters.girlPos, this.badgeYouEl);
-      this.projectBadge(this.characters.boyPos, this.badgeMeEl);
+      this.projectBadge(this.characters.getPlayerPosition(), this.badgeYouEl);
+      this.projectBadge(this.characters.getCompanionPosition(), this.badgeMeEl);
       this.projectProposalAnchor();
 
       this.rafId = window.requestAnimationFrame(loop);
@@ -765,25 +919,39 @@ class MemoryWorldExperience {
 }
 
 if (typeof document !== "undefined") {
-  window.addEventListener("DOMContentLoaded", async () => {
+  const bootstrapWorld = async () => {
+    if (window.__olwWorldBootstrapped) return;
+    window.__olwWorldBootstrapped = true;
     if (window.__ENTRY_GATE_PASSED__ === false) return;
-    if (isReviewMode()) {
-      const reviewCustomization = await fetchTemporaryReviewSite();
-      const experience = new MemoryWorldExperience(reviewCustomization);
-      subscribeTemporaryReviewUpdates((nextDraft) => {
-        applyCustomerToWorldDocument(document, nextDraft);
-        if (nextDraft?.music?.url && experience.audio) {
-          experience.audio.customTrackUrl = nextDraft.music.url;
-          if (experience.audio.audioEl) {
-            experience.audio.audioEl.src = nextDraft.music.url;
+    try {
+      if (isReviewMode()) {
+        const reviewCustomization = await fetchTemporaryReviewSite();
+        const experience = new MemoryWorldExperience(reviewCustomization);
+        subscribeTemporaryReviewUpdates((nextDraft) => {
+          const nextOverrides = applyCustomerToWorldDocument(document, nextDraft);
+          experience.setRecipientGender(nextOverrides?.recipientGender);
+          if (nextDraft?.music?.url && experience.audio) {
+            experience.audio.customTrackUrl = nextDraft.music.url;
+            if (experience.audio.audioEl) {
+              experience.audio.audioEl.src = nextDraft.music.url;
+            }
           }
-        }
-      });
-      window.addEventListener("pagehide", cleanupReviewObjectUrls);
-      return;
+        });
+        window.addEventListener("pagehide", cleanupReviewObjectUrls);
+        return;
+      }
+      const slug = extractPublicSiteSlug();
+      const customization = slug ? await fetchPublicCustomerSite(slug) : null;
+      new MemoryWorldExperience(customization);
+    } catch (err) {
+      console.error("Failed to initialize customized birthday world:", err);
+      new MemoryWorldExperience(null);
     }
-    const slug = extractPublicSiteSlug();
-    const customization = slug ? await fetchPublicCustomerSite(slug) : null;
-    new MemoryWorldExperience(customization);
-  });
+  };
+
+  if (document.readyState === "loading") {
+    window.addEventListener("DOMContentLoaded", bootstrapWorld, { once: true });
+  } else {
+    bootstrapWorld();
+  }
 }

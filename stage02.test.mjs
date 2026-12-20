@@ -8,6 +8,14 @@ import { handleRequest } from "./serve.mjs";
 import { MEMORY_ZONES } from "./worldConfig.js";
 import { VirtualJoystick } from "./VirtualJoystick.js";
 import { CharacterController } from "./CharacterController.js";
+import {
+  canLockOrientation,
+  exitLandscapeFullscreen,
+  getViewportMetrics,
+  isMobileDevice,
+  isPortraitOrientation,
+  tryEnterLandscapeFullscreen,
+} from "./mobileLandscape.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = __dirname;
@@ -171,4 +179,268 @@ test("CharacterController moves Girl, follows with Boy without overlap, and comp
   assert.equal(ctrl.surprisePhase, "completed");
   assert.equal(proposalFired, true);
   assert.equal(ctrl.giftBox.visible, true);
+});
+
+test("Mobile landscape detection, Screen Orientation / Fullscreen API, and fallback overlay work across Android Chrome, iPhone Safari, and Desktop", async () => {
+  // 1. Desktop (even narrow browser window with no touch) must NOT trigger mobile landscape overlay/lock
+  assert.equal(
+    isMobileDevice({
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+      maxTouchPoints: 0,
+      innerWidth: 500,
+      innerHeight: 800,
+      matchMedia: () => ({ matches: false }),
+    }),
+    false
+  );
+
+  // 2. Android Chrome, iPhone Safari, and iPadOS Safari all detected accurately
+  assert.equal(
+    isMobileDevice({
+      userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36",
+      maxTouchPoints: 5,
+      innerWidth: 412,
+      innerHeight: 915,
+    }),
+    true
+  );
+  assert.equal(
+    isMobileDevice({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+      maxTouchPoints: 5,
+      innerWidth: 390,
+      innerHeight: 844,
+    }),
+    true
+  );
+  assert.equal(
+    isMobileDevice({
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15",
+      maxTouchPoints: 5,
+      innerWidth: 820,
+      innerHeight: 1180,
+      matchMedia: () => ({ matches: true }),
+    }),
+    true
+  );
+
+  // 3. Orientation & viewport metrics respond dynamically across rotation (even if canvas still holds old clientWidth)
+  const portraitWin = { innerWidth: 390, innerHeight: 844 };
+  const landscapeWin = { innerWidth: 844, innerHeight: 390 };
+  assert.equal(isPortraitOrientation(portraitWin), true);
+  assert.equal(isPortraitOrientation(landscapeWin), false);
+  assert.deepEqual(getViewportMetrics(landscapeWin, { clientWidth: 390, clientHeight: 844 }), {
+    width: 844,
+    height: 390,
+    aspect: 844 / 390,
+  });
+
+  // 4. Desktop skips fullscreen/orientation lock completely
+  let fsCalls = 0;
+  const desktopAttempt = await tryEnterLandscapeFullscreen({
+    rootEl: { requestFullscreen: async () => { fsCalls += 1; } },
+    doc: { fullscreenElement: null },
+    win: { innerWidth: 1280, innerHeight: 720, screen: { orientation: { lock: async () => {} } } },
+    nav: { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", maxTouchPoints: 0 },
+  });
+  assert.equal(desktopAttempt.skipped, true);
+  assert.equal(fsCalls, 0);
+
+  // 5. Android Chrome requests fullscreen (navigationUI: hide) & locks landscape orientation cleanly
+  let lockedModes = [];
+  let unlocked = false;
+  let exitedFs = false;
+  const androidAttempt = await tryEnterLandscapeFullscreen({
+    rootEl: {
+      requestFullscreen: async (opts) => {
+        fsCalls += 1;
+        assert.equal(opts.navigationUI, "hide");
+      },
+    },
+    doc: { fullscreenElement: null, exitFullscreen: async () => { exitedFs = true; } },
+    win: {
+      innerWidth: 412,
+      innerHeight: 915,
+      screen: {
+        orientation: {
+          lock: async (mode) => {
+            lockedModes.push(mode);
+          },
+          unlock: () => {
+            unlocked = true;
+          },
+        },
+      },
+    },
+    nav: { userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/130 Mobile Safari/537.36", maxTouchPoints: 5 },
+  });
+  assert.equal(androidAttempt.fullscreenRequested, true);
+  assert.equal(androidAttempt.orientationLocked, true);
+  assert.deepEqual(lockedModes, ["landscape"]);
+
+  await exitLandscapeFullscreen({
+    doc: { fullscreenElement: {}, exitFullscreen: async () => { exitedFs = true; } },
+    win: { screen: { orientation: { unlock: () => { unlocked = true; } } } },
+  });
+  assert.equal(unlocked, true);
+  assert.equal(exitedFs, true);
+
+  // 6. iPhone Safari (orientation lock unsupported/throws) degrades gracefully without crashing
+  const iosWin = {
+    innerWidth: 390,
+    innerHeight: 844,
+    screen: {
+      orientation: {
+        lock: async () => {
+          throw new DOMException("Not supported on iOS", "NotSupportedError");
+        },
+      },
+    },
+  };
+  assert.equal(canLockOrientation(iosWin), true);
+  const iosAttempt = await tryEnterLandscapeFullscreen({
+    rootEl: {},
+    doc: {},
+    win: iosWin,
+    nav: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Safari/604.1", maxTouchPoints: 5 },
+  });
+  assert.equal(iosAttempt.skipped, false);
+  assert.equal(iosAttempt.orientationLocked, false);
+
+  // 7. Compact mobile landscape VirtualJoystick adapts radius proportionally to CSS container size
+  const origWin = globalThis.window;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  try {
+    const fakeKnob = { style: { transform: "" } };
+    const fakeZone = {
+      clientWidth: 88,
+      classList: { add: () => {}, remove: () => {} },
+      getBoundingClientRect: () => ({ left: 16, top: 280, width: 88, height: 88 }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    const compactJoy = new VirtualJoystick(fakeZone, fakeKnob);
+    compactJoy.updateKnobFromPointer(16 + 44 + 80, 280 + 44);
+    const clampedVec = compactJoy.getInputVector();
+    assert.ok(Math.abs(clampedVec.x - 1) < 1e-6);
+    compactJoy.destroy();
+  } finally {
+    globalThis.window = origWin;
+  }
+
+  // 8. HTML, CSS, and static route serve mobileRotate overlay, 100vw x 100dvh, scroll lock & landscape HUD layout
+  const html = await fs.readFile(path.join(ROOT_DIR, "world.html"), "utf8");
+  const css = await fs.readFile(path.join(ROOT_DIR, "world.css"), "utf8");
+  assert.match(html, /id="mobile-rotate-overlay"/);
+  assert.match(html, /Rotate Your Device/);
+  assert.match(html, /id="rotate-lock-btn"/);
+  assert.match(html, /id="rotate-back-btn"/);
+  assert.match(html, /id="virtual-joystick"/);
+  assert.match(html, /class="zoom-controls"/);
+  assert.match(css, /\.hall-stage[\s\S]*width:\s*100vw;[\s\S]*height:\s*100dvh;/);
+  assert.match(css, /\.is-hall-gameplay[\s\S]*touch-action:\s*none;/);
+  assert.match(css, /@keyframes rotatePhoneTile/);
+  assert.match(css, /@media \(max-height:\s*540px\) and \(orientation:\s*landscape\)/);
+
+  const modRes = await fetchFromHandler("/mobileLandscape.js");
+  assert.equal(modRes.statusCode, 200);
+  const pubModRes = await fetchFromHandler("/website/demo-slug/mobileLandscape.js");
+  assert.equal(pubModRes.statusCode, 200);
+});
+
+test("Recipient gender role assignment: male controls Boy with Girl following smoothly; female/default controls Girl; badges & camera track player", async () => {
+  const scene = new THREE.Scene();
+  const mockHall = {
+    resolveMovement(x, z) {
+      return {
+        x: Math.max(-8, Math.min(8, x)),
+        z: Math.max(-40, Math.min(18.5, z)),
+      };
+    },
+  };
+
+  const makeActor = () => {
+    const played = [];
+    return {
+      played,
+      root: new THREE.Group(),
+      animator: {
+        mixer: new THREE.AnimationMixer(new THREE.Group()),
+        play(name) {
+          played.push(name);
+        },
+      },
+    };
+  };
+
+  // 1. Male recipient -> Boy is player, Girl is companion following smoothly without overlap/stuck
+  const maleCtrl = new CharacterController(scene, mockHall, { recipientGender: "male" });
+  maleCtrl.girl = makeActor();
+  maleCtrl.boy = makeActor();
+  maleCtrl.giftBox = new THREE.Group();
+
+  assert.equal(maleCtrl.getPlayerPosition(), maleCtrl.boyPos);
+  assert.equal(maleCtrl.getCompanionPosition(), maleCtrl.girlPos);
+
+  maleCtrl.placeOutsideEntrance();
+  assert.ok(maleCtrl.boyPos.z < maleCtrl.girlPos.z, "Boy should stand ahead as player outside entrance");
+  let entered = false;
+  maleCtrl.startEnteringHall(() => {
+    entered = true;
+  });
+  for (let i = 0; i < 200; i += 1) {
+    maleCtrl.update(0.03, { x: 0, y: 0 }, 0);
+  }
+  assert.equal(entered, true, "Male player entrance walk should transition cleanly to exploring");
+  assert.equal(maleCtrl.surprisePhase, "exploring");
+
+  const startBoyZ = maleCtrl.boyPos.z;
+  const startGirlZ = maleCtrl.girlPos.z;
+  for (let i = 0; i < 60; i += 1) {
+    maleCtrl.update(0.03, { x: 0, y: 1 }, 0);
+  }
+  assert.ok(maleCtrl.boyPos.z < startBoyZ - 4, "Boy should walk forward under player controls");
+  assert.ok(maleCtrl.girlPos.z < startGirlZ - 3, "Girl companion should follow Boy smoothly");
+
+  // Push straight against left hall wall and continue moving forward -> Girl must not get stuck or overlap
+  for (let i = 0; i < 45; i += 1) {
+    maleCtrl.update(0.03, { x: -1, y: 1 }, 0);
+  }
+  const sepMale = Math.hypot(maleCtrl.girlPos.x - maleCtrl.boyPos.x, maleCtrl.girlPos.z - maleCtrl.boyPos.z);
+  assert.ok(sepMale >= 1.0, `Girl companion must maintain safe separation near wall, got ${sepMale}`);
+  assert.ok(maleCtrl.girl.played.includes("walk"), "Girl companion should animate walk while following");
+
+  // Settle to idle when input stops
+  for (let i = 0; i < 30; i += 1) {
+    maleCtrl.update(0.03, { x: 0, y: 0 }, 0);
+  }
+  assert.equal(maleCtrl.boy.played.at(-1), "idle");
+
+  // Proposal still completes cleanly when male player reaches Sanctuary
+  let maleProposalFired = false;
+  maleCtrl.boyPos.set(0, 0, -36.5);
+  maleCtrl.girlPos.set(0.6, 0, -35.1);
+  maleCtrl.startProposalSequence(() => {
+    maleProposalFired = true;
+  });
+  for (let i = 0; i < 120; i += 1) {
+    maleCtrl.update(0.04, { x: 0, y: 0 }, 0);
+  }
+  assert.equal(maleCtrl.surprisePhase, "completed");
+  assert.equal(maleProposalFired, true);
+  assert.equal(maleCtrl.giftBox.visible, true);
+
+  // 2. Female / omitted recipient fallback -> Girl is player, Boy is companion
+  const fallbackCtrl = new CharacterController(scene, mockHall);
+  assert.equal(fallbackCtrl.recipientGender, "female");
+  assert.equal(fallbackCtrl.getPlayerPosition(), fallbackCtrl.girlPos);
+  assert.equal(fallbackCtrl.getCompanionPosition(), fallbackCtrl.boyPos);
+
+  // 3. Verify worldMain.js binds camera, YOU/ME badges, zone progress, compass & frame proximity to player/companion roles
+  const worldMainSrc = await fs.readFile(path.join(ROOT_DIR, "worldMain.js"), "utf8");
+  assert.match(worldMainSrc, /new CharacterController\(this\.scene,\s*this\.hall,\s*\{\s*recipientGender:\s*this\.recipientGender,?\s*\}\)/);
+  assert.match(worldMainSrc, /this\.projectBadge\(this\.characters\.getPlayerPosition\(\),\s*this\.badgeYouEl\)/);
+  assert.match(worldMainSrc, /this\.projectBadge\(this\.characters\.getCompanionPosition\(\),\s*this\.badgeMeEl\)/);
+  assert.match(worldMainSrc, /this\.frames\.ensureLazyLoaded\(activePlayerPos\)/);
+  assert.match(worldMainSrc, /this\.frames\.findNearestInRange\(activePlayerPos\)/);
 });

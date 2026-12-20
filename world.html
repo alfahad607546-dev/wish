@@ -5,6 +5,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#04261a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <title>Our Little World — Stage 02</title>
   <script>
     (function () {
@@ -32,12 +34,21 @@
         window.__ENTRY_GATE_PASSED__ = allowed;
         if (!allowed) {
           document.documentElement.style.visibility = "hidden";
+          window.setTimeout(function () {
+            document.documentElement.style.visibility = "";
+            if (window.location.href !== entryUrl) {
+              window.location.href = entryUrl;
+            }
+          }, 900);
           window.location.replace(entryUrl);
           return;
         }
         window.addEventListener("pageshow", function (ev) {
           if (ev.persisted) {
             document.documentElement.style.visibility = "hidden";
+            window.setTimeout(function () {
+              document.documentElement.style.visibility = "";
+            }, 900);
             window.location.replace(entryUrl);
           }
         });
@@ -52,16 +63,38 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet" />
-  <link rel="stylesheet" href="./world.css" />
+  <link rel="stylesheet" href="/world.css?v=20261221" />
   <script type="importmap">
       {
         "imports": {
-          "three": "./three.module.js",
-          "three/addons/environments/RoomEnvironment.js": "./three-room-environment.js",
-          "three/addons/loaders/GLTFLoader.js": "./three-gltf-loader.js",
-          "three/addons/objects/Reflector.js": "./three-reflector.js",
-          "three/addons/utils/BufferGeometryUtils.js": "./three-buffer-geometry-utils.js",
-          "three/addons/utils/SkeletonUtils.js": "./three-skeleton-utils.js"
+          "three": "/three.module.js?v=20261221",
+          "three/addons/environments/RoomEnvironment.js": "/three-room-environment.js?v=20261221",
+          "three/addons/loaders/GLTFLoader.js": "/three-gltf-loader.js?v=20261221",
+          "three/addons/objects/Reflector.js": "/three-reflector.js?v=20261221",
+          "three/addons/utils/BufferGeometryUtils.js": "/three-buffer-geometry-utils.js?v=20261221",
+          "three/addons/utils/SkeletonUtils.js": "/three-skeleton-utils.js?v=20261221",
+          "/MemoryHall.js": "/MemoryHall.js?v=20261221",
+          "/FloralDecor.js": "/FloralDecor.js?v=20261221",
+          "/CharacterController.js": "/CharacterController.js?v=20261221",
+          "/GrandEntranceDoor.js": "/GrandEntranceDoor.js?v=20261221",
+          "/Butterflies.js": "/Butterflies.js?v=20261221",
+          "/GalleryFrames.js": "/GalleryFrames.js?v=20261221",
+          "/HallCelebration3D.js": "/HallCelebration3D.js?v=20261221",
+          "/FireflySystem.js": "/FireflySystem.js?v=20261221",
+          "/VirtualJoystick.js": "/VirtualJoystick.js?v=20261221",
+          "/CelebrationModal.js": "/CelebrationModal.js?v=20261221",
+          "/mobileLandscape.js": "/mobileLandscape.js?v=20261221",
+          "/publicSiteLoader.js": "/publicSiteLoader.js?v=20261221",
+          "/worldConfig.js": "/worldConfig.js?v=20261221",
+          "/AmbientAudio.js": "/AmbientAudio.js?v=20261221",
+          "/mediaValidation.js": "/mediaValidation.js?v=20261221",
+          "/LettersStage.js": "/LettersStage.js?v=20261221",
+          "/LoadingOverlay.js": "/LoadingOverlay.js?v=20261221",
+          "/PhotoViewer.js": "/PhotoViewer.js?v=20261221",
+          "/BirthdayButterfly.js": "/BirthdayButterfly.js?v=20261221",
+          "/cardEffects.js": "/cardEffects.js?v=20261221",
+          "/celebrationEffects.js": "/celebrationEffects.js?v=20261221",
+          "/qualityProfile.js": "/qualityProfile.js?v=20261221"
         }
       }
     </script>
@@ -207,6 +240,50 @@
         <div class="loading-bar-fill" id="loading-progress-bar"></div>
       </div>
       <p class="loading-error-box" id="loading-error-box" hidden></p>
+    </div>
+  </div>
+
+  <!-- MOBILE PORTRAIT FALLBACK: ROTATE TO LANDSCAPE OVERLAY -->
+  <div
+    class="mobile-rotate-overlay"
+    id="mobile-rotate-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-live="polite"
+    aria-labelledby="mobile-rotate-heading"
+    hidden
+  >
+    <div class="mobile-rotate-card">
+      <div class="rotate-device-stage" aria-hidden="true">
+        <div class="rotate-phone-shell">
+          <span class="rotate-phone-speaker"></span>
+          <span class="rotate-phone-heart">✦</span>
+          <span class="rotate-phone-home"></span>
+        </div>
+        <svg class="rotate-arrow-svg" viewBox="0 0 64 64" width="52" height="52">
+          <path
+            d="M48 22 A18 18 0 1 1 24 14"
+            fill="none"
+            stroke="#e6c882"
+            stroke-width="2.5"
+            stroke-linecap="round"
+          />
+          <path d="M44 12 L50 23 L38 22" fill="none" stroke="#e6c882" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </div>
+      <p class="mobile-rotate-eyebrow">OUR LITTLE WORLD · 3D MEMORY HALL</p>
+      <h2 id="mobile-rotate-heading" class="mobile-rotate-title">Rotate Your Device</h2>
+      <p class="mobile-rotate-copy">
+        Turn your phone sideways into landscape orientation for full-screen 3D exploration and controls.
+      </p>
+      <div class="mobile-rotate-actions">
+        <button type="button" id="rotate-lock-btn" class="rotate-lock-btn" hidden>
+          Enter Landscape Mode
+        </button>
+        <button type="button" id="rotate-back-btn" class="rotate-back-btn">
+          ← Back to Letters
+        </button>
+      </div>
     </div>
   </div>
 
@@ -415,7 +492,7 @@
     </div>
   </section>
 
-  <script type="module" src="./worldMain.js"></script>
+  <script type="module" src="/worldMain.js?v=20261221"></script>
 </body>
 
 </html>

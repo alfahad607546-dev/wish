@@ -6,7 +6,10 @@ export default async function handler(req, res) {
   const method = (req.method || "GET").toUpperCase();
   const ip = getClientIp(req);
   const url = new URL(req.url || "/", "http://localhost");
-  const action = (url.searchParams.get("action") || req.query?.action || "session").toLowerCase();
+  const pathAction = url.pathname.startsWith("/api/license/")
+    ? url.pathname.slice("/api/license/".length).split("/")[0]
+    : "";
+  const action = (url.searchParams.get("action") || req.query?.action || pathAction || "session").toLowerCase();
 
   try {
     const service = getSaasService();
@@ -15,6 +18,15 @@ export default async function handler(req, res) {
       const requestedToken = (url.searchParams.get("token") || req.query?.token || "").trim() || null;
       const requestedLicenseId = (url.searchParams.get("license") || req.query?.license || "").trim() || null;
       const token = extractCustomerSessionToken(req);
+
+      if (action === "websites") {
+        const listRes = await service.listCustomerWebsites(token, {
+          expectedUrlToken: requestedToken,
+          expectedLicenseId: requestedLicenseId,
+        });
+        return sendJson(res, listRes.status || (listRes.ok ? 200 : 401), listRes);
+      }
+
       const valid = await service.validateCustomerSession(token, {
         expectedUrlToken: requestedToken,
         expectedLicenseId: requestedLicenseId,
@@ -36,16 +48,26 @@ export default async function handler(req, res) {
           res,
           200,
           { ok: true, authenticated: false, targetLicense, ...(lookupError ? { lookupError } : {}) },
-          token && !requestedToken && !requestedLicenseId ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) } : {}
+          {
+            "Cache-Control": "no-store, private",
+            ...(token && !requestedToken && !requestedLicenseId
+              ? { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) }
+              : {}),
+          }
         );
       }
-      return sendJson(res, 200, {
-        ok: true,
-        authenticated: true,
-        license: valid.license,
-        websites: valid.websites,
-        deviceLabel: valid.session?.deviceLabel || "Authorized Browser",
-      });
+      return sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          authenticated: true,
+          license: valid.license,
+          websites: valid.websites,
+          deviceLabel: valid.session?.deviceLabel || "Authorized Browser",
+        },
+        { "Cache-Control": "no-store, private" }
+      );
     }
 
     if (method === "POST") {
@@ -58,16 +80,29 @@ export default async function handler(req, res) {
           res,
           200,
           { ok: true, authenticated: false },
-          { "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }) }
+          {
+            "Cache-Control": "no-store, private",
+            "Set-Cookie": buildCustomerSessionCookies({ req, clear: true }),
+          }
         );
       }
 
-      const failRl = checkRateLimit(`license-act:${ip}`, { maxRequests: 15, windowMs: 300_000 });
+      const failRl = checkRateLimit(`license-act:${ip}`, { maxRequests: 30, windowMs: 300_000 });
       if (!failRl.allowed) {
-        return sendJson(res, 429, {
-          ok: false,
-          errors: [`Too many access code attempts. Please wait ${failRl.retryAfterSec}s before retrying.`],
-        });
+        return sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            code: "ACCESS_LOCKED",
+            retryAfterSec: failRl.retryAfterSec,
+            errors: [`Too many access code attempts. Please wait ${failRl.retryAfterSec}s before retrying.`],
+          },
+          {
+            "Cache-Control": "no-store, private",
+            "Retry-After": String(failRl.retryAfterSec || 60),
+          }
+        );
       }
 
       if (action === "recover") {
@@ -79,7 +114,9 @@ export default async function handler(req, res) {
           deviceLabel: body.deviceLabel || "Recovered Browser",
           userAgent: req.headers?.["user-agent"] || "",
         });
-        if (!rec.ok) return sendJson(res, rec.status || 401, rec);
+        if (!rec.ok) {
+          return sendJson(res, rec.status || 401, rec, { "Cache-Control": "no-store, private" });
+        }
         const cookies = buildCustomerSessionCookies({ req, sessionToken: rec.sessionToken });
         return sendJson(
           res,
@@ -91,7 +128,10 @@ export default async function handler(req, res) {
             license: rec.license,
             websites: rec.websites,
           },
-          { "Set-Cookie": cookies }
+          {
+            "Cache-Control": "no-store, private",
+            "Set-Cookie": cookies,
+          }
         );
       }
 
@@ -101,8 +141,17 @@ export default async function handler(req, res) {
         licenseCode: body.licenseCode,
         deviceLabel: body.deviceLabel || "Authorized Browser",
         userAgent: req.headers?.["user-agent"] || "",
+        clientIp: ip,
       });
-      if (!activated.ok) return sendJson(res, activated.status || 401, activated);
+      if (!activated.ok) {
+        const errHeaders = {
+          "Cache-Control": "no-store, private",
+          ...(activated.status === 429 && activated.retryAfterSec
+            ? { "Retry-After": String(activated.retryAfterSec) }
+            : {}),
+        };
+        return sendJson(res, activated.status || 401, activated, errHeaders);
+      }
       const cookies = buildCustomerSessionCookies({ req, sessionToken: activated.sessionToken });
       return sendJson(
         res,
@@ -114,7 +163,10 @@ export default async function handler(req, res) {
           license: activated.license,
           websites: activated.websites,
         },
-        { "Set-Cookie": cookies }
+        {
+          "Cache-Control": "no-store, private",
+          "Set-Cookie": cookies,
+        }
       );
     }
 

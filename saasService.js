@@ -21,6 +21,8 @@ export const SAAS_CUSTOMER_COOKIE = "olw_saas_session";
 export const SAAS_ADMIN_COOKIE = "olw_admin_session";
 export const SAAS_ADMIN_JWT_COOKIE = "olw_admin_jwt";
 export const DEFAULT_PRODUCTION_BASE_URL = "https://wish-rouge-tau.vercel.app";
+export const MAX_ACCESS_CODE_ATTEMPTS = 3;
+export const ACCESS_LOCKOUT_MS = 15 * 60 * 1000;
 
 export function generateLicenseAccessCode() {
   const pickBlock = (len) => {
@@ -69,7 +71,10 @@ export function resolveProductionBaseUrl(req = null, env = process.env) {
 
 function buildCookieHeader(name, value, { req = null, maxAge = 90 * 86400 } = {}) {
   const proto = String(req?.headers?.["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
-  const isSecure = proto === "https" || Boolean(req?.socket?.encrypted);
+  const isSecure =
+    proto === "https" ||
+    String(req?.headers?.["x-forwarded-ssl"] || "").toLowerCase() === "on" ||
+    Boolean(req?.socket?.encrypted);
   const parts = [`${name}=${encodeURIComponent(value)}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAge}`];
   if (isSecure) parts.push("Secure");
   return parts.join("; ");
@@ -448,15 +453,16 @@ export class SaasService {
     licenseId = null,
     deviceLabel = "Authorized Browser",
     userAgent = "",
+    clientIp = "",
   } = {}) {
     const clean = normalizeLicenseCode(licenseCode);
-    if (!clean || clean.length < 8) {
-      return { ok: false, status: 400, errors: ["Enter a valid customer access code (for example, BDAY-X82K-P91Q)."] };
+    if (!clean) {
+      return { ok: false, status: 400, code: "CODE_REQUIRED", errors: ["Enter your customer access code."] };
     }
 
     const cleanUrlToken = urlToken ? String(urlToken).trim() : "";
     const expectedUrlTokenHash = cleanUrlToken ? hashSecretToken(cleanUrlToken) : null;
-    const codeHash = hashSecretToken(clean);
+    const codeHash = clean.length >= 8 ? hashSecretToken(clean) : "0".repeat(64);
     const sessionToken = generateSecureSecretToken();
     const recoveryCode = generateRecoveryCode();
     const sessionTokenHash = hashSecretToken(sessionToken);
@@ -467,6 +473,7 @@ export class SaasService {
       codeHash,
       expectedUrlTokenHash,
       expectedLicenseId: licenseId ? String(licenseId).trim() : null,
+      clientIp: clientIp ? String(clientIp).trim() : "",
       sessionRecord: {
         id: crypto.randomUUID(),
         sessionTokenHash,
@@ -482,12 +489,49 @@ export class SaasService {
     });
 
     if (!actRes.ok) {
-      const status = actRes.errorCode === "INVALID_LICENSE" ? 401 : 403;
+      const targetTag = expectedUrlTokenHash
+        ? `tok:${expectedUrlTokenHash.slice(0, 8)}`
+        : licenseId
+          ? `id:${String(licenseId).slice(0, 8)}`
+          : "direct";
+      if (actRes.errorCode === "ACCESS_LOCKED") {
+        console.warn("[auth:lockout]", {
+          target: targetTag,
+          code: "ACCESS_LOCKED",
+          retryAfterSec: actRes.retryAfterSec || Math.ceil(ACCESS_LOCKOUT_MS / 1000),
+        });
+        return {
+          ok: false,
+          status: 429,
+          code: "ACCESS_LOCKED",
+          locked: true,
+          retryAfterSec: actRes.retryAfterSec || Math.ceil(ACCESS_LOCKOUT_MS / 1000),
+          errors: [
+            actRes.errorMessage ||
+              "Too many incorrect access code attempts. Access is temporarily locked. Please wait before trying again.",
+          ],
+        };
+      }
+      if (actRes.errorCode === "INVALID_LICENSE") {
+        console.info("[auth:failed_attempt]", {
+          target: targetTag,
+          attemptsRemaining: typeof actRes.attemptsRemaining === "number" ? actRes.attemptsRemaining : null,
+        });
+        return {
+          ok: false,
+          status: 401,
+          code: "INVALID_LICENSE",
+          ...(typeof actRes.attemptsRemaining === "number"
+            ? { attemptsRemaining: actRes.attemptsRemaining }
+            : {}),
+          errors: [actRes.errorMessage || "Invalid customer access code or link."],
+        };
+      }
       return {
         ok: false,
-        status,
+        status: 403,
         code: actRes.errorCode,
-        errors: [actRes.errorMessage || "Invalid customer access code."],
+        errors: [actRes.errorMessage || "Invalid customer access code or link."],
       };
     }
 
@@ -497,7 +541,7 @@ export class SaasService {
       sessionToken,
       recoveryCode,
       license: this._publicLicenseSummary(actRes.license),
-      websites: actRes.websites || [],
+      websites: this._normalizeWebsiteHistoryList(actRes.websites || []),
     };
   }
 
@@ -546,7 +590,7 @@ export class SaasService {
       sessionToken: newSessionToken,
       recoveryCode: newRecoveryCode,
       license: this._publicLicenseSummary(recovered.license),
-      websites: recovered.websites || [],
+      websites: this._normalizeWebsiteHistoryList(recovered.websites || []),
     };
   }
 
@@ -564,13 +608,78 @@ export class SaasService {
       session: result.session,
       sessionTokenHash: hashSecretToken(sessionToken),
       license: this._publicLicenseSummary(result.license),
-      websites: result.websites || [],
+      websites: this._normalizeWebsiteHistoryList(result.websites || []),
+    };
+  }
+
+  async listCustomerWebsites(sessionToken, { expectedUrlToken = null, expectedLicenseId = null } = {}) {
+    const auth = await this.validateCustomerSession(sessionToken, {
+      expectedUrlToken,
+      expectedLicenseId,
+    });
+    if (!auth) {
+      return { ok: false, status: 401, code: "SESSION_INVALID", errors: ["Valid active license session required."] };
+    }
+    let rawList = Array.isArray(auth.websites) ? auth.websites : [];
+    if (rawList.length === 0 && typeof this.repo?.listWebsitesForLicense === "function") {
+      rawList = await this.repo.listWebsitesForLicense(auth.license.id, {
+        sessionTokenHash: auth.sessionTokenHash,
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      license: auth.license,
+      websites: this._normalizeWebsiteHistoryList(rawList || []),
     };
   }
 
   async logoutCustomerSession(sessionToken) {
     if (!sessionToken) return false;
     return this.repo.revokeSessionByTokenHash(hashSecretToken(sessionToken));
+  }
+
+  _normalizeWebsiteHistoryList(websites = []) {
+    if (!Array.isArray(websites)) return [];
+    const seen = new Set();
+    const normalized = [];
+    for (const raw of websites) {
+      if (!raw || typeof raw !== "object") continue;
+      const slug = raw.publicSlug ? String(raw.publicSlug).trim() : null;
+      const websiteId = raw.websiteId ? String(raw.websiteId) : slug || null;
+      if (websiteId && seen.has(websiteId)) continue;
+      if (websiteId) seen.add(websiteId);
+
+      const genNum = Number(raw.generationNumber || raw.versionNumber || 1);
+      const displayName = String(raw.displayName || "").trim();
+      const partnerName = String(raw.partnerName || "").trim();
+      const websiteName =
+        String(raw.websiteName || "").trim() ||
+        (displayName && partnerName ? `${displayName} & ${partnerName}` : displayName || "Birthday Website");
+      const isActive = raw.isActive !== false;
+      const status = String(raw.status || (isActive ? "published" : "inactive")).toLowerCase();
+
+      normalized.push({
+        websiteId: raw.websiteId || null,
+        generationNumber: genNum,
+        versionNumber: genNum,
+        websiteName,
+        displayName,
+        partnerName,
+        status,
+        isActive,
+        publicSlug: slug,
+        publicUrl: raw.publicUrl || (slug ? `/website/${slug}` : null),
+        worldUrl: raw.worldUrl || (slug ? `/website/${slug}/world.html` : null),
+        createdAt: raw.createdAt || null,
+      });
+    }
+    normalized.sort((a, b) => {
+      const tsB = b.createdAt ? Date.parse(b.createdAt) || 0 : 0;
+      const tsA = a.createdAt ? Date.parse(a.createdAt) || 0 : 0;
+      return (b.generationNumber - a.generationNumber) || (tsB - tsA);
+    });
+    return normalized;
   }
 
   _publicLicenseSummary(lic) {
@@ -711,11 +820,20 @@ export class SaasService {
       }
     }
 
+    const recipientGender =
+      cleanedText.recipientGender || cleanedText.personalDetails?.recipientGender || "female";
+
     return {
       schemaVersion: 5,
       personName: cleanedText.personName,
       partnerName: cleanedText.partnerName,
-      personalDetails: cleanedText.personalDetails,
+      recipientGender,
+      personalDetails: {
+        ...(cleanedText.personalDetails || {}),
+        personName: cleanedText.personName,
+        partnerName: cleanedText.partnerName,
+        recipientGender,
+      },
       cards: cleanedText.cards,
       letters: { card01: { ...cleanedText.cards[0] }, card02: { ...cleanedText.cards[1] } },
       cardTheme: cleanedText.cardTheme,
@@ -798,7 +916,9 @@ export class SaasService {
         return { ok: false, status: 500, errors: [committed.errorMessage || "Failed to save website snapshot."] };
       }
 
-      const websites = await this.repo.listWebsitesForLicense(licenseId, { sessionTokenHash: auth.sessionTokenHash });
+      const websites = this._normalizeWebsiteHistoryList(
+        await this.repo.listWebsitesForLicense(licenseId, { sessionTokenHash: auth.sessionTokenHash })
+      );
       return {
         ok: true,
         status: 201,
@@ -903,7 +1023,11 @@ export class SaasService {
     }
     const textCheck = validateCustomizationFields(payload);
     if (!textCheck.valid) {
-      await this.abortChunkedGeneration({ sessionToken, websiteId });
+      await this.abortChunkedGeneration({
+        sessionToken,
+        expectedUrlToken: expectedUrlToken || payload?.expectedUrlToken || null,
+        websiteId,
+      });
       return { ok: false, status: 400, errors: textCheck.errors };
     }
     const publicSlug = generatePublicWebsiteSlug();
@@ -922,7 +1046,9 @@ export class SaasService {
       await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => {});
       return { ok: false, status: 500, errors: [committed.errorMessage] };
     }
-    const websites = await this.repo.listWebsitesForLicense(auth.license.id, { sessionTokenHash: auth.sessionTokenHash });
+    const websites = this._normalizeWebsiteHistoryList(
+      await this.repo.listWebsitesForLicense(auth.license.id, { sessionTokenHash: auth.sessionTokenHash })
+    );
     return {
       ok: true,
       status: 201,
@@ -950,7 +1076,17 @@ export class SaasService {
   async getPublishedSite(publicSlug) {
     const rec = await this.repo.getPublishedWebsiteBySlug(publicSlug);
     if (!rec) return null;
-    const snap = rec.snapshot || {};
+    let snap = rec.snapshot || {};
+    if (typeof snap === "string") {
+      try {
+        snap = JSON.parse(snap);
+      } catch {
+        snap = {};
+      }
+    }
+    if (!snap || typeof snap !== "object") snap = {};
+    const recipientGender =
+      snap.recipientGender === "male" || snap.personalDetails?.recipientGender === "male" ? "male" : "female";
     return {
       websiteId: rec.websiteId,
       publicSlug: rec.publicSlug,
@@ -959,7 +1095,11 @@ export class SaasService {
       worldUrl: `/website/${rec.publicSlug}/world.html`,
       personName: snap.personName || rec.displayName || "",
       partnerName: snap.partnerName || rec.partnerName || "",
-      personalDetails: snap.personalDetails || { personName: rec.displayName, partnerName: rec.partnerName },
+      recipientGender,
+      personalDetails: {
+        ...(snap.personalDetails || { personName: rec.displayName, partnerName: rec.partnerName }),
+        recipientGender,
+      },
       cards: Array.isArray(snap.cards) ? snap.cards : [],
       letters: snap.letters || {},
       cardTheme: snap.cardTheme || null,

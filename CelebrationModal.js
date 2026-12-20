@@ -305,8 +305,14 @@ export class CelebrationModal {
 
   updateGiftAnchor(screenX, screenY) {
     if (!this.proposalPanelEl || this.proposalPanelEl.hidden) return;
-    const clampedX = Math.max(185, Math.min(window.innerWidth - 185, screenX));
-    const clampedY = Math.max(245, Math.min(window.innerHeight * 0.62, screenY));
+    const vw = Math.max(1, window.innerWidth || 800);
+    const vh = Math.max(1, window.innerHeight || 600);
+    const halfW = Math.min(vw * 0.46, Math.max(140, (this.proposalPanelEl.offsetWidth || 370) * 0.5 + 10));
+    const panelH = this.proposalPanelEl.offsetHeight || 220;
+    const clampedX = Math.max(halfW, Math.min(vw - halfW, screenX));
+    const minY = Math.min(245, Math.min(vh - 16, panelH + 14));
+    const maxY = Math.max(minY, vh * 0.68);
+    const clampedY = Math.max(minY, Math.min(maxY, screenY));
     this.proposalPanelEl.style.left = `${clampedX.toFixed(1)}px`;
     this.proposalPanelEl.style.top = `${clampedY.toFixed(1)}px`;
   }

@@ -7,12 +7,18 @@ import {
   deriveGlobalCardTheme,
   normalizeHexColor,
   normalizeProposalConfig,
+  normalizeRecipientGender,
   validateAudioInput,
   validateCustomizationFields,
   validateHallMediaInput,
   validatePhotoInput,
 } from "./mediaValidation.js";
-import { TEMP_REVIEW_CHANNEL, TEMP_REVIEW_TEXT_KEY } from "./publicSiteLoader.js";
+import {
+  TEMP_REVIEW_CHANNEL,
+  TEMP_REVIEW_TEXT_KEY,
+  getReviewScopeFromLocation,
+  getScopedReviewStorageKey,
+} from "./publicSiteLoader.js";
 
 const SLOT_METADATA = MEMORY_ZONES.flatMap((zone) =>
   zone.photos.map((photo) => ({
@@ -36,6 +42,61 @@ function getThemePresetName(primaryColor) {
   return found ? found.name : "Custom Theme";
 }
 
+function sortWebsitesNewestFirst(list = []) {
+  if (!Array.isArray(list)) return [];
+  const seenIds = new Set();
+  const seenSlugs = new Set();
+  const deduped = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const idKey = item.websiteId ? String(item.websiteId) : "";
+    const slugKey = item.publicSlug ? String(item.publicSlug) : "";
+    if ((idKey && seenIds.has(idKey)) || (slugKey && seenSlugs.has(slugKey))) continue;
+    if (idKey) seenIds.add(idKey);
+    if (slugKey) seenSlugs.add(slugKey);
+    deduped.push(item);
+  }
+  return deduped.sort((a, b) => {
+    const verA = Number(a.versionNumber || a.generationNumber || 0);
+    const verB = Number(b.versionNumber || b.generationNumber || 0);
+    if (verB !== verA) return verB - verA;
+    const tA = a.createdAt ? Date.parse(a.createdAt) || 0 : 0;
+    const tB = b.createdAt ? Date.parse(b.createdAt) || 0 : 0;
+    return tB - tA;
+  });
+}
+
+function formatHistoryTimestamp(rawIso) {
+  if (!rawIso) return "Recently published";
+  const date = new Date(rawIso);
+  if (Number.isNaN(date.getTime())) return String(rawIso);
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
+async function fetchUrlAsDataUrl(url, fallbackMime = "") {
+  if (!url || typeof fetch !== "function") return null;
+  try {
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (!res.ok || typeof res.blob !== "function") return null;
+    const blob = await res.blob();
+    if (!blob || blob.size <= 0) return null;
+    const dataUrl = await readFileAsDataUrl(blob);
+    return {
+      dataUrl,
+      mimeType: blob.type || fallbackMime || "",
+    };
+  } catch {
+    return null;
+  }
+}
+
 class StudioController {
   constructor() {
     this.editToken = null;
@@ -44,8 +105,13 @@ class StudioController {
     this.requestedLicenseId = null;
     this.isGenerating = false;
     this.lastSubmitAttemptAt = 0;
+    this.lastBlockedKeyAt = 0;
+    this.lastPointerArmAt = 0;
     this.activeLicense = null;
     this.generatedWebsites = [];
+    this.isLoadingHistory = false;
+    this.historyError = "";
+    this.loadedVersionNumber = null;
     this.activePreviewStage = "letters"; // "letters" | "proposal" | "celebration"
     this.activePreviewCardIdx = 0; // 0 = WISH, 1 = YOU, 2 = OUR WORLD
 
@@ -104,6 +170,14 @@ class StudioController {
     this.creditsPillEl = document.getElementById("saas-credits-pill");
     this.generatedSitesCard = document.getElementById("generated-websites-card");
     this.generatedSitesList = document.getElementById("generated-websites-list");
+    this.generatedSitesLoadingEl = document.getElementById("generated-websites-loading");
+    this.generatedSitesErrorEl = document.getElementById("generated-websites-error");
+    this.generatedSitesEmptyEl = document.getElementById("generated-websites-empty");
+    this.refreshWebsitesBtn = document.getElementById("refresh-websites-btn");
+    this.draftVersionBannerEl = document.getElementById("draft-version-banner");
+    this.inlineGenNoticeEl = document.getElementById("inline-generation-notice");
+    this.inlineGenTextEl = document.getElementById("inline-generation-text");
+    this.inlineOpenWebsiteLink = document.getElementById("inline-open-website-link");
     this.submitCreditsNote = document.getElementById("submit-credits-note");
 
     this.authErrorEl = document.getElementById("edit-auth-error");
@@ -122,6 +196,10 @@ class StudioController {
     // Personal Details & Two Letters
     this.personNameInput = document.getElementById("person-name-input");
     this.partnerNameInput = document.getElementById("partner-name-input");
+    this.recipientGenderMaleInput = document.getElementById("recipient-gender-male");
+    this.recipientGenderFemaleInput = document.getElementById("recipient-gender-female");
+    this.recipientGenderErrorEl = document.getElementById("recipient-gender-error");
+    this.recipientGenderValue = "";
     this.card1HeadingInput = document.getElementById("card1-heading-input");
     this.card1MsgInput = document.getElementById("card1-message-input");
     this.card1SecondaryInput = document.getElementById("card1-secondary-input");
@@ -220,8 +298,11 @@ class StudioController {
       try {
         const res = await fetch("/api/license/activate", {
           method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            urlToken: this.requestedUrlToken || null,
             licenseCode: this.licenseCodeInput.value.trim(),
             licenseId: this.requestedLicenseId || null,
           }),
@@ -248,8 +329,11 @@ class StudioController {
       try {
         const res = await fetch("/api/license/recover", {
           method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            urlToken: this.requestedUrlToken || null,
             licenseCode: this.recoverLicenseInput.value.trim(),
             recoveryCode: this.recoverKeyInput.value.trim(),
             licenseId: this.requestedLicenseId || null,
@@ -297,21 +381,33 @@ class StudioController {
 
     const openReview = () => {
       this.syncTemporaryDraftStorage();
-      const targetUrl = "/review";
+      const scope = this.getReviewScopeId();
+      const targetUrl = scope ? `/review?scope=${encodeURIComponent(scope)}` : "/review";
       if (this.reviewPopup && !this.reviewPopup.closed) {
         this.broadcastLiveReviewDraft();
         this.reviewPopup.focus();
       } else {
-        this.reviewPopup = window.open(targetUrl, "olw-live-review");
+        this.reviewPopup = window.open(targetUrl, scope ? `olw-live-review-${scope.slice(0, 12)}` : "olw-live-review");
       }
     };
     document.getElementById("open-live-review-btn")?.addEventListener("click", openReview);
     document.getElementById("open-live-review-top-btn")?.addEventListener("click", openReview);
+    this.refreshWebsitesBtn?.addEventListener("click", () => {
+      this.refreshGeneratedWebsitesHistory();
+    });
+  }
+
+  getReviewScopeId() {
+    const locScope = getReviewScopeFromLocation(typeof window !== "undefined" ? window.location : null);
+    return String(this.requestedUrlToken || this.requestedLicenseId || this.activeLicense?.id || locScope || "")
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, "");
   }
 
   applyAuthenticatedLicenseSession(session) {
     this.activeLicense = session.license || null;
-    this.generatedWebsites = Array.isArray(session.websites) ? session.websites : [];
+    this.generatedWebsites = sortWebsitesNewestFirst(session.websites || []);
+    this.historyError = "";
     if (this.licenseGateEl) this.licenseGateEl.hidden = true;
     this.authErrorEl.hidden = true;
     this.workspaceEl.hidden = false;
@@ -319,12 +415,25 @@ class StudioController {
     this.logoutBtn.hidden = false;
     this.modePill.textContent = "Studio Unlocked";
 
+    // Transfer Admin-issued Customer Name into Studio Birthday Person's Name if still untouched default
+    const adminCustomerName = String(this.activeLicense?.customerName || this.activeLicense?.customerLabel || "").trim();
+    const currentPersonVal = String(this.personNameInput?.value || "").trim();
+    if (
+      adminCustomerName &&
+      adminCustomerName.toLowerCase() !== "customer" &&
+      this.personNameInput &&
+      (!currentPersonVal || currentPersonVal === "Someone Special")
+    ) {
+      this.personNameInput.value = adminCustomerName.slice(0, 40);
+    }
+
     if (session.recoveryCode && this.recoveryKeyValEl && this.recoveryBannerEl) {
       this.recoveryKeyValEl.textContent = session.recoveryCode;
       this.recoveryBannerEl.hidden = false;
     }
 
     this.renderLicenseStatusUi();
+    this.updateLivePreview();
     this.syncTemporaryDraftStorage();
   }
 
@@ -333,6 +442,7 @@ class StudioController {
     const used = Number(this.activeLicense.generationsUsed || 0);
     const max = Number(this.activeLicense.maxGenerations || 3);
     const rem = Math.max(0, max - used);
+    this.activeLicense.generationsRemaining = rem;
 
     if (this.licensePrefixEl) this.licensePrefixEl.textContent = this.activeLicense.codePrefix || "BDAY-****";
     if (this.licenseBadgeEl) {
@@ -349,35 +459,198 @@ class StudioController {
         this.submitBtn.disabled = true;
         this.submitBtn.textContent = `GENERATION LIMIT REACHED (0 / ${max} LEFT)`;
         if (this.submitCreditsNote) {
-          this.submitCreditsNote.textContent = `You have used all ${max} website generations on this license. Live Review stays unlimited.`;
+          this.submitCreditsNote.textContent = `You have used all ${max} website generations on this license. You can continue editing drafts and using Live Review unlimitedly (0 credits left to publish new versions).`;
         }
       } else {
         this.submitBtn.disabled = false;
         this.submitBtn.textContent = `GENERATE WEBSITE (${rem} Remaining)`;
         if (this.submitCreditsNote) {
-          this.submitCreditsNote.textContent = `Live Review uses 0 credits. Generating creates a permanent snapshot and consumes 1 credit (${rem} left).`;
+          this.submitCreditsNote.textContent = `Live Review uses 0 credits. Clicking Generate permanently uploads media and creates a new website snapshot (uses 1 credit · ${rem} left).`;
         }
       }
+      this.renderGeneratedWebsitesHistory();
+    }
+  }
+
+  renderGeneratedWebsitesHistory() {
+    if (!this.generatedSitesCard || !this.generatedSitesList || this.editToken) return;
+    this.generatedSitesCard.hidden = false;
+
+    if (this.generatedSitesLoadingEl) {
+      this.generatedSitesLoadingEl.hidden = !this.isLoadingHistory;
+    }
+    if (this.generatedSitesErrorEl) {
+      this.generatedSitesErrorEl.textContent = this.historyError || "";
+      this.generatedSitesErrorEl.hidden = !this.historyError;
     }
 
-    if (this.generatedSitesCard && this.generatedSitesList) {
-      if (!this.generatedWebsites.length) {
-        this.generatedSitesCard.hidden = true;
-      } else {
-        this.generatedSitesCard.hidden = false;
-        this.generatedSitesList.innerHTML = "";
-        for (const site of this.generatedWebsites) {
-          const chip = document.createElement("div");
-          chip.className = "generated-site-chip";
-          const link = document.createElement("a");
-          link.href = site.publicUrl;
-          link.target = "_blank";
-          link.rel = "noopener";
-          link.textContent = `Gen #${site.generationNumber}: ${site.displayName || "Birthday"} (${site.publicSlug}) ↗`;
-          chip.appendChild(link);
-          this.generatedSitesList.appendChild(chip);
+    const list = sortWebsitesNewestFirst(this.generatedWebsites);
+    if (this.generatedSitesEmptyEl) {
+      this.generatedSitesEmptyEl.hidden = this.isLoadingHistory || list.length > 0;
+    }
+
+    this.generatedSitesList.innerHTML = "";
+    const origin = window.location?.origin || "";
+
+    for (const site of list) {
+      const versionNum = Number(site.versionNumber || site.generationNumber || 1);
+      const displayName = String(site.displayName || "").trim();
+      const partnerName = String(site.partnerName || "").trim();
+      const websiteName =
+        String(site.websiteName || "").trim() ||
+        (displayName && partnerName ? `${displayName} & ${partnerName}` : displayName || `Birthday Website v${versionNum}`);
+      const statusText = String(site.status || (site.isActive === false ? "inactive" : "published")).toUpperCase();
+      const relUrl = site.publicUrl || (site.publicSlug ? `/website/${site.publicSlug}` : "#");
+      const fullUrl = relUrl.startsWith("http") ? relUrl : `${origin}${relUrl}`;
+
+      const card = document.createElement("article");
+      card.className = "website-history-card";
+      card.dataset.websiteId = String(site.websiteId || "");
+      card.dataset.versionNumber = String(versionNum);
+      card.dataset.publicSlug = String(site.publicSlug || "");
+
+      const topRow = document.createElement("div");
+      topRow.className = "website-history-card__top";
+
+      const versionBadge = document.createElement("span");
+      versionBadge.className = "history-version-badge";
+      versionBadge.textContent = `Version ${versionNum}`;
+
+      const statusBadge = document.createElement("span");
+      statusBadge.className = `history-status-badge${site.isActive === false ? " history-status-badge--inactive" : ""}`;
+      statusBadge.textContent = statusText;
+
+      topRow.appendChild(versionBadge);
+      topRow.appendChild(statusBadge);
+
+      const titleEl = document.createElement("h3");
+      titleEl.className = "website-history-card__title";
+      titleEl.textContent = websiteName;
+
+      const dateEl = document.createElement("p");
+      dateEl.className = "website-history-card__date";
+      dateEl.textContent = `Generated: ${formatHistoryTimestamp(site.createdAt)}`;
+
+      const urlRow = document.createElement("div");
+      urlRow.className = "website-history-card__urlrow";
+
+      const urlInput = document.createElement("input");
+      urlInput.type = "text";
+      urlInput.readOnly = true;
+      urlInput.value = fullUrl;
+      urlInput.setAttribute?.("aria-label", `Public URL for Version ${versionNum}`);
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn-outline-gold website-history-card__copy";
+      copyBtn.textContent = "Copy";
+      copyBtn.addEventListener("click", () => this.copyInputValue(urlInput, copyBtn));
+
+      urlRow.appendChild(urlInput);
+      urlRow.appendChild(copyBtn);
+
+      const actionsRow = document.createElement("div");
+      actionsRow.className = "website-history-card__actions";
+
+      const openBtn = document.createElement("a");
+      openBtn.className = "btn-gold";
+      openBtn.href = relUrl;
+      openBtn.target = "_blank";
+      openBtn.rel = "noopener";
+      openBtn.textContent = "OPEN WEBSITE ↗";
+
+      const editVersionBtn = document.createElement("button");
+      editVersionBtn.type = "button";
+      editVersionBtn.className = "btn-outline-gold";
+      editVersionBtn.textContent = "EDIT / CREATE NEXT VERSION";
+      editVersionBtn.dataset.loadVersionSlug = String(site.publicSlug || "");
+      editVersionBtn.addEventListener("click", () => {
+        if (site.publicSlug) {
+          this.loadWebsiteVersionIntoDraft(site.publicSlug, versionNum);
         }
+      });
+
+      actionsRow.appendChild(openBtn);
+      actionsRow.appendChild(editVersionBtn);
+
+      card.appendChild(topRow);
+      card.appendChild(titleEl);
+      card.appendChild(dateEl);
+      card.appendChild(urlRow);
+      card.appendChild(actionsRow);
+      this.generatedSitesList.appendChild(card);
+    }
+  }
+
+  async refreshGeneratedWebsitesHistory({ silentLoading = false, preserveEntries = [] } = {}) {
+    if (this.editToken || !this.activeLicense) return;
+    if (!silentLoading) {
+      this.isLoadingHistory = true;
+      this.historyError = "";
+      this.renderGeneratedWebsitesHistory();
+    }
+    try {
+      const q = [];
+      if (this.requestedUrlToken) q.push(`token=${encodeURIComponent(this.requestedUrlToken)}`);
+      if (this.requestedLicenseId) q.push(`license=${encodeURIComponent(this.requestedLicenseId)}`);
+      const res = await fetch(`/api/license/websites${q.length ? `?${q.join("&")}` : ""}`, {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) {
+        if (!silentLoading) {
+          this.historyError = (json?.errors || ["Could not load your generated websites."]).join(" ");
+        }
+        return;
       }
+      if (json.license) {
+        this.activeLicense = { ...this.activeLicense, ...json.license };
+      }
+      if (Array.isArray(json.websites)) {
+        const merged = [...json.websites, ...(Array.isArray(preserveEntries) ? preserveEntries : [])];
+        this.generatedWebsites = sortWebsitesNewestFirst(merged);
+      }
+      this.historyError = "";
+    } catch {
+      if (!silentLoading) {
+        this.historyError = "Unable to connect right now to refresh website history.";
+      }
+    } finally {
+      this.isLoadingHistory = false;
+      this.renderLicenseStatusUi();
+    }
+  }
+
+  async loadWebsiteVersionIntoDraft(publicSlug, versionNumber = null) {
+    if (!publicSlug) return;
+    this.formErrorBanner.hidden = true;
+    try {
+      const res = await fetch(`/api/public/sites/${encodeURIComponent(publicSlug)}`, { cache: "no-store" });
+      const json = await res.json().catch(() => null);
+      const siteData = json?.website || json?.publicData || json?.site || json;
+      if (!res.ok || !siteData || (!siteData.personName && !siteData.cards)) {
+        this.formErrorBanner.textContent = "Could not load that website version into the Studio editor.";
+        this.formErrorBanner.hidden = false;
+        return;
+      }
+      const loadedVer = Number(versionNumber || siteData.generationNumber || 1);
+      this.loadedVersionNumber = loadedVer;
+      this._hydrateDraftFromConfig(siteData);
+      this.workspaceEl.hidden = false;
+      if (this.draftVersionBannerEl) {
+        const rem = Math.max(0, Number(this.activeLicense?.generationsRemaining ?? 0));
+        this.draftVersionBannerEl.textContent =
+          rem > 0
+            ? `Editing draft from Version ${loadedVer} — customize anything below and click GENERATE WEBSITE when ready (${rem} credits remaining).`
+            : `Viewing/editing draft from Version ${loadedVer} (0 generation credits left — you can still inspect & Live Review).`;
+        this.draftVersionBannerEl.hidden = false;
+      }
+      this.workspaceEl.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      this.personNameInput?.focus?.();
+    } catch {
+      this.formErrorBanner.textContent = "Unable to load that version right now. Check your connection and try again.";
+      this.formErrorBanner.hidden = false;
     }
   }
 
@@ -395,6 +668,46 @@ class StudioController {
     if (this.musicState.objectUrl) {
       URL.revokeObjectURL?.(this.musicState.objectUrl);
       this.musicState.objectUrl = null;
+    }
+  }
+
+  hasRecipientGenderControl() {
+    return (
+      String(this.recipientGenderMaleInput?.tagName || "").toUpperCase() === "INPUT" ||
+      String(this.recipientGenderFemaleInput?.tagName || "").toUpperCase() === "INPUT"
+    );
+  }
+
+  getSelectedRecipientGender() {
+    if (this.recipientGenderMaleInput?.checked) return "male";
+    if (this.recipientGenderFemaleInput?.checked) return "female";
+    if (!this.hasRecipientGenderControl()) {
+      const normalized = normalizeRecipientGender(this.recipientGenderValue);
+      return normalized || "female";
+    }
+    return "";
+  }
+
+  setSelectedRecipientGender(gender, { fallbackIfMissing = false } = {}) {
+    const normalized = normalizeRecipientGender(gender, fallbackIfMissing ? "female" : null);
+    this.recipientGenderValue = normalized || "";
+    if (this.recipientGenderMaleInput) {
+      this.recipientGenderMaleInput.checked = normalized === "male";
+    }
+    if (this.recipientGenderFemaleInput) {
+      this.recipientGenderFemaleInput.checked = normalized === "female";
+    }
+    this.syncRecipientGenderCards();
+  }
+
+  syncRecipientGenderCards() {
+    const selected = this.getSelectedRecipientGender();
+    document.querySelectorAll("[data-gender-card]").forEach((card) => {
+      const val = card.getAttribute("data-gender-card");
+      card.classList.toggle("is-selected", Boolean(selected && val === selected));
+    });
+    if (this.recipientGenderErrorEl && selected) {
+      this.recipientGenderErrorEl.hidden = true;
     }
   }
 
@@ -423,11 +736,13 @@ class StudioController {
     };
     const personName = this.personNameInput?.value.trim() || "Someone Special";
     const partnerName = this.partnerNameInput?.value.trim() || "With Love";
+    const recipientGender = this.getSelectedRecipientGender() || "female";
 
     const draftConfig = {
       personName,
       partnerName,
-      personalDetails: { personName, partnerName },
+      recipientGender,
+      personalDetails: { personName, partnerName, recipientGender },
       cards: [c1, c2],
       letters: { card01: c1, card02: c2 },
       cardTheme: { ...this.cardTheme },
@@ -454,7 +769,8 @@ class StudioController {
   syncTemporaryDraftStorage() {
     try {
       const { draftConfig } = this.buildTemporaryReviewPacket();
-      sessionStorage?.setItem?.(TEMP_REVIEW_TEXT_KEY, JSON.stringify(draftConfig));
+      const storageKey = getScopedReviewStorageKey(this.getReviewScopeId());
+      sessionStorage?.setItem?.(storageKey, JSON.stringify(draftConfig));
     } catch {
       // Ignore optional ephemeral storage failure
     }
@@ -463,14 +779,15 @@ class StudioController {
   broadcastLiveReviewDraft() {
     this.syncTemporaryDraftStorage();
     const packet = this.buildTemporaryReviewPacket();
+    const scopeId = this.getReviewScopeId() || null;
     try {
-      this.reviewChannel?.postMessage?.({ type: "TEMP_DRAFT_PAYLOAD", packet });
+      this.reviewChannel?.postMessage?.({ type: "TEMP_DRAFT_PAYLOAD", scopeId, packet });
     } catch {
       // Ignore closed channel
     }
     try {
       if (this.reviewPopup && !this.reviewPopup.closed) {
-        this.reviewPopup.postMessage({ type: "TEMP_DRAFT_PAYLOAD", packet }, window.location.origin);
+        this.reviewPopup.postMessage({ type: "TEMP_DRAFT_PAYLOAD", scopeId, packet }, window.location.origin);
       }
     } catch {
       // Ignore cross-origin / closed popup
@@ -480,23 +797,30 @@ class StudioController {
   bindReviewBridge() {
     const reply = (targetWin = null) => {
       const packet = this.buildTemporaryReviewPacket();
+      const scopeId = this.getReviewScopeId() || null;
       try {
-        this.reviewChannel?.postMessage?.({ type: "TEMP_DRAFT_PAYLOAD", packet });
+        this.reviewChannel?.postMessage?.({ type: "TEMP_DRAFT_PAYLOAD", scopeId, packet });
       } catch {}
       if (targetWin && typeof targetWin.postMessage === "function") {
         try {
-          targetWin.postMessage({ type: "TEMP_DRAFT_PAYLOAD", packet }, window.location.origin);
+          targetWin.postMessage({ type: "TEMP_DRAFT_PAYLOAD", scopeId, packet }, window.location.origin);
         } catch {}
       }
     };
 
     this.reviewChannel?.addEventListener("message", (ev) => {
-      if (ev.data?.type === "REQUEST_TEMP_DRAFT") reply();
+      const myScope = this.getReviewScopeId();
+      if (ev.data?.type === "REQUEST_TEMP_DRAFT" && (!ev.data?.scopeId || !myScope || ev.data.scopeId === myScope)) {
+        reply();
+      }
     });
 
     window.addEventListener("message", (ev) => {
       if (ev.origin !== window.location.origin) return;
-      if (ev.data?.type === "REQUEST_TEMP_DRAFT") reply(ev.source);
+      const myScope = this.getReviewScopeId();
+      if (ev.data?.type === "REQUEST_TEMP_DRAFT" && (!ev.data?.scopeId || !myScope || ev.data.scopeId === myScope)) {
+        reply(ev.source);
+      }
     });
 
     window.addEventListener("pagehide", () => this.revokeAllDraftObjectUrls());
@@ -606,16 +930,16 @@ class StudioController {
     }
   }
 
-  hydrateEditForm(data) {
-    this.modePill.textContent = "Secret Edit Mode";
-    document.getElementById("studio-title").textContent = "Update Your Birthday Website";
-    this.submitBtn.textContent = "SAVE CHANGES";
-    this.secretBannerEl.hidden = false;
-    this.editLinkOptionsEl.hidden = false;
-    this.ownerPublicLinkEl.href = data.publicUrl;
+  _hydrateDraftFromConfig(data) {
+    this.revokeAllDraftObjectUrls();
 
     this.personNameInput.value = data.personName || "";
     this.partnerNameInput.value = data.partnerName || "";
+    const hasSavedOrExistingConfig = Boolean(data?.websiteId || data?.publicSlug || data?.personName);
+    this.setSelectedRecipientGender(
+      data?.recipientGender ?? data?.personalDetails?.recipientGender,
+      { fallbackIfMissing: hasSavedOrExistingConfig }
+    );
 
     const c1 = data.letters?.card01 || data.cards?.[0];
     if (c1) {
@@ -645,41 +969,46 @@ class StudioController {
         presetId: data.cardTheme.presetId || "custom",
         primaryColor: normalizeHexColor(data.cardTheme.primaryColor) || DEFAULT_GLOBAL_CARD_THEME.primaryColor,
       };
+    } else {
+      this.cardTheme = { ...DEFAULT_GLOBAL_CARD_THEME };
     }
 
-    (data.photos || []).forEach((p, idx) => {
-      if (idx < PHOTO_SLOT_COUNT) {
-        this.photoSlots[idx] = {
-          slotIndex: idx,
-          action: null,
-          fileName: p.fileName || null,
-          mimeType: p.mimeType || null,
-          data: null,
-          existingUrl: p.url || null,
-          error: "",
-        };
-      }
+    this.photoSlots = Array.from({ length: PHOTO_SLOT_COUNT }, (_, idx) => {
+      const p = Array.isArray(data.photos) ? data.photos[idx] : null;
+      return {
+        slotIndex: idx,
+        action: null,
+        mediaKind: p?.mediaType || "image",
+        fileName: p?.fileName || null,
+        mimeType: p?.mimeType || null,
+        file: null,
+        objectUrl: null,
+        existingUrl: p?.url || null,
+        error: "",
+      };
     });
 
-    if (data.portrait?.url) {
-      this.portraitState = {
-        action: null,
-        fileName: data.portrait.fileName || "portrait.jpg",
-        mimeType: data.portrait.mimeType || "image/jpeg",
-        data: null,
-        existingUrl: data.portrait.url,
-      };
-    }
+    this.portraitState = data.portrait?.url
+      ? {
+          action: null,
+          fileName: data.portrait.fileName || "portrait.jpg",
+          mimeType: data.portrait.mimeType || "image/jpeg",
+          file: null,
+          objectUrl: null,
+          existingUrl: data.portrait.url,
+        }
+      : { action: null, fileName: null, mimeType: null, file: null, objectUrl: null, existingUrl: null };
 
-    if (data.music?.url) {
-      this.musicState = {
-        action: null,
-        fileName: data.music.fileName || "custom-music.mp3",
-        mimeType: data.music.mimeType || "audio/mpeg",
-        data: null,
-        existingUrl: data.music.url,
-      };
-    }
+    this.musicState = data.music?.url
+      ? {
+          action: null,
+          fileName: data.music.fileName || "custom-music.mp3",
+          mimeType: data.music.mimeType || "audio/mpeg",
+          file: null,
+          objectUrl: null,
+          existingUrl: data.music.url,
+        }
+      : { action: null, fileName: null, mimeType: null, file: null, objectUrl: null, existingUrl: null };
 
     this.renderPresetButtons();
     this.syncThemeControls();
@@ -687,6 +1016,17 @@ class StudioController {
     this.renderPortraitPreview();
     this.renderMusicPreview();
     this.updateLivePreview();
+    this.syncTemporaryDraftStorage();
+  }
+
+  hydrateEditForm(data) {
+    this.modePill.textContent = "Secret Edit Mode";
+    document.getElementById("studio-title").textContent = "Update Your Birthday Website";
+    this.submitBtn.textContent = "SAVE CHANGES";
+    this.secretBannerEl.hidden = false;
+    this.editLinkOptionsEl.hidden = false;
+    this.ownerPublicLinkEl.href = data.publicUrl;
+    this._hydrateDraftFromConfig(data);
   }
 
   applyThemeColorHex(rawHex, { updateHexInput = true } = {}) {
@@ -931,6 +1271,15 @@ class StudioController {
       el?.addEventListener("input", () => this.updateLivePreview());
     });
 
+    [this.recipientGenderMaleInput, this.recipientGenderFemaleInput].forEach((el) => {
+      el?.addEventListener("change", () => {
+        this.recipientGenderValue = this.getSelectedRecipientGender();
+        this.syncRecipientGenderCards();
+        this.updateLivePreview();
+        this.broadcastLiveReviewDraft();
+      });
+    });
+
     [
       this.proposalQuestionInput,
       this.proposalDescInput,
@@ -1139,20 +1488,51 @@ class StudioController {
       this.updateLivePreview();
     });
 
-    // Block all implicit form submissions (e.g. pressing Enter in any text input)
+    // Block all implicit form submissions (e.g. Enter/Go/Done on desktop or mobile keyboards)
     this.formEl.addEventListener("submit", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation?.();
     });
     this.formEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && e.target?.tagName === "INPUT") {
+      if (e.key === "Enter" && e.target?.tagName !== "TEXTAREA") {
         e.preventDefault();
         if (e.target === this.themeHexInputEl) {
           this.themeHexInputEl.blur();
         }
       }
     });
-    this.submitBtn?.addEventListener("click", (e) => this.handleSubmit(e, { explicitButtonClick: true }));
+    const armPhysicalTap = () => {
+      if (!this.submitBtn?.disabled) {
+        this.lastPointerArmAt = Date.now();
+      }
+    };
+    this.submitBtn?.addEventListener("pointerdown", armPhysicalTap);
+    this.submitBtn?.addEventListener("touchstart", armPhysicalTap, { passive: true });
+    this.submitBtn?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " " || e.key === "Spacebar" || e.code === "Space") {
+        e.preventDefault();
+        e.stopPropagation();
+        this.lastBlockedKeyAt = Date.now();
+        this.lastPointerArmAt = 0;
+      }
+    });
+    this.submitBtn?.addEventListener("click", (e) => {
+      if (!e || e.isTrusted !== true) {
+        e?.preventDefault?.();
+        return;
+      }
+      const now = Date.now();
+      if (now - this.lastBlockedKeyAt < 500) {
+        e.preventDefault();
+        return;
+      }
+      if (Number(e.detail || 0) === 0 && now - this.lastPointerArmAt > 1500) {
+        e.preventDefault();
+        return;
+      }
+      this.handleSubmit(e, { explicitButtonClick: true });
+    });
 
     document.getElementById("copy-public-btn")?.addEventListener("click", (e) => {
       this.copyInputValue(this.resultPublicUrlEl, e.currentTarget);
@@ -1160,10 +1540,15 @@ class StudioController {
     document.getElementById("copy-edit-btn")?.addEventListener("click", (e) => {
       this.copyInputValue(this.resultEditUrlEl, e.currentTarget);
     });
+    document.getElementById("view-history-btn")?.addEventListener("click", () => {
+      this.generatedSitesCard.hidden = false;
+      this.generatedSitesCard.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    });
     document.getElementById("continue-editing-btn")?.addEventListener("click", () => {
-      this.successScreenEl.hidden = true;
       this.workspaceEl.hidden = false;
       this.renderLicenseStatusUi();
+      this.workspaceEl.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      this.personNameInput?.focus?.();
     });
     document.getElementById("create-another-btn")?.addEventListener("click", () => {
       this.successScreenEl.hidden = true;
@@ -1269,30 +1654,62 @@ class StudioController {
         });
       } else if (s.action === "remove") {
         encodedPhotos.push({ slotIndex: s.slotIndex, action: "remove" });
+      } else if (!this.editToken && s.existingUrl) {
+        const carried = await fetchUrlAsDataUrl(s.existingUrl, s.mimeType || "");
+        if (carried?.dataUrl) {
+          encodedPhotos.push({
+            slotIndex: s.slotIndex,
+            action: "set",
+            fileName: s.fileName || `slot-${s.slotIndex + 1}`,
+            mimeType: s.mimeType || carried.mimeType,
+            data: carried.dataUrl,
+          });
+        }
       }
     }
-    const portraitPayload =
-      this.portraitState.action === "set" && this.portraitState.file
-        ? {
-            action: "set",
-            fileName: this.portraitState.fileName,
-            mimeType: this.portraitState.mimeType,
-            data: await readFileAsDataUrl(this.portraitState.file),
-          }
-        : this.portraitState.action === "remove"
-          ? { action: "remove" }
-          : null;
-    const musicPayload =
-      this.musicState.action === "set" && this.musicState.file
-        ? {
-            action: "set",
-            fileName: this.musicState.fileName,
-            mimeType: this.musicState.mimeType,
-            data: await readFileAsDataUrl(this.musicState.file),
-          }
-        : this.musicState.action === "remove"
-          ? { action: "remove" }
-          : null;
+    let portraitPayload = null;
+    if (this.portraitState.action === "set" && this.portraitState.file) {
+      portraitPayload = {
+        action: "set",
+        fileName: this.portraitState.fileName,
+        mimeType: this.portraitState.mimeType,
+        data: await readFileAsDataUrl(this.portraitState.file),
+      };
+    } else if (this.portraitState.action === "remove") {
+      portraitPayload = { action: "remove" };
+    } else if (!this.editToken && this.portraitState.existingUrl) {
+      const carried = await fetchUrlAsDataUrl(this.portraitState.existingUrl, this.portraitState.mimeType || "image/jpeg");
+      if (carried?.dataUrl) {
+        portraitPayload = {
+          action: "set",
+          fileName: this.portraitState.fileName || "portrait.jpg",
+          mimeType: this.portraitState.mimeType || carried.mimeType,
+          data: carried.dataUrl,
+        };
+      }
+    }
+
+    let musicPayload = null;
+    if (this.musicState.action === "set" && this.musicState.file) {
+      musicPayload = {
+        action: "set",
+        fileName: this.musicState.fileName,
+        mimeType: this.musicState.mimeType,
+        data: await readFileAsDataUrl(this.musicState.file),
+      };
+    } else if (this.musicState.action === "remove") {
+      musicPayload = { action: "remove" };
+    } else if (!this.editToken && this.musicState.existingUrl) {
+      const carried = await fetchUrlAsDataUrl(this.musicState.existingUrl, this.musicState.mimeType || "audio/mpeg");
+      if (carried?.dataUrl) {
+        musicPayload = {
+          action: "set",
+          fileName: this.musicState.fileName || "custom-music.mp3",
+          mimeType: this.musicState.mimeType || carried.mimeType,
+          data: carried.dataUrl,
+        };
+      }
+    }
 
     return {
       ...textCleaned,
@@ -1319,10 +1736,28 @@ class StudioController {
       return;
     }
 
+    const selectedGender = this.getSelectedRecipientGender();
+    if (!selectedGender) {
+      const msg = "Please select who is receiving this gift (Male or Female).";
+      if (this.recipientGenderErrorEl) {
+        this.recipientGenderErrorEl.textContent = msg;
+        this.recipientGenderErrorEl.hidden = false;
+      }
+      this.formErrorBanner.textContent = msg;
+      this.formErrorBanner.hidden = false;
+      this.recipientGenderMaleInput?.focus?.();
+      return;
+    }
+    if (this.recipientGenderErrorEl) {
+      this.recipientGenderErrorEl.hidden = true;
+    }
+
     const textInput = {
+      recipientGender: selectedGender,
       personalDetails: {
         personName: this.personNameInput.value,
         partnerName: this.partnerNameInput.value,
+        recipientGender: selectedGender,
       },
       cards: [
         {
@@ -1352,6 +1787,13 @@ class StudioController {
     const textCheck = validateCustomizationFields(textInput);
     if (!textCheck.valid) {
       this.formErrorBanner.textContent = textCheck.errors.join(" ");
+      this.formErrorBanner.hidden = false;
+      return;
+    }
+
+    const slotErr = this.photoSlots.find((s) => s.error);
+    if (slotErr) {
+      this.formErrorBanner.textContent = `Frame ${slotErr.slotIndex + 1}: ${slotErr.error}`;
       this.formErrorBanner.hidden = false;
       return;
     }
@@ -1507,38 +1949,95 @@ class StudioController {
       }
 
       if (this.activeLicense) {
-        this.activeLicense.generationsUsed = resultJson.generationsUsed;
-        this.activeLicense.generationsRemaining = resultJson.generationsRemaining;
+        const usedVal = Number(resultJson.generationsUsed ?? (Number(this.activeLicense.generationsUsed || 0) + 1));
+        const maxVal = Number(resultJson.maxGenerations ?? this.activeLicense.maxGenerations ?? 3);
+        const remVal =
+          resultJson.generationsRemaining !== undefined
+            ? Math.max(0, Number(resultJson.generationsRemaining))
+            : Math.max(0, maxVal - usedVal);
+        this.activeLicense.maxGenerations = maxVal;
+        this.activeLicense.generationsUsed = usedVal;
+        this.activeLicense.generationsRemaining = remVal;
         this.activeLicense.activationStatus = "active";
       }
-      if (Array.isArray(resultJson.websites)) {
-        this.generatedWebsites = resultJson.websites;
-      }
+      const createdEntry = resultJson.publicUrl
+        ? {
+            websiteId: resultJson.websiteId || null,
+            generationNumber: Number(resultJson.generationNumber || 1),
+            versionNumber: Number(resultJson.generationNumber || 1),
+            displayName: textCheck.cleaned.personName,
+            partnerName: textCheck.cleaned.partnerName,
+            websiteName: `${textCheck.cleaned.personName} & ${textCheck.cleaned.partnerName}`,
+            status: "published",
+            isActive: true,
+            publicSlug: resultJson.publicSlug || null,
+            publicUrl: resultJson.publicUrl,
+            worldUrl: resultJson.worldUrl || `${resultJson.publicUrl}/world.html`,
+            createdAt: new Date().toISOString(),
+          }
+        : null;
+
+      this.generatedWebsites = sortWebsitesNewestFirst([
+        ...(Array.isArray(resultJson.websites) ? resultJson.websites : []),
+        ...(createdEntry ? [createdEntry] : []),
+        ...this.generatedWebsites,
+      ]);
 
       const origin = window.location.origin;
       const publicUrl = `${origin}${resultJson.publicUrl}`;
       this.resultPublicUrlEl.value = publicUrl;
       this.openWebsiteBtn.href = publicUrl;
       if (this.resultEditBox) this.resultEditBox.hidden = true;
-      this.successHeadingEl.textContent = `Website #${resultJson.generationNumber} Generated Successfully`;
+      const genNum = Number(resultJson.generationNumber || 1);
+      const maxGen = Number(resultJson.maxGenerations || this.activeLicense?.maxGenerations || 3);
+      const remGen = Math.max(0, Number(resultJson.generationsRemaining ?? (maxGen - genNum)));
+      this.successHeadingEl.textContent = `Website Version ${genNum} Generated Successfully`;
       if (this.resultCreditsText) {
-        this.resultCreditsText.textContent = `Published independent snapshot ${resultJson.generationNumber} of ${resultJson.maxGenerations}. ${resultJson.generationsRemaining} generation credits remaining on your license.`;
+        this.resultCreditsText.textContent =
+          remGen > 0
+            ? `Published independent snapshot ${genNum} of ${maxGen}. ${remGen} generation credits remaining — keep editing below to create your next version.`
+            : `Published final snapshot ${genNum} of ${maxGen}. 0 generation credits remain, and your editor remains open below for Live Review and draft edits.`;
+      }
+      if (this.inlineGenNoticeEl && this.inlineGenTextEl && this.inlineOpenWebsiteLink) {
+        this.inlineGenTextEl.textContent = `✓ Version ${genNum} published & added to MY GENERATED WEBSITES below (${remGen} credits remaining).`;
+        this.inlineOpenWebsiteLink.href = resultJson.publicUrl;
+        this.inlineGenNoticeEl.hidden = false;
+      }
+      if (this.draftVersionBannerEl) {
+        this.draftVersionBannerEl.hidden = true;
       }
 
-      this.renderLicenseStatusUi();
-      this.workspaceEl.hidden = true;
+      // Keep Studio editor & MY GENERATED WEBSITES visible, await history refresh, and scroll cleanly to history below editor
+      this.workspaceEl.hidden = false;
       this.successScreenEl.hidden = false;
+      this.generatedSitesCard.hidden = false;
+      this.renderLicenseStatusUi();
+      await this.refreshGeneratedWebsitesHistory({
+        silentLoading: true,
+        preserveEntries: createdEntry ? [createdEntry] : [],
+      });
+      this.generatedSitesCard.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
     } catch {
       this.formErrorBanner.textContent = "Unable to connect to the generation server. Try again.";
       this.formErrorBanner.hidden = false;
     } finally {
       this.isGenerating = false;
       this.submitBtn.disabled = false;
-      this.renderLicenseStatusUi();
+      if (this.editToken) {
+        this.submitBtn.textContent = "SAVE CHANGES";
+      } else {
+        this.renderLicenseStatusUi();
+      }
     }
   }
 }
 
-window.addEventListener("DOMContentLoaded", () => {
-  new StudioController();
-});
+export { StudioController };
+
+if (typeof window !== "undefined") {
+  window.addEventListener("DOMContentLoaded", () => {
+    if (!window.__olwStudioController) {
+      window.__olwStudioController = new StudioController();
+    }
+  });
+}

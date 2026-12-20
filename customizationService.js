@@ -88,6 +88,8 @@ export function buildPublicProjection(record, baseUrl = "") {
     ...(record.cardTheme || {}),
   };
   const proposal = normalizeProposalConfig(record.proposal || DEFAULT_PROPOSAL_CONFIG);
+  const recipientGender =
+    record.recipientGender || record.personalDetails?.recipientGender || "female";
 
   return {
     schemaVersion: record.schemaVersion || 4,
@@ -97,9 +99,11 @@ export function buildPublicProjection(record, baseUrl = "") {
     worldUrl: `${origin}${worldPath}`,
     personName: record.personName,
     partnerName: record.partnerName,
+    recipientGender,
     personalDetails: {
       personName: record.personName,
       partnerName: record.partnerName,
+      recipientGender,
     },
     cards: normalizedCards,
     letters: {
@@ -393,6 +397,7 @@ export class CustomizationService {
       editTokenHash,
       personName: textCheck.cleaned.personName,
       partnerName: textCheck.cleaned.partnerName,
+      recipientGender: textCheck.cleaned.recipientGender,
       personalDetails: textCheck.cleaned.personalDetails,
       cards: textCheck.cleaned.cards,
       cardTheme: textCheck.cleaned.cardTheme,
@@ -465,6 +470,8 @@ export class CustomizationService {
     const mergedTextInput = {
       personName: patch.personalDetails?.personName ?? patch.personName ?? rec.personName,
       partnerName: patch.personalDetails?.partnerName ?? patch.partnerName ?? rec.partnerName,
+      recipientGender:
+        patch.personalDetails?.recipientGender ?? patch.recipientGender ?? rec.recipientGender ?? "female",
       cards: patch.cards ?? rec.cards,
       letters: patch.letters,
       cardTheme: patch.cardTheme ? { ...existingTheme, ...patch.cardTheme } : existingTheme,
@@ -554,6 +561,7 @@ export class CustomizationService {
         publicSlug: nextSlug,
         personName: textCheck.cleaned.personName,
         partnerName: textCheck.cleaned.partnerName,
+        recipientGender: textCheck.cleaned.recipientGender,
         personalDetails: textCheck.cleaned.personalDetails,
         cards: textCheck.cleaned.cards,
         cardTheme: textCheck.cleaned.cardTheme,

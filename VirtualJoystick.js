@@ -54,6 +54,7 @@ export class VirtualJoystick {
 
   onPointerDown(e) {
     if (!this.enabled || this.activePointerId !== null) return;
+    e.preventDefault?.();
     e.stopPropagation();
     this.activePointerId = e.pointerId;
     this.zoneEl.setPointerCapture?.(e.pointerId);
@@ -75,16 +76,20 @@ export class VirtualJoystick {
     const rect = this.zoneEl.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
+    const effectiveRadius =
+      this.zoneEl.clientWidth > 0
+        ? Math.max(28, Math.min(44, this.zoneEl.clientWidth * 0.38))
+        : this.maxRadius;
     let dx = clientX - cx;
     let dy = clientY - cy;
     const dist = Math.hypot(dx, dy);
-    if (dist > this.maxRadius) {
-      dx = (dx / dist) * this.maxRadius;
-      dy = (dy / dist) * this.maxRadius;
+    if (dist > effectiveRadius) {
+      dx = (dx / dist) * effectiveRadius;
+      dy = (dy / dist) * effectiveRadius;
     }
 
-    this.joyVector.x = dx / this.maxRadius;
-    this.joyVector.y = -dy / this.maxRadius; // +1 is forward
+    this.joyVector.x = dx / effectiveRadius;
+    this.joyVector.y = -dy / effectiveRadius; // +1 is forward
 
     if (this.knobEl) {
       this.knobEl.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;

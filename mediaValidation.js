@@ -451,16 +451,36 @@ export function sanitizeGlobalCardTheme(raw = {}) {
   };
 }
 
+export const VALID_RECIPIENT_GENDERS = Object.freeze(["male", "female"]);
+
+/**
+ * Normalizes a gift recipient gender selection to "male" or "female".
+ * Returns `fallback` when empty/missing, or `null` for an unrecognized non-empty value.
+ */
+export function normalizeRecipientGender(raw, fallback = null) {
+  if (raw == null) return fallback;
+  const cleaned = String(raw).trim().toLowerCase();
+  if (!cleaned) return fallback;
+  if (cleaned === "male" || cleaned === "female") return cleaned;
+  return null;
+}
+
 export function validateCustomizationFields(input = {}) {
   const errors = [];
   const personName = normalizeText(input.personalDetails?.personName ?? input.personName, 40);
   const partnerName = normalizeText(input.personalDetails?.partnerName ?? input.partnerName, 40);
+  const rawRecipientGender = input.personalDetails?.recipientGender ?? input.recipientGender;
+  const hasExplicitGender = rawRecipientGender != null && String(rawRecipientGender).trim() !== "";
+  const recipientGender = hasExplicitGender ? normalizeRecipientGender(rawRecipientGender) : "female";
 
   if (!personName || personName.length < 1) {
     errors.push("Recipient's name is required.");
   }
   if (!partnerName || partnerName.length < 1) {
     errors.push("Partner's name is required.");
+  }
+  if (hasExplicitGender && !recipientGender) {
+    errors.push("Recipient gender must be Male or Female.");
   }
 
   const card1In = input.letters?.card01 ?? input.cards?.[0] ?? {};
@@ -485,6 +505,8 @@ export function validateCustomizationFields(input = {}) {
   errors.push(...themeCheck.errors);
   const proposal = normalizeProposalConfig(input.proposal);
 
+  const resolvedGender = recipientGender || "female";
+
   return {
     valid: errors.length === 0,
     errors,
@@ -492,9 +514,11 @@ export function validateCustomizationFields(input = {}) {
       schemaVersion: 4,
       personName,
       partnerName,
+      recipientGender: resolvedGender,
       personalDetails: {
         personName,
         partnerName,
+        recipientGender: resolvedGender,
       },
       cards: [
         {

@@ -12,7 +12,7 @@
     href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/studio.css?v=9" />
+  <link rel="stylesheet" href="/studio.css?v=11" />
 </head>
 
 <body class="studio-page">
@@ -78,25 +78,63 @@
         <span class="usage-pill" id="saas-credits-pill">3 of 3 Credits Remaining</span>
       </div>
       <div class="saas-credits-actions">
+        <a href="#generated-websites-card" id="top-view-history-link" class="btn-outline-gold">My Generated Websites ↓</a>
         <button type="button" id="open-live-review-top-btn" class="btn-outline-gold">Live Review Website ↗</button>
       </div>
     </section>
 
-    <!-- Independent Generated Websites Snapshot History -->
-    <section class="panel-card panel-card--history" id="generated-websites-card" hidden>
-      <div class="panel-head panel-head--compact">
-        <span class="step-num" aria-hidden="true">✦</span>
-        <div>
-          <h2>Your Generated Public Websites</h2>
-          <p>Each generated link is an independent snapshot. Editing your draft never alters existing links.</p>
+    <!-- SUCCESS SCREEN (Confirmation Banner — keeps Studio Editor visible below) -->
+    <section class="success-screen" id="success-screen" hidden>
+      <div class="success-card">
+        <div class="success-icon" aria-hidden="true">✓</div>
+        <p class="eyebrow-gold">PUBLISHED SNAPSHOT READY</p>
+        <h2 id="success-heading">Website Generated Successfully</h2>
+        <p class="success-lead" id="result-credits-text">
+          Your customized birthday website is permanently saved as an independent public snapshot.
+        </p>
+
+        <div class="link-result-box">
+          <div class="link-result-header">
+            <span>Public Customer Website Link (Read-Only)</span>
+            <small>Share this unguessable public link with your recipient — no license code required to view</small>
+          </div>
+          <div class="link-copy-row">
+            <input type="text" id="result-public-url" readonly aria-label="Customer Website Link" />
+            <button type="button" id="copy-public-btn" class="btn-outline-gold">Copy</button>
+          </div>
+        </div>
+
+        <div class="link-result-box link-result-box--secret" id="result-edit-box" hidden>
+          <div class="link-result-header">
+            <span>Secret Edit Link</span>
+            <small class="secret-warning">Treat like a password — keep private for future updates</small>
+          </div>
+          <div class="link-copy-row">
+            <input type="text" id="result-edit-url" readonly aria-label="Secret Edit Link" />
+            <button type="button" id="copy-edit-btn" class="btn-outline-gold">Copy</button>
+          </div>
+        </div>
+
+        <div class="success-actions">
+          <a href="#" id="open-website-btn" class="btn-gold" target="_blank" rel="noopener">
+            Open Public Website ↗
+          </a>
+          <button type="button" id="view-history-btn" class="btn-outline-gold">
+            View in MY GENERATED WEBSITES ↓
+          </button>
+          <button type="button" id="continue-editing-btn" class="btn-outline-gold">
+            Continue Editing in Studio
+          </button>
+          <button type="button" id="create-another-btn" class="btn-ghost-white">
+            Dismiss
+          </button>
         </div>
       </div>
-      <div id="generated-websites-list" class="license-websites-box"></div>
     </section>
 
     <!-- Main Customization Workspace (revealed ONLY after server-validated license session) -->
     <section class="studio-workspace" id="studio-workspace" hidden>
-      <form id="customization-form" class="studio-form" novalidate>
+      <form id="customization-form" class="studio-form" novalidate onsubmit="return false;">
         <div class="section-intro">
           <div class="section-intro__meta">
             <p class="eyebrow-gold">BESPOKE 3D MEMORY HALL &amp; LETTERS</p>
@@ -116,16 +154,59 @@
             <a href="#sec-portrait" class="step-chip">06 Portrait</a>
             <a href="#sec-music" class="step-chip">07 Music</a>
           </nav>
+
+          <div class="draft-version-banner" id="draft-version-banner" hidden aria-live="polite"></div>
         </div>
 
-        <!-- 01. PERSONAL DETAILS -->
+        <!-- 01. PERSONAL DETAILS & CHARACTER CONTROL -->
         <section class="panel-card" id="sec-personal" aria-labelledby="sec-names-title">
           <div class="panel-head">
             <span class="step-num">01</span>
             <div>
-              <h2 id="sec-names-title">Personal Details</h2>
-              <p>Appears on the animated butterfly greeting, birthday cards, and finale celebration.</p>
+              <h2 id="sec-names-title">Personal Details &amp; Character Control</h2>
+              <p>Choose who explores the 3D hall and set names for the butterfly greeting, cards, and celebration.</p>
             </div>
+          </div>
+
+          <div class="recipient-gender-field recipient-gender-field--top" id="recipient-gender-field">
+            <span class="field-label-heading">
+              Character Control — Who is receiving this gift? <em class="req">*</em>
+            </span>
+            <div
+              class="recipient-gender-grid"
+              role="radiogroup"
+              aria-label="Who is receiving this gift?"
+              aria-required="true"
+            >
+              <label class="recipient-gender-card" data-gender-card="male">
+                <input
+                  type="radio"
+                  id="recipient-gender-male"
+                  name="recipientGender"
+                  value="male"
+                  required
+                />
+                <span class="recipient-gender-content">
+                  <span class="recipient-gender-title">Male</span>
+                  <span class="recipient-gender-desc">Boy explores the 3D hall while Girl follows</span>
+                </span>
+              </label>
+
+              <label class="recipient-gender-card" data-gender-card="female">
+                <input
+                  type="radio"
+                  id="recipient-gender-female"
+                  name="recipientGender"
+                  value="female"
+                  required
+                />
+                <span class="recipient-gender-content">
+                  <span class="recipient-gender-title">Female</span>
+                  <span class="recipient-gender-desc">Girl explores the 3D hall while Boy follows</span>
+                </span>
+              </label>
+            </div>
+            <p class="recipient-gender-error" id="recipient-gender-error" hidden></p>
           </div>
 
           <div class="field-grid-2">
@@ -463,6 +544,13 @@ Never change the wonderful person you are.</textarea>
           <p class="submit-note" id="submit-credits-note">
             Live Review uses temporary browser memory only. Clicking Generate permanently uploads media and creates a public link (uses 1 credit).
           </p>
+          <div class="inline-generation-notice" id="inline-generation-notice" hidden aria-live="polite">
+            <span id="inline-generation-text"></span>
+            <div class="inline-generation-notice__actions">
+              <a href="#" id="inline-open-website-link" class="btn-outline-gold" target="_blank" rel="noopener">OPEN WEBSITE ↗</a>
+              <a href="#generated-websites-card" id="inline-jump-history-link" class="btn-ghost-white">See Below ↓</a>
+            </div>
+          </div>
         </div>
       </form>
 
@@ -580,50 +668,27 @@ Never change the wonderful person you are.</textarea>
       </div>
     </section>
 
-    <!-- SUCCESS SCREEN -->
-    <section class="success-screen" id="success-screen" hidden>
-      <div class="success-card">
-        <div class="success-icon" aria-hidden="true">✓</div>
-        <p class="eyebrow-gold">PUBLISHED SNAPSHOT READY</p>
-        <h2 id="success-heading">Website Generated Successfully</h2>
-        <p class="success-lead" id="result-credits-text">
-          Your customized birthday website is permanently saved as an independent public snapshot.
-        </p>
-
-        <div class="link-result-box">
-          <div class="link-result-header">
-            <span>Public Customer Website Link (Read-Only)</span>
-            <small>Share this unguessable public link with your recipient — no license code required to view</small>
-          </div>
-          <div class="link-copy-row">
-            <input type="text" id="result-public-url" readonly aria-label="Customer Website Link" />
-            <button type="button" id="copy-public-btn" class="btn-outline-gold">Copy</button>
+    <!-- MY GENERATED WEBSITES (Permanent Website Version History below Studio Editor) -->
+    <section class="panel-card panel-card--history" id="generated-websites-card" aria-labelledby="generated-websites-title" hidden>
+      <div class="panel-head panel-head--history">
+        <div class="history-head-main">
+          <span class="step-num" aria-hidden="true">✦</span>
+          <div>
+            <h2 id="generated-websites-title">MY GENERATED WEBSITES</h2>
+            <p>All previously published website snapshots for this license in newest-first order. Opening or loading a version never uses credits.</p>
           </div>
         </div>
-
-        <div class="link-result-box link-result-box--secret" id="result-edit-box" hidden>
-          <div class="link-result-header">
-            <span>Secret Edit Link</span>
-            <small class="secret-warning">Treat like a password — keep private for future updates</small>
-          </div>
-          <div class="link-copy-row">
-            <input type="text" id="result-edit-url" readonly aria-label="Secret Edit Link" />
-            <button type="button" id="copy-edit-btn" class="btn-outline-gold">Copy</button>
-          </div>
-        </div>
-
-        <div class="success-actions">
-          <a href="#" id="open-website-btn" class="btn-gold" target="_blank" rel="noopener">
-            Open Public Website ↗
-          </a>
-          <button type="button" id="continue-editing-btn" class="btn-outline-gold">
-            Edit Draft &amp; Generate Next Version
-          </button>
-          <button type="button" id="create-another-btn" class="btn-ghost-white">
-            Back to Studio
-          </button>
-        </div>
+        <button type="button" id="refresh-websites-btn" class="btn-outline-gold history-refresh-btn">Refresh History</button>
       </div>
+      <div id="generated-websites-loading" class="history-state history-state--loading" hidden>
+        Loading your generated websites…
+      </div>
+      <div id="generated-websites-error" class="form-error-banner history-state-error" hidden></div>
+      <div id="generated-websites-empty" class="history-empty-state" hidden>
+        <strong>No generated websites yet</strong>
+        <p>Customize your details in the Studio editor above and click <strong>GENERATE WEBSITE</strong> to publish Version 1.</p>
+      </div>
+      <div id="generated-websites-list" class="website-history-grid"></div>
     </section>
   </main>
 
@@ -631,7 +696,7 @@ Never change the wonderful person you are.</textarea>
     <span>Multi-Customer Birthday Website SaaS · Server-Validated License Sessions &amp; Isolated Storage</span>
   </footer>
 
-  <script type="module" src="/studio.js?v=10"></script>
+  <script type="module" src="/studio.js?v=13"></script>
 </body>
 
 </html>

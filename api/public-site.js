@@ -8,11 +8,12 @@ export default async function handler(req, res) {
   try {
     const url = new URL(req.url || "/", "http://localhost");
     const pathParts = decodeURIComponent(url.pathname).split("/").filter(Boolean);
-    const slug =
+    const rawSlug =
       url.searchParams.get("slug") ||
       req.query?.slug ||
       (pathParts[pathParts.length - 1] !== "public-site" ? pathParts[pathParts.length - 1] : "") ||
       "";
+    const slug = decodeURIComponent(String(rawSlug || "").trim()).replace(/\/+$/, "");
 
     const saasService = getSaasService();
     const saasData = await saasService.getPublishedSite(slug);
