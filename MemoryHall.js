@@ -126,7 +126,9 @@ export class MemoryHall {
   constructor(scene, quality = QUALITY_PRESETS.high, options = {}) {
     this.scene = scene;
     this.quality = quality;
-    this.portraitUrl = options.portraitUrl || "./portrait-artwork.jpg";
+    const rawPortrait = options?.portraitUrl ? String(options.portraitUrl).trim() : "";
+    this.portraitUrl = rawPortrait || null;
+    this.portraitArtwork = null;
     this.group = new THREE.Group();
     this.colliders = [];
     this.fairyLights = [];
@@ -1070,7 +1072,10 @@ export class MemoryHall {
     this.group.add(this.sanctuaryBarrier);
     this.colliders.push(this.barrierCollider);
 
-    this.buildPortraitArtworkStand(sanctuaryZ);
+    // Standing portrait easel is only built when a customer explicitly uploads their own portrait artwork
+    if (this.portraitUrl) {
+      this.buildPortraitArtworkStand(sanctuaryZ);
+    }
   }
 
   buildPortraitArtworkStand(sanctuaryZ) {

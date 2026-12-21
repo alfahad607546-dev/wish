@@ -378,22 +378,32 @@ export function applyCustomerToEntryDocument(doc, publicData) {
 
 export function buildCustomizedZones(publicData) {
   const customPhotos = Array.isArray(publicData?.photos) ? publicData.photos : [];
+  const slotMap = new Map();
+  customPhotos.forEach((item, idx) => {
+    if (!item || typeof item !== "object") return;
+    const explicitIdx = Number(item.slotIndex);
+    const key = Number.isInteger(explicitIdx) && explicitIdx >= 0 ? explicitIdx : idx;
+    slotMap.set(key, item);
+  });
+
   let flatIdx = 0;
   return MEMORY_ZONES.map((zone) => ({
     ...zone,
     photos: zone.photos.map((photo) => {
-      const slot = customPhotos[flatIdx];
+      const currentIdx = flatIdx;
       flatIdx += 1;
-      if (!slot) return { ...photo };
+      const slot = slotMap.get(currentIdx) || null;
+      const uploadedUrl = slot?.url ? String(slot.url).trim() : null;
       const isVideo =
-        slot.mediaType === "video" ||
-        String(slot.mimeType || "").toLowerCase().startsWith("video/");
+        Boolean(uploadedUrl) &&
+        (slot?.mediaType === "video" ||
+          String(slot?.mimeType || "").toLowerCase().startsWith("video/"));
       return {
         ...photo,
-        title: slot.title || photo.title,
-        mediaType: isVideo ? "video" : slot.url ? "image" : photo.mediaType,
-        src: slot.url || null,
-        futurePath: slot.url || photo.futurePath,
+        title: slot?.title || photo.title,
+        mediaType: isVideo ? "video" : "image",
+        src: uploadedUrl,
+        futurePath: uploadedUrl,
       };
     }),
   }));

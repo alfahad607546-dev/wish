@@ -26,6 +26,7 @@ import {
 } from "./mobileLandscape.js";
 import {
   applyCustomerToWorldDocument,
+  buildCustomizedZones,
   cleanupReviewObjectUrls,
   extractPublicSiteSlug,
   fetchPublicCustomerSite,
@@ -54,7 +55,7 @@ export function computeNextStageArrowAngleDeg(playerPos, destPos, cameraYaw = 0)
 class MemoryWorldExperience {
   constructor(customization = null) {
     const overrides = customization ? applyCustomerToWorldDocument(document, customization) : {};
-    this.customZones = overrides.customZones || null;
+    this.customZones = overrides.customZones || buildCustomizedZones(null);
     this.customPortraitUrl = overrides.portraitUrl || null;
     this.recipientGender = overrides.recipientGender === "male" ? "male" : "female";
     this.audio = getSharedAmbientAudio(overrides.customTrackUrl || AUDIO_CONFIG.customTrackUrl);

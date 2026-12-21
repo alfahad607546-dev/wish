@@ -416,7 +416,7 @@ test("Recipient gender role assignment: male controls Boy with Girl following sm
   }
   assert.equal(maleCtrl.boy.played.at(-1), "idle");
 
-  // Proposal still completes cleanly when male player reaches Sanctuary
+  // Proposal still completes cleanly when male player reaches Sanctuary (Girl approaches, kneels & holds giftBox)
   let maleProposalFired = false;
   maleCtrl.boyPos.set(0, 0, -36.5);
   maleCtrl.girlPos.set(0.6, 0, -35.1);
@@ -429,6 +429,12 @@ test("Recipient gender role assignment: male controls Boy with Girl following sm
   assert.equal(maleCtrl.surprisePhase, "completed");
   assert.equal(maleProposalFired, true);
   assert.equal(maleCtrl.giftBox.visible, true);
+  assert.ok(maleCtrl.girl.played.includes("kneel"), "Girl companion should initiate kneel proposal in male mode");
+  assert.equal(maleCtrl.boy.played.includes("kneel"), false, "Boy player should not kneel in male mode");
+  assert.ok(
+    Math.hypot(maleCtrl.giftBox.position.x - maleCtrl.girlPos.x, maleCtrl.giftBox.position.z - maleCtrl.girlPos.z) < 0.65,
+    "Gift box should anchor to proposing Girl in male mode"
+  );
 
   // 2. Female / omitted recipient fallback -> Girl is player, Boy is companion
   const fallbackCtrl = new CharacterController(scene, mockHall);

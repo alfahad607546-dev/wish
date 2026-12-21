@@ -161,3 +161,72 @@ test("FireflySystem animates unsynchronized particles clear of couple face volum
     }
   }
 });
+
+test("Male recipient mode makes Girl approach Boy, kneel with gift box, and share boy.glb Kneel bones cleanly", async () => {
+  const scene = new THREE.Scene();
+  const ctrl = new CharacterController(scene, { resolveMovement: (x, z) => ({ x, z }) }, { recipientGender: "male" });
+  const played = [];
+  ctrl.girl = {
+    root: new THREE.Group(),
+    animator: { mixer: new THREE.AnimationMixer(new THREE.Group()), play: (n) => played.push(`girl:${n}`) },
+  };
+  ctrl.boy = {
+    root: new THREE.Group(),
+    animator: { mixer: new THREE.AnimationMixer(new THREE.Group()), play: (n) => played.push(`boy:${n}`) },
+  };
+  ctrl.giftBox = new THREE.Group();
+
+  // Boy is player-controlled; Girl companion stands behind before proposal begins
+  ctrl.boyPos.set(0.2, 0, -35.8);
+  ctrl.girlPos.set(-0.6, 0, -34.2);
+
+  let lightingTriggered = 0;
+  let proposalReady = 0;
+  ctrl.startProposalSequence(
+    () => {
+      proposalReady += 1;
+    },
+    () => {
+      lightingTriggered += 1;
+    }
+  );
+
+  // During approach, Girl walks while Boy holds idle facing Girl
+  ctrl.update(0.04, { x: 0, y: 0 }, 0);
+  assert.equal(ctrl.surprisePhase, "approaching");
+  assert.ok(played.includes("girl:walk"));
+  assert.ok(!played.includes("boy:walk"));
+
+  for (let i = 0; i < 60 && lightingTriggered === 0; i += 1) {
+    ctrl.update(0.04, { x: 0, y: 0 }, 0);
+  }
+  assert.equal(lightingTriggered, 1);
+  assert.equal(ctrl.surprisePhase, "lighting_transition");
+
+  for (let i = 0; i < 75; i += 1) {
+    ctrl.update(0.04, { x: 0, y: 0 }, 0);
+  }
+  assert.equal(ctrl.surprisePhase, "completed");
+  assert.equal(proposalReady, 1);
+  assert.ok(played.includes("girl:kneel"), "Female initiator must play kneel/proposal gesture when recipient is male");
+  assert.equal(played.includes("boy:kneel"), false, "Male player must NOT kneel when recipient is male");
+
+  // Gift box is positioned in front of Girl (initiator), and faces Boy
+  const distGiftToGirl = Math.hypot(ctrl.giftBox.position.x - ctrl.girlPos.x, ctrl.giftBox.position.z - ctrl.girlPos.z);
+  const distGiftToBoy = Math.hypot(ctrl.giftBox.position.x - ctrl.boyPos.x, ctrl.giftBox.position.z - ctrl.boyPos.z);
+  assert.ok(distGiftToGirl < 0.65 && distGiftToBoy > 0.75, "Gift box must be held in front of proposing Girl");
+
+  // Verify boy.glb Kneel clip channels target shared skeleton bone names present in girl.glb
+  const boyBuf = await fs.readFile(path.join(ROOT_DIR, "boy.glb"));
+  const girlBuf = await fs.readFile(path.join(ROOT_DIR, "girl.glb"));
+  const parse = (buf) => JSON.parse(buf.subarray(20, 20 + buf.readUInt32LE(12)).toString("utf8"));
+  const boyJson = parse(boyBuf);
+  const girlJson = parse(girlBuf);
+  const kneel = boyJson.animations.find((a) => a.name.toLowerCase() === "kneel");
+  assert.ok(kneel, "boy.glb must contain Kneel animation");
+  const girlBones = new Set(girlJson.nodes.map((n) => n.name).filter(Boolean));
+  for (const ch of kneel.channels) {
+    const targetName = boyJson.nodes[ch.target.node]?.name;
+    assert.ok(girlBones.has(targetName), `girl.glb must share bone '${targetName}' for Kneel animation retargeting`);
+  }
+});

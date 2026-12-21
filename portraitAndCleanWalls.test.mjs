@@ -57,7 +57,10 @@ test("Uploaded personal portrait artwork is stored verbatim and served cleanly",
   assert.equal(res.headers["Content-Type"], "image/jpeg");
 });
 
-test("MemoryHall builds luxury golden-ivory framed portrait stand near proposal dais with natural aspect ratio", () => {
+test("MemoryHall removes hardcoded standing portrait photo/stand by default and builds easel only when custom portraitUrl is supplied", async () => {
+  const hallSrc = await fs.readFile(path.join(ROOT_DIR, "MemoryHall.js"), "utf8");
+  assert.doesNotMatch(hallSrc, /portrait-artwork\.jpg/, "MemoryHall must never reference hardcoded ./portrait-artwork.jpg");
+
   const origDoc = globalThis.document;
   globalThis.document = {
     createElement: () => ({
@@ -78,10 +81,17 @@ test("MemoryHall builds luxury golden-ivory framed portrait stand near proposal 
   };
 
   try {
-    const scene = new THREE.Scene();
-    const hall = new MemoryHall(scene, QUALITY_PRESETS.low);
-    assert.ok(hall.portraitArtwork, "Hall should include portraitArtwork easel near stage");
-    const { easelGroup, artMesh, ivoryMatte, spotlight, naturalAspect } = hall.portraitArtwork;
+    const cleanScene = new THREE.Scene();
+    const defaultHall = new MemoryHall(cleanScene, QUALITY_PRESETS.low);
+    assert.equal(defaultHall.portraitUrl, null);
+    assert.equal(defaultHall.portraitArtwork, null, "No standing portrait frame or old photo should render by default");
+
+    const customScene = new THREE.Scene();
+    const customHall = new MemoryHall(customScene, QUALITY_PRESETS.low, {
+      portraitUrl: "/api/media/customer-a/portrait-artwork",
+    });
+    assert.ok(customHall.portraitArtwork, "Hall should render portraitArtwork easel when customer portraitUrl is explicitly supplied");
+    const { easelGroup, artMesh, ivoryMatte, spotlight, naturalAspect } = customHall.portraitArtwork;
     assert.ok(easelGroup.position.z < -33, "Easel should stand near the final stage dais");
     assert.ok(ivoryMatte, "Portrait frame should include an ivory inner border matte");
     assert.ok(spotlight && spotlight.isSpotLight, "Portrait should include warm gallery spotlight");
@@ -91,6 +101,20 @@ test("MemoryHall builds luxury golden-ivory framed portrait stand near proposal 
       Math.abs(ratio - naturalAspect) < 0.005,
       `Art geometry should match portrait aspect (${naturalAspect}), got ${ratio}`
     );
+
+    // Sparse or empty customer snapshots never leak old hardcoded stock wall photos
+    const { buildCustomizedZones } = await import("./publicSiteLoader.js");
+    const sparseZones = buildCustomizedZones({
+      photos: [{ slotIndex: 0, url: "/api/media/customer-a/photo-01" }],
+    }).flatMap((z) => z.photos);
+    assert.equal(sparseZones[0].src, "/api/media/customer-a/photo-01");
+    for (let i = 1; i < sparseZones.length; i += 1) {
+      assert.equal(sparseZones[i].src, null, `Slot ${i} must be blank instead of hardcoded stock photo`);
+      assert.equal(sparseZones[i].futurePath, null);
+    }
+
+    const emptyZones = buildCustomizedZones(null).flatMap((z) => z.photos);
+    assert.ok(emptyZones.every((f) => f.src === null && f.futurePath === null));
   } finally {
     globalThis.document = origDoc;
   }

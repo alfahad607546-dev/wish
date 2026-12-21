@@ -17,19 +17,20 @@ function setupAnimator(modelRoot, animations) {
 
   let currentName = null;
   function play(name, { loop = true, fade = 0.25 } = {}) {
-    const key = name.toLowerCase();
-    const next = actions[key];
-    if (!next || currentName === key) return;
+    const requestedKey = name.toLowerCase();
+    const resolvedKey = actions[requestedKey] ? requestedKey : requestedKey === "kneel" && actions.idle ? "idle" : null;
+    const next = resolvedKey ? actions[resolvedKey] : null;
+    if (!next || currentName === resolvedKey) return;
 
     next.reset();
-    next.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, loop ? Infinity : 1);
-    next.clampWhenFinished = !loop;
+    next.setLoop(loop && resolvedKey === requestedKey ? THREE.LoopRepeat : THREE.LoopOnce, loop && resolvedKey === requestedKey ? Infinity : 1);
+    next.clampWhenFinished = !(loop && resolvedKey === requestedKey);
     next.play();
 
     if (currentName && actions[currentName]) {
       actions[currentName].crossFadeTo(next, fade, true);
     }
-    currentName = key;
+    currentName = resolvedKey;
   }
 
   if (actions.idle) {
@@ -227,9 +228,20 @@ export class CharacterController {
       if (obj.isMesh) obj.castShadow = true;
     });
 
+    const sharedKneelClip = (boyGltf.animations || []).find(
+      (clip) => String(clip?.name || "").toLowerCase() === "kneel"
+    );
+    const girlAnimations = [...(girlGltf.animations || [])];
+    if (
+      sharedKneelClip &&
+      !girlAnimations.some((clip) => String(clip?.name || "").toLowerCase() === "kneel")
+    ) {
+      girlAnimations.push(sharedKneelClip.clone());
+    }
+
     this.girl = {
       root: girlGltf.scene,
-      animator: setupAnimator(girlGltf.scene, girlGltf.animations),
+      animator: setupAnimator(girlGltf.scene, girlAnimations),
     };
     this.boy = {
       root: boyGltf.scene,
@@ -285,7 +297,7 @@ export class CharacterController {
   }
 
   getGiftWorldPosition() {
-    if (!this.giftBox) return this.boyPos.clone();
+    if (!this.giftBox) return this.getCompanionPosition().clone();
     return this.giftBox.position.clone();
   }
 
@@ -503,53 +515,84 @@ export class CharacterController {
   }
 
   updateSurpriseApproach(dt) {
-    this.girl.animator.play("idle", { loop: true, fade: 0.2 });
+    const roles = this._getRoles();
+    const { player, companion, playerPos, companionPos } = roles;
+    player.animator.play("idle", { loop: true, fade: 0.2 });
 
-    const girlToBoyYaw = Math.atan2(this.boyPos.x - this.girlPos.x, this.boyPos.z - this.girlPos.z);
-    this.girlYaw += shortestAngleDiff(this.girlYaw, girlToBoyYaw) * Math.min(1, 6 * dt);
+    const playerToCompYaw = Math.atan2(
+      companionPos.x - playerPos.x,
+      companionPos.z - playerPos.z
+    );
+    roles.setPlayerYaw(
+      roles.getPlayerYaw() +
+        shortestAngleDiff(roles.getPlayerYaw(), playerToCompYaw) * Math.min(1, 6 * dt)
+    );
 
-    const standX = this.girlPos.x;
-    let standZ = Math.max(-39.2, this.girlPos.z - 1.45);
-    if (Math.abs(standZ - this.girlPos.z) < 0.85) {
-      standZ = this.girlPos.z + 1.45;
+    const standX = playerPos.x;
+    let standZ = Math.max(-39.2, playerPos.z - 1.45);
+    if (Math.abs(standZ - playerPos.z) < 0.85) {
+      standZ = playerPos.z + 1.45;
     }
-    const dx = standX - this.boyPos.x;
-    const dz = standZ - this.boyPos.z;
+    const dx = standX - companionPos.x;
+    const dz = standZ - companionPos.z;
     const dist = Math.hypot(dx, dz);
 
     if (dist > 0.14) {
       const speed = Math.min(3.5, Math.max(1.65, dist * 2.5));
-      this.boyPos.x += (dx / dist) * speed * dt;
-      this.boyPos.z += (dz / dist) * speed * dt;
+      companionPos.x += (dx / dist) * speed * dt;
+      companionPos.z += (dz / dist) * speed * dt;
       const moveYaw = Math.atan2(dx, dz);
-      this.boyYaw += shortestAngleDiff(this.boyYaw, moveYaw) * Math.min(1, 9 * dt);
-      this.boy.animator.play("walk", { loop: true, fade: 0.18 });
+      roles.setCompanionYaw(
+        roles.getCompanionYaw() +
+          shortestAngleDiff(roles.getCompanionYaw(), moveYaw) * Math.min(1, 9 * dt)
+      );
+      companion.animator.play("walk", { loop: true, fade: 0.18 });
     } else {
       // Stop face-to-face and hold eye contact, automatically triggering the lighting sequence
       this.surprisePhase = "lighting_transition";
       this.cueElapsed = 0;
-      this.boy.animator.play("idle", { loop: true, fade: 0.22 });
-      const boyToGirlYaw = Math.atan2(this.girlPos.x - this.boyPos.x, this.girlPos.z - this.boyPos.z);
-      this.boyYaw += shortestAngleDiff(this.boyYaw, boyToGirlYaw) * 0.5;
+      companion.animator.play("idle", { loop: true, fade: 0.22 });
+      const compToPlayerYaw = Math.atan2(
+        playerPos.x - companionPos.x,
+        playerPos.z - companionPos.z
+      );
+      roles.setCompanionYaw(
+        roles.getCompanionYaw() +
+          shortestAngleDiff(roles.getCompanionYaw(), compToPlayerYaw) * 0.5
+      );
       this.onFaceToFaceLighting?.();
     }
   }
 
   updateLightingTransition(dt) {
     this.cueElapsed += dt;
-    this.girl.animator.play("idle", { loop: true, fade: 0.2 });
-    this.boy.animator.play("idle", { loop: true, fade: 0.2 });
+    const roles = this._getRoles();
+    const { player, companion, playerPos, companionPos } = roles;
+    player.animator.play("idle", { loop: true, fade: 0.2 });
+    companion.animator.play("idle", { loop: true, fade: 0.2 });
 
-    const boyToGirlYaw = Math.atan2(this.girlPos.x - this.boyPos.x, this.girlPos.z - this.boyPos.z);
-    this.boyYaw += shortestAngleDiff(this.boyYaw, boyToGirlYaw) * Math.min(1, 10 * dt);
+    const compToPlayerYaw = Math.atan2(
+      playerPos.x - companionPos.x,
+      playerPos.z - companionPos.z
+    );
+    roles.setCompanionYaw(
+      roles.getCompanionYaw() +
+        shortestAngleDiff(roles.getCompanionYaw(), compToPlayerYaw) * Math.min(1, 10 * dt)
+    );
 
-    const girlToBoyYaw = Math.atan2(this.boyPos.x - this.girlPos.x, this.boyPos.z - this.girlPos.z);
-    this.girlYaw += shortestAngleDiff(this.girlYaw, girlToBoyYaw) * Math.min(1, 10 * dt);
+    const playerToCompYaw = Math.atan2(
+      companionPos.x - playerPos.x,
+      companionPos.z - playerPos.z
+    );
+    roles.setPlayerYaw(
+      roles.getPlayerYaw() +
+        shortestAngleDiff(roles.getPlayerYaw(), playerToCompYaw) * Math.min(1, 10 * dt)
+    );
 
     if (this.cueElapsed >= 0.85) {
       this.surprisePhase = "kneeling";
       this.kneelElapsed = 0;
-      this.boy.animator.play("kneel", { loop: false, fade: 0.35 });
+      companion.animator.play("kneel", { loop: false, fade: 0.35 });
       if (this.giftBox) {
         this.giftBox.visible = true;
       }
@@ -561,24 +604,39 @@ export class CharacterController {
 
   updateSurpriseKneel(dt) {
     this.kneelElapsed += dt;
+    const roles = this._getRoles();
+    const { playerPos, companionPos } = roles;
 
-    const boyToGirlYaw = Math.atan2(this.girlPos.x - this.boyPos.x, this.girlPos.z - this.boyPos.z);
-    this.boyYaw += shortestAngleDiff(this.boyYaw, boyToGirlYaw) * Math.min(1, 8 * dt);
+    const compToPlayerYaw = Math.atan2(
+      playerPos.x - companionPos.x,
+      playerPos.z - companionPos.z
+    );
+    roles.setCompanionYaw(
+      roles.getCompanionYaw() +
+        shortestAngleDiff(roles.getCompanionYaw(), compToPlayerYaw) * Math.min(1, 8 * dt)
+    );
 
-    const girlToBoyYaw = Math.atan2(this.boyPos.x - this.girlPos.x, this.boyPos.z - this.girlPos.z);
-    this.girlYaw += shortestAngleDiff(this.girlYaw, girlToBoyYaw) * Math.min(1, 8 * dt);
+    const playerToCompYaw = Math.atan2(
+      companionPos.x - playerPos.x,
+      companionPos.z - playerPos.z
+    );
+    roles.setPlayerYaw(
+      roles.getPlayerYaw() +
+        shortestAngleDiff(roles.getPlayerYaw(), playerToCompYaw) * Math.min(1, 8 * dt)
+    );
 
     if (this.giftBox) {
+      const compYaw = roles.getCompanionYaw();
       const grow = Math.min(1, this.kneelElapsed / 0.6);
       this.giftBox.scale.setScalar(0.01 + 0.99 * grow);
-      const forwardX = Math.sin(this.boyYaw);
-      const forwardZ = Math.cos(this.boyYaw);
+      const forwardX = Math.sin(compYaw);
+      const forwardZ = Math.cos(compYaw);
       this.giftBox.position.set(
-        this.boyPos.x + forwardX * 0.44,
+        companionPos.x + forwardX * 0.44,
         0.58 + Math.sin(this.kneelElapsed * 2.2) * 0.016,
-        this.boyPos.z + forwardZ * 0.44
+        companionPos.z + forwardZ * 0.44
       );
-      this.giftBox.rotation.y = this.boyYaw;
+      this.giftBox.rotation.y = compYaw;
 
       // Slowly open the hinged lid after kneel settles (0.35s -> 1.45s)
       const openProgress = Math.max(0, Math.min(1, (this.kneelElapsed - 0.35) / 1.1));
