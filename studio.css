@@ -3185,6 +3185,13 @@ body.studio-page .mobile-preview-bar {
     grid-template-columns: 1fr;
   }
 
+  body.studio-page #create-website-btn,
+  body.studio-page #form-error-banner,
+  #create-license-btn {
+    scroll-margin-bottom: 108px;
+    touch-action: manipulation;
+  }
+
   body.studio-page .submit-secondary-btn,
   body.studio-page .submit-bar .btn-gold--lg,
   body.studio-page .btn-row .file-trigger,

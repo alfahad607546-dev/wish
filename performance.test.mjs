@@ -118,3 +118,43 @@ test("optimized GLB character models have reduced file size while keeping cute c
   assert.ok(boyStat.size < 180000, `expected optimized boy.glb < 180KB, got ${boyStat.size}`);
   assert.ok(girlStat.size < 210000, `expected optimized girl.glb < 210KB, got ${girlStat.size}`);
 });
+
+test("Mobile quality optimization keeps crisp textures, single-pass rendering on medium/low, and adaptive FPS fallback", () => {
+  const fourCore4GbMobile = detectQualityProfile({
+    userAgent: "Mozilla/5.0 (Linux; Android 13; Moto G) Mobile",
+    hardwareConcurrency: 4,
+    deviceMemory: 4,
+    viewportWidth: 390,
+  });
+  assert.equal(fourCore4GbMobile.tier, "medium");
+  assert.equal(fourCore4GbMobile.useToneMapping, true);
+  assert.equal(fourCore4GbMobile.maxPixelRatio, 1.5);
+  assert.equal(fourCore4GbMobile.marbleTexSize, 512);
+  assert.equal(fourCore4GbMobile.maxAnisotropy, 8);
+  assert.equal(QUALITY_PRESETS.low.useToneMapping, true);
+  assert.equal(QUALITY_PRESETS.low.maxZoneLights, 2);
+  assert.equal(QUALITY_PRESETS.low.maxAnisotropy, 4);
+
+  withMockCanvas(() => {
+    const medHall = new MemoryHall(new THREE.Scene(), QUALITY_PRESETS.medium);
+    assert.equal(Boolean(medHall.floorReflector), false, "Medium mobile tier must avoid expensive double-render planar Reflector");
+
+    const highHall = new MemoryHall(new THREE.Scene(), QUALITY_PRESETS.high);
+    assert.ok(highHall.floorReflector, "High desktop tier preserves luxury planar Reflector");
+    highHall.disablePlanarReflection();
+    assert.equal(highHall.floorReflector.visible, false, "Adaptive step-down can disable planar Reflector");
+
+    const frames = new GalleryFrames(new THREE.Scene(), QUALITY_PRESETS.medium);
+    frames.frames[0].src = "./memory-01.jpg";
+    frames.frames[0].loaded = false;
+    const tex = new THREE.Texture();
+    tex.image = { width: 800, height: 1000 };
+    frames.loader = {
+      load(_src, onLoad) {
+        onLoad(tex);
+      },
+    };
+    frames.ensureLazyLoaded(new THREE.Vector3(0, 0, 7));
+    assert.equal(tex.anisotropy, QUALITY_PRESETS.medium.maxAnisotropy);
+  });
+});

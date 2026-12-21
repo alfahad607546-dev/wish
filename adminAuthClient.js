@@ -88,7 +88,14 @@ export async function getAdminAuthHeaders() {
   try {
     const { client } = await getSupabaseAdminClient();
     if (!client) return {};
-    const session = await waitForSupabaseSession(client, { timeoutMs: 500 });
+    let session = await waitForSupabaseSession(client, { timeoutMs: 500 });
+    const expMs = session?.expires_at ? Number(session.expires_at) * 1000 : 0;
+    if (session && expMs && expMs - Date.now() < 30_000 && typeof client.auth?.refreshSession === "function") {
+      const refreshed = await client.auth.refreshSession().catch(() => null);
+      if (refreshed?.data?.session?.access_token) {
+        session = refreshed.data.session;
+      }
+    }
     const token = session?.access_token;
     return token ? { Authorization: `Bearer ${token}` } : {};
   } catch {

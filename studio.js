@@ -36,6 +36,64 @@ function readFileAsDataUrl(file) {
   });
 }
 
+async function readImageAsUploadDataUrl(file) {
+  const rawType = String(file?.type || "").toLowerCase();
+  const rawSize = Number(file?.size || 0);
+  if (
+    rawSize <= 1_400_000 ||
+    !rawType.startsWith("image/") ||
+    typeof Image === "undefined" ||
+    typeof document === "undefined" ||
+    typeof URL?.createObjectURL !== "function"
+  ) {
+    const dataUrl = await readFileAsDataUrl(file);
+    return { dataUrl, mimeType: file?.type || "image/jpeg", fileName: file?.name || "photo.jpg" };
+  }
+
+  let objectUrl = null;
+  try {
+    objectUrl = URL.createObjectURL(file);
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Image decode failed"));
+      el.src = objectUrl;
+    });
+
+    const srcW = Math.max(1, img.naturalWidth || img.width || 1);
+    const srcH = Math.max(1, img.naturalHeight || img.height || 1);
+    const maxEdge = 1920;
+    const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = dstW;
+    canvas.height = dstH;
+    const ctx = canvas.getContext?.("2d");
+    if (!ctx) {
+      const dataUrl = await readFileAsDataUrl(file);
+      return { dataUrl, mimeType: file?.type || "image/jpeg", fileName: file?.name || "photo.jpg" };
+    }
+    ctx.drawImage(img, 0, 0, dstW, dstH);
+
+    // Keep JPEG/WebP crisp under Vercel's 4.5 MB JSON body limit even for high-res phone camera shots
+    const targetMime = rawType === "image/png" ? "image/jpeg" : rawType;
+    let outUrl = canvas.toDataURL(targetMime, 0.86);
+    if (outUrl.length > 2_500_000) {
+      outUrl = canvas.toDataURL("image/jpeg", 0.76);
+    }
+    const baseName = String(file?.name || "photo").replace(/\.[^.]+$/, "");
+    const ext = targetMime === "image/webp" ? ".webp" : ".jpg";
+    return { dataUrl: outUrl, mimeType: targetMime, fileName: `${baseName}${ext}` };
+  } catch {
+    const dataUrl = await readFileAsDataUrl(file);
+    return { dataUrl, mimeType: file?.type || "image/jpeg", fileName: file?.name || "photo.jpg" };
+  } finally {
+    if (objectUrl) URL.revokeObjectURL?.(objectUrl);
+  }
+}
+
 function getThemePresetName(primaryColor) {
   const norm = normalizeHexColor(primaryColor);
   const found = CARD_THEME_PRESETS.find((p) => p.primaryColor === norm);
@@ -1508,7 +1566,9 @@ class StudioController {
       }
     };
     this.submitBtn?.addEventListener("pointerdown", armPhysicalTap);
+    this.submitBtn?.addEventListener("pointerup", armPhysicalTap);
     this.submitBtn?.addEventListener("touchstart", armPhysicalTap, { passive: true });
+    this.submitBtn?.addEventListener("touchend", armPhysicalTap, { passive: true });
     this.submitBtn?.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " " || e.key === "Spacebar" || e.code === "Space") {
         e.preventDefault();
@@ -1527,7 +1587,7 @@ class StudioController {
         e.preventDefault();
         return;
       }
-      if (Number(e.detail || 0) === 0 && now - this.lastPointerArmAt > 1500) {
+      if (Number(e.detail || 0) === 0 && now - this.lastPointerArmAt > 3500) {
         e.preventDefault();
         return;
       }
@@ -1645,12 +1705,16 @@ class StudioController {
     const encodedPhotos = [];
     for (const s of this.photoSlots) {
       if (s.action === "set" && s.file) {
+        const isImg = (s.mediaKind || "image") === "image";
+        const uploaded = isImg
+          ? await readImageAsUploadDataUrl(s.file)
+          : { dataUrl: await readFileAsDataUrl(s.file), mimeType: s.mimeType, fileName: s.fileName };
         encodedPhotos.push({
           slotIndex: s.slotIndex,
           action: "set",
-          fileName: s.fileName,
-          mimeType: s.mimeType,
-          data: await readFileAsDataUrl(s.file),
+          fileName: uploaded.fileName || s.fileName,
+          mimeType: uploaded.mimeType || s.mimeType,
+          data: uploaded.dataUrl,
         });
       } else if (s.action === "remove") {
         encodedPhotos.push({ slotIndex: s.slotIndex, action: "remove" });
@@ -1669,11 +1733,12 @@ class StudioController {
     }
     let portraitPayload = null;
     if (this.portraitState.action === "set" && this.portraitState.file) {
+      const uploadedPortrait = await readImageAsUploadDataUrl(this.portraitState.file);
       portraitPayload = {
         action: "set",
-        fileName: this.portraitState.fileName,
-        mimeType: this.portraitState.mimeType,
-        data: await readFileAsDataUrl(this.portraitState.file),
+        fileName: uploadedPortrait.fileName || this.portraitState.fileName,
+        mimeType: uploadedPortrait.mimeType || this.portraitState.mimeType,
+        data: uploadedPortrait.dataUrl,
       };
     } else if (this.portraitState.action === "remove") {
       portraitPayload = { action: "remove" };
@@ -1720,6 +1785,13 @@ class StudioController {
     };
   }
 
+  showFormError(message) {
+    if (!this.formErrorBanner) return;
+    this.formErrorBanner.textContent = message;
+    this.formErrorBanner.hidden = false;
+    this.formErrorBanner.scrollIntoView?.({ behavior: "smooth", block: "center" });
+  }
+
   async handleSubmit(e, { explicitButtonClick = false } = {}) {
     e?.preventDefault?.();
     if (explicitButtonClick !== true) return;
@@ -1731,8 +1803,7 @@ class StudioController {
     this.formErrorBanner.hidden = true;
 
     if (!this.applyThemeColorHex(this.themeHexInputEl.value)) {
-      this.formErrorBanner.textContent = "Please enter a valid Card Theme HEX color before saving.";
-      this.formErrorBanner.hidden = false;
+      this.showFormError("Please enter a valid Card Theme HEX color before saving.");
       return;
     }
 
@@ -1743,8 +1814,7 @@ class StudioController {
         this.recipientGenderErrorEl.textContent = msg;
         this.recipientGenderErrorEl.hidden = false;
       }
-      this.formErrorBanner.textContent = msg;
-      this.formErrorBanner.hidden = false;
+      this.showFormError(msg);
       this.recipientGenderMaleInput?.focus?.();
       return;
     }
@@ -1786,23 +1856,20 @@ class StudioController {
 
     const textCheck = validateCustomizationFields(textInput);
     if (!textCheck.valid) {
-      this.formErrorBanner.textContent = textCheck.errors.join(" ");
-      this.formErrorBanner.hidden = false;
+      this.showFormError(textCheck.errors.join(" "));
       return;
     }
 
     const slotErr = this.photoSlots.find((s) => s.error);
     if (slotErr) {
-      this.formErrorBanner.textContent = `Frame ${slotErr.slotIndex + 1}: ${slotErr.error}`;
-      this.formErrorBanner.hidden = false;
+      this.showFormError(`Frame ${slotErr.slotIndex + 1}: ${slotErr.error}`);
       return;
     }
 
     const isSecretEditMode = Boolean(this.editToken);
     if (!isSecretEditMode && (!this.activeLicense || Number(this.activeLicense.generationsRemaining ?? 0) <= 0)) {
       const max = Number(this.activeLicense?.maxGenerations || 3);
-      this.formErrorBanner.textContent = `Generation limit of ${max} websites reached for this license.`;
-      this.formErrorBanner.hidden = false;
+      this.showFormError(`Generation limit of ${max} websites reached for this license.`);
       return;
     }
 
@@ -1844,8 +1911,7 @@ class StudioController {
         });
         const json = await readApiJson(res);
         if (!res.ok || !json.ok) {
-          this.formErrorBanner.textContent = (json.errors || ["Could not update website."]).join(" ");
-          this.formErrorBanner.hidden = false;
+          this.showFormError((json.errors || ["Could not update website."]).join(" "));
           return;
         }
         const origin = window.location.origin;
@@ -1867,7 +1933,7 @@ class StudioController {
         ? { ...payload, expectedUrlToken: this.requestedUrlToken }
         : payload;
       const serialized = JSON.stringify(requestPayload);
-      const VERCEL_SAFE_CHUNK_BYTES = 2_400_000;
+      const VERCEL_SAFE_CHUNK_BYTES = 1_800_000;
       const hasMedia = payload.photos.length > 0 || Boolean(payload.portrait) || Boolean(payload.music);
 
       let resultJson = null;
@@ -1880,8 +1946,7 @@ class StudioController {
         });
         resultJson = await readApiJson(res);
         if (!res.ok || !resultJson.ok) {
-          this.formErrorBanner.textContent = (resultJson.errors || ["Generation failed cleanly."]).join(" ");
-          this.formErrorBanner.hidden = false;
+          this.showFormError((resultJson.errors || ["Generation failed cleanly."]).join(" "));
           return;
         }
       } else {
@@ -1893,8 +1958,7 @@ class StudioController {
         });
         const beginJson = await readApiJson(beginRes);
         if (!beginRes.ok || !beginJson.ok) {
-          this.formErrorBanner.textContent = (beginJson.errors || ["Could not reserve generation credit."]).join(" ");
-          this.formErrorBanner.hidden = false;
+          this.showFormError((beginJson.errors || ["Could not reserve generation credit."]).join(" "));
           return;
         }
 
@@ -1942,8 +2006,7 @@ class StudioController {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ websiteId, expectedUrlToken: this.requestedUrlToken || null }),
           }).catch(() => {});
-          this.formErrorBanner.textContent = `${chunkErr.message} Generation credit was safely restored.`;
-          this.formErrorBanner.hidden = false;
+          this.showFormError(`${chunkErr.message} Generation credit was safely restored.`);
           return;
         }
       }
@@ -2018,8 +2081,7 @@ class StudioController {
       });
       this.generatedSitesCard.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
     } catch {
-      this.formErrorBanner.textContent = "Unable to connect to the generation server. Try again.";
-      this.formErrorBanner.hidden = false;
+      this.showFormError("Unable to connect to the generation server. Try again.");
     } finally {
       this.isGenerating = false;
       this.submitBtn.disabled = false;

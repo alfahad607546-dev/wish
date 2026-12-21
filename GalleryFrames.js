@@ -52,6 +52,7 @@ export class GalleryFrames {
   constructor(scene, quality = QUALITY_PRESETS.high, options = {}) {
     this.scene = scene;
     this.quality = quality;
+    this.maxAnisotropy = Math.max(1, Number(options.maxAnisotropy || quality.maxAnisotropy || 4));
     this.zones = Array.isArray(options.zones) && options.zones.length > 0 ? options.zones : MEMORY_ZONES;
     this.group = new THREE.Group();
     this.frames = [];
@@ -307,6 +308,7 @@ export class GalleryFrames {
       videoTex.colorSpace = THREE.SRGBColorSpace;
       videoTex.minFilter = THREE.LinearFilter;
       videoTex.magFilter = THREE.LinearFilter;
+      videoTex.anisotropy = this.maxAnisotropy;
       videoTex.generateMipmaps = false;
 
       frame.photoMat.map = videoTex;
@@ -366,6 +368,8 @@ export class GalleryFrames {
             tex.colorSpace = THREE.SRGBColorSpace;
             tex.generateMipmaps = true;
             tex.minFilter = THREE.LinearMipmapLinearFilter;
+            tex.magFilter = THREE.LinearFilter;
+            tex.anisotropy = this.maxAnisotropy;
 
             const img = tex.image;
             if (img) {

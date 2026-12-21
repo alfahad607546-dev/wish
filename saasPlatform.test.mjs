@@ -1614,17 +1614,18 @@ test("Continuous Studio editing across 3 generations, newest-first website histo
     assert.equal(ctrl.activeLicense.generationsRemaining, 2);
     assert.equal(generateCalls.length, 1);
 
-    // 2. Continue editing right in Studio & generate Version 2 (2 -> 1 credits)
+    // 2. Continue editing right in Studio & generate Version 2 (2 -> 1 credits), simulating mobile touch + detail: 0 click after 1.7s
     getOrCreate("person-name-input").value = badNamePrev;
     getOrCreate("card1-heading-input").value = "Happy Birthday v2";
     getOrCreate("card1-heading-input").dispatch("input");
     assert.equal(generateCalls.length, 1, "Editing must not trigger generation");
     await new Promise((r) => setTimeout(r, 1250));
-    genBtn.dispatch("pointerdown");
-    genBtn.dispatch("click", { isTrusted: true, detail: 1 });
+    genBtn.dispatch("touchend");
+    await new Promise((r) => setTimeout(r, 1700));
+    genBtn.dispatch("click", { isTrusted: true, detail: 0 });
     await new Promise((r) => setTimeout(r, 50));
 
-    assert.equal(generateCalls.length, 2);
+    assert.equal(generateCalls.length, 2, "Valid delayed mobile touchend + detail:0 tap must trigger generation");
     assert.equal(ctrl.activeLicense.generationsUsed, 2);
     assert.equal(ctrl.activeLicense.generationsRemaining, 1);
     assert.equal(getOrCreate("studio-workspace").hidden, false);
@@ -2658,15 +2659,17 @@ test("Canonical Memory Hall & asset versioning apply identically across Live Rev
 
   // Confirm root canonical assets + Vercel rewrites & cache headers all resolve cleanly
   for (const assetPath of [
-    "/world.css?v=20261222",
-    "/worldMain.js?v=20261222",
-    "/MemoryHall.js?v=20261222",
-    "/FloralDecor.js?v=20261222",
-    "/CharacterController.js?v=20261222",
-    "/mobileLandscape.js?v=20261222",
-    "/publicSiteLoader.js?v=20261222",
-    "/styles.css?v=20261222",
-    "/main.js?v=20261222",
+    "/world.css?v=20261223",
+    "/worldMain.js?v=20261223",
+    "/MemoryHall.js?v=20261223",
+    "/FloralDecor.js?v=20261223",
+    "/CharacterController.js?v=20261223",
+    "/mobileLandscape.js?v=20261223",
+    "/publicSiteLoader.js?v=20261223",
+    "/styles.css?v=20261223",
+    "/main.js?v=20261223",
+    "/studio.css?v=12",
+    "/studio.js?v=14",
     "/boy.glb",
     "/girl.glb",
     "/gift-box.glb",

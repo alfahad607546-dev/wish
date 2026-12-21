@@ -10,6 +10,7 @@ import { VirtualJoystick } from "./VirtualJoystick.js";
 import { CharacterController } from "./CharacterController.js";
 import {
   canLockOrientation,
+  computeResponsiveCameraSettings,
   exitLandscapeFullscreen,
   getViewportMetrics,
   isMobileDevice,
@@ -449,4 +450,20 @@ test("Recipient gender role assignment: male controls Boy with Girl following sm
   assert.match(worldMainSrc, /this\.projectBadge\(this\.characters\.getCompanionPosition\(\),\s*this\.badgeMeEl\)/);
   assert.match(worldMainSrc, /this\.frames\.ensureLazyLoaded\(activePlayerPos\)/);
   assert.match(worldMainSrc, /this\.frames\.findNearestInRange\(activePlayerPos\)/);
+});
+
+test("computeResponsiveCameraSettings widens portrait mobile FOV, balances mobile landscape, and preserves desktop framing", () => {
+  const portraitPhone = computeResponsiveCameraSettings({ width: 390, height: 844, aspect: 390 / 844 }, true);
+  assert.ok(portraitPhone.fov >= 68 && portraitPhone.fov <= 70, `Expected wider portrait FOV, got ${portraitPhone.fov}`);
+  assert.equal(portraitPhone.distance, 6.3);
+  assert.equal(portraitPhone.outsideZ, 23.6);
+
+  const landscapePhone = computeResponsiveCameraSettings({ width: 844, height: 390, aspect: 844 / 390 }, true);
+  assert.equal(landscapePhone.fov, 58);
+  assert.equal(landscapePhone.distance, 5.35);
+
+  const desktop = computeResponsiveCameraSettings({ width: 1280, height: 800, aspect: 1.6 }, false);
+  assert.equal(desktop.fov, 54);
+  assert.equal(desktop.distance, 4.9);
+  assert.equal(desktop.outsideZ, 22.1);
 });

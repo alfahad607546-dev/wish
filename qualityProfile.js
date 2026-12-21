@@ -10,29 +10,31 @@ export const QUALITY_PRESETS = Object.freeze({
     antialias: false,
     shadowsEnabled: false,
     shadowMapSize: 512,
-    useToneMapping: false,
+    useToneMapping: true,
     marbleTexSize: 256,
     plaqueTexWidth: 256,
-    maxZoneLights: 1,
+    maxZoneLights: 2,
     particleScale: 0.45,
     ambientPetalCount: 28,
-    lodDistance: 20,
+    lodDistance: 24,
     maxConcurrentPhotoLoads: 1,
+    maxAnisotropy: 4,
   },
   medium: {
     tier: "medium",
-    maxPixelRatio: 1.35,
+    maxPixelRatio: 1.5,
     antialias: true,
     shadowsEnabled: true,
     shadowMapSize: 512,
     useToneMapping: true,
-    marbleTexSize: 256,
+    marbleTexSize: 512,
     plaqueTexWidth: 384,
-    maxZoneLights: 3,
-    particleScale: 0.68,
+    maxZoneLights: 4,
+    particleScale: 0.7,
     ambientPetalCount: 44,
-    lodDistance: 30,
+    lodDistance: 32,
     maxConcurrentPhotoLoads: 2,
+    maxAnisotropy: 8,
   },
   high: {
     tier: "high",
@@ -48,6 +50,7 @@ export const QUALITY_PRESETS = Object.freeze({
     ambientPetalCount: 72,
     lodDistance: 48,
     maxConcurrentPhotoLoads: 3,
+    maxAnisotropy: 8,
   },
 });
 
@@ -65,7 +68,7 @@ export function detectQualityProfile(env = {}) {
   );
 
   if (isMobile) {
-    if ((Number.isFinite(memory) && memory <= 2) || (Number.isFinite(cores) && cores <= 4)) {
+    if ((Number.isFinite(memory) && memory <= 2) || (Number.isFinite(cores) && cores <= 2)) {
       return { ...QUALITY_PRESETS.low };
     }
     return { ...QUALITY_PRESETS.medium };

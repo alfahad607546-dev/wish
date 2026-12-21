@@ -217,17 +217,21 @@ export class MemoryHall {
   }
 
   buildFloorAndWalls() {
-    const usePlanarReflection = this.quality.tier !== "low";
+    // Run heavy second-scene planar Reflector only on high tier; mobile uses glossy specular clear-marble shading
+    const usePlanarReflection = this.quality.tier === "high";
+    const aniso = Math.min(8, Number(this.quality.maxAnisotropy || 4));
     const ivoryFloorTex = createIvoryMarbleTexture(this.quality.marbleTexSize, {
       repeatX: 6,
       repeatY: 18,
       showSlabSeams: true,
     });
+    ivoryFloorTex.anisotropy = aniso;
     const wallMarbleTex = createIvoryMarbleTexture(this.quality.marbleTexSize, {
       repeatX: 12,
       repeatY: 2,
       showSlabSeams: false,
     });
+    wallMarbleTex.anisotropy = aniso;
     const darkGraniteAccentTex = createBlackGraniteTexture(Math.min(256, this.quality.marbleTexSize));
 
     if (usePlanarReflection) {
@@ -246,12 +250,13 @@ export class MemoryHall {
     const ivoryMarbleFloorMat = new THREE.MeshStandardMaterial({
       map: ivoryFloorTex,
       color: 0xffffff,
-      roughness: usePlanarReflection ? 0.08 : 0.14,
+      roughness: usePlanarReflection ? 0.08 : 0.12,
       metalness: usePlanarReflection ? 0.1 : 0.14,
       transparent: usePlanarReflection,
       opacity: usePlanarReflection ? 0.8 : 1.0,
-      envMapIntensity: 1.45,
+      envMapIntensity: usePlanarReflection ? 1.45 : 1.55,
     });
+    this._floorMat = ivoryMarbleFloorMat;
     const floor = new THREE.Mesh(new THREE.PlaneGeometry(20, 60), ivoryMarbleFloorMat);
     floor.rotation.x = -Math.PI * 0.5;
     floor.position.set(0, 0.001, -14);
@@ -1198,6 +1203,8 @@ export class MemoryHall {
         tex.colorSpace = THREE.SRGBColorSpace;
         tex.generateMipmaps = true;
         tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.anisotropy = Math.min(8, Number(this.quality.maxAnisotropy || 4));
         if (tex.image?.width && tex.image?.height) {
           const naturalAspect = tex.image.width / tex.image.height;
           const baseAspect = artW / artH;
@@ -1257,6 +1264,18 @@ export class MemoryHall {
       standPos,
       naturalAspect: 280 / 472,
     };
+  }
+
+  disablePlanarReflection() {
+    if (this.floorReflector) {
+      this.floorReflector.visible = false;
+    }
+    if (this._floorMat) {
+      this._floorMat.transparent = false;
+      this._floorMat.opacity = 1.0;
+      this._floorMat.roughness = 0.12;
+      this._floorMat.needsUpdate = true;
+    }
   }
 
   setProposalNightMode(active) {

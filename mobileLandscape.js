@@ -120,3 +120,41 @@ export async function exitLandscapeFullscreen({
     // Ignore fullscreen exit errors
   }
 }
+
+export function computeResponsiveCameraSettings(
+  { width = 1280, height = 720, aspect = 1280 / 720 } = {},
+  isMobile = false
+) {
+  const safeAspect = Math.max(0.35, Number(aspect) || width / Math.max(1, height) || 1.77);
+  if (safeAspect < 0.85) {
+    // Portrait mobile: widen vertical FOV cleanly so side gallery walls, columns & couple fit without fisheye stretch
+    const portraitFov = Math.round(Math.min(70, Math.max(58, 54 / Math.max(0.76, safeAspect))));
+    return {
+      fov: portraitFov,
+      distance: 6.3,
+      pitch: 0.26,
+      targetY: 1.24,
+      outsideZ: 23.6,
+      enteringOffsetZ: 5.7,
+    };
+  }
+  if (isMobile) {
+    // Landscape mobile: balance height headroom and full hall perspective on compact ~360-430px screens
+    return {
+      fov: 58,
+      distance: 5.35,
+      pitch: 0.23,
+      targetY: 1.22,
+      outsideZ: 22.6,
+      enteringOffsetZ: 5.0,
+    };
+  }
+  return {
+    fov: 54,
+    distance: 4.9,
+    pitch: 0.28,
+    targetY: 1.15,
+    outsideZ: 22.1,
+    enteringOffsetZ: 4.7,
+  };
+}

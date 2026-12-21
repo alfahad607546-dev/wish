@@ -72,11 +72,19 @@ export class CharacterController {
     this.onProposalReady = null;
     this.onFaceToFaceLighting = null;
     this.onEnteredHall = null;
+
+    this._maleRoles = null;
+    this._femaleRoles = null;
   }
 
   setRecipientGender(gender) {
     const next = String(gender || "").trim().toLowerCase() === "male" ? "male" : "female";
-    this.recipientGender = next;
+    if (next !== this.recipientGender) {
+      this.recipientGender = next;
+      if (this.surprisePhase === "outside_waiting") {
+        this.placeOutsideEntrance();
+      }
+    }
   }
 
   isMaleRecipient() {
@@ -93,39 +101,49 @@ export class CharacterController {
 
   _getRoles() {
     if (this.isMaleRecipient()) {
-      return {
-        player: this.boy,
-        companion: this.girl,
-        playerPos: this.boyPos,
-        companionPos: this.girlPos,
-        playerVel: this.boyVel,
-        companionVel: this.girlVel,
-        getPlayerYaw: () => this.boyYaw,
+      if (!this._maleRoles) {
+        this._maleRoles = {
+          player: this.boy,
+          companion: this.girl,
+          playerPos: this.boyPos,
+          companionPos: this.girlPos,
+          playerVel: this.boyVel,
+          companionVel: this.girlVel,
+          getPlayerYaw: () => this.boyYaw,
+          setPlayerYaw: (v) => {
+            this.boyYaw = v;
+          },
+          getCompanionYaw: () => this.girlYaw,
+          setCompanionYaw: (v) => {
+            this.girlYaw = v;
+          },
+        };
+      }
+      this._maleRoles.player = this.boy;
+      this._maleRoles.companion = this.girl;
+      return this._maleRoles;
+    }
+    if (!this._femaleRoles) {
+      this._femaleRoles = {
+        player: this.girl,
+        companion: this.boy,
+        playerPos: this.girlPos,
+        companionPos: this.boyPos,
+        playerVel: this.girlVel,
+        companionVel: this.boyVel,
+        getPlayerYaw: () => this.girlYaw,
         setPlayerYaw: (v) => {
-          this.boyYaw = v;
-        },
-        getCompanionYaw: () => this.girlYaw,
-        setCompanionYaw: (v) => {
           this.girlYaw = v;
+        },
+        getCompanionYaw: () => this.boyYaw,
+        setCompanionYaw: (v) => {
+          this.boyYaw = v;
         },
       };
     }
-    return {
-      player: this.girl,
-      companion: this.boy,
-      playerPos: this.girlPos,
-      companionPos: this.boyPos,
-      playerVel: this.girlVel,
-      companionVel: this.boyVel,
-      getPlayerYaw: () => this.girlYaw,
-      setPlayerYaw: (v) => {
-        this.girlYaw = v;
-      },
-      getCompanionYaw: () => this.boyYaw,
-      setCompanionYaw: (v) => {
-        this.boyYaw = v;
-      },
-    };
+    this._femaleRoles.player = this.girl;
+    this._femaleRoles.companion = this.boy;
+    return this._femaleRoles;
   }
 
   placeOutsideEntrance() {

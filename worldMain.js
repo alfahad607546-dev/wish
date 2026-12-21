@@ -18,12 +18,14 @@ import { HallCelebration3D } from "./HallCelebration3D.js";
 import { FireflySystem } from "./FireflySystem.js";
 import {
   canLockOrientation,
+  computeResponsiveCameraSettings,
   exitLandscapeFullscreen,
   getViewportMetrics,
   isMobileDevice,
   isPortraitOrientation,
   tryEnterLandscapeFullscreen,
 } from "./mobileLandscape.js";
+export { computeResponsiveCameraSettings };
 import {
   applyCustomerToWorldDocument,
   buildCustomizedZones,
@@ -146,12 +148,12 @@ class MemoryWorldExperience {
     // Smooth 360-degree camera + zoom state
     this.targetCameraYaw = 0;
     this.cameraYaw = 0;
-    this.targetCameraPitch = 0.28;
-    this.cameraPitch = 0.28;
     const initialMetrics = getViewportMetrics(window);
-    const isPortrait = initialMetrics.aspect < 0.85;
-    this.targetCameraDistance = isPortrait ? 6.2 : 4.9;
-    this.cameraDistance = this.targetCameraDistance;
+    const initialCamCfg = computeResponsiveCameraSettings(initialMetrics, this.isMobileClient);
+    this.targetCameraPitch = initialCamCfg.pitch;
+    this.cameraPitch = initialCamCfg.pitch;
+    this.targetCameraDistance = initialCamCfg.distance;
+    this.cameraDistance = initialCamCfg.distance;
 
     this.activePointers = new Map();
     this.lastPinchDist = null;
@@ -162,7 +164,9 @@ class MemoryWorldExperience {
     this._projVec = new THREE.Vector3();
     this._desiredTarget = new THREE.Vector3();
     this._rawDesiredPos = new THREE.Vector3();
+    this._coupleMidVec = new THREE.Vector3();
     this._fpsWindow = { frames: 0, elapsed: 0, downgraded: false };
+    this._globalCleanups = [];
 
     this.hallInitialized = false;
     this.running = false;
@@ -360,8 +364,9 @@ class MemoryWorldExperience {
     this.scene.fog = new THREE.Fog(0xf5ede0, 24, 65);
 
     const viewMetrics = getViewportMetrics(window);
+    const initCamCfg = computeResponsiveCameraSettings(viewMetrics, this.isMobileClient);
     this.camera = new THREE.PerspectiveCamera(
-      54,
+      initCamCfg.fov,
       viewMetrics.aspect,
       0.1,
       95
@@ -404,6 +409,10 @@ class MemoryWorldExperience {
     this.butterflies = new HallButterflies(this.scene);
     this.frames = new GalleryFrames(this.scene, this.quality, {
       zones: this.customZones,
+      maxAnisotropy: Math.min(
+        this.quality.maxAnisotropy || 4,
+        this.renderer.capabilities?.getMaxAnisotropy?.() || 4
+      ),
     });
     this.celebration3D = new HallCelebration3D(this.scene, this.quality);
     this.fireflies = new FireflySystem(this.scene, this.quality);
@@ -721,18 +730,19 @@ class MemoryWorldExperience {
 
     const playerPos = this.characters.getPlayerPosition();
     const companionPos = this.characters.getCompanionPosition();
-    const isPortrait = getViewportMetrics(window).aspect < 0.85;
+    const camMetrics = getViewportMetrics(window);
+    const camCfg = computeResponsiveCameraSettings(camMetrics, this.isMobileClient);
     let safeDesiredPos;
 
     if (this.characters.surprisePhase === "outside_waiting") {
       this._desiredTarget.set(0, 1.85, 16.0);
-      safeDesiredPos = this._rawDesiredPos.set(0.45, 2.3, isPortrait ? 23.4 : 22.1);
+      safeDesiredPos = this._rawDesiredPos.set(0.45, 2.3, camCfg.outsideZ);
     } else if (this.characters.surprisePhase === "entering_hall") {
       this._desiredTarget.set(playerPos.x, 1.35, playerPos.z - 0.9);
       safeDesiredPos = this._rawDesiredPos.set(
         playerPos.x * 0.55,
         2.55,
-        playerPos.z + (isPortrait ? 5.6 : 4.7)
+        playerPos.z + camCfg.enteringOffsetZ
       );
     } else {
       if (this.characters.surprisePhase !== "exploring") {
@@ -740,7 +750,7 @@ class MemoryWorldExperience {
         const midZ = (playerPos.z + companionPos.z) * 0.5;
         this._desiredTarget.set(midX, 0.92, midZ);
       } else {
-        this._desiredTarget.set(playerPos.x, 1.15, playerPos.z);
+        this._desiredTarget.set(playerPos.x, camCfg.targetY, playerPos.z);
       }
 
       const horiz = Math.cos(this.cameraPitch) * this.cameraDistance;
@@ -799,7 +809,7 @@ class MemoryWorldExperience {
       const avgFps = this._fpsWindow.frames / this._fpsWindow.elapsed;
       this._fpsWindow.frames = 0;
       this._fpsWindow.elapsed = 0;
-      if (avgFps < 36) {
+      if (avgFps < 30) {
         this._fpsWindow.downgraded = true;
         this.quality = stepDownQualityTier(this.quality.tier);
         const { width, height } = getViewportMetrics(window);
@@ -807,6 +817,7 @@ class MemoryWorldExperience {
           Math.min(window.devicePixelRatio || 1, this.quality.maxPixelRatio)
         );
         this.renderer.shadowMap.enabled = Boolean(this.quality.shadowsEnabled);
+        this.hall?.disablePlanarReflection?.();
         this.renderer.setSize(width, height, false);
       }
     }
@@ -815,9 +826,16 @@ class MemoryWorldExperience {
   onResize() {
     this.updateMobileOrientationGate();
     if (!this.renderer || !this.camera) return;
-    const { width, height, aspect } = getViewportMetrics(window);
+    const metrics = getViewportMetrics(window);
+    const { width, height, aspect } = metrics;
+    const camCfg = computeResponsiveCameraSettings(metrics, this.isMobileClient);
+    this.camera.fov = camCfg.fov;
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
+    if (this.characters?.surprisePhase === "exploring") {
+      this.targetCameraDistance = camCfg.distance;
+      this.targetCameraPitch = camCfg.pitch;
+    }
     this.renderer.setPixelRatio(
       Math.min(window.devicePixelRatio || 1, this.quality.maxPixelRatio)
     );
@@ -872,8 +890,8 @@ class MemoryWorldExperience {
         this.scene.environmentIntensity = 0.58 * (1 - dimEase * 0.88);
       }
       if (this.fireflies && this.characters) {
-        const coupleMid = this.characters.girlPos
-          .clone()
+        const coupleMid = this._coupleMidVec
+          .copy(this.characters.girlPos)
           .add(this.characters.boyPos)
           .multiplyScalar(0.5);
         coupleMid.y = 0.85;
