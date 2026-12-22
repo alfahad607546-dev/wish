@@ -3213,3 +3213,261 @@ test("Admin customerName transfer, top character-control placement, full entry+w
     globalThis.sessionStorage = origSession;
   }
 });
+
+test("Supabase Storage RLS fix: server service-role upload context, never leaking service key to frontend, multi-format audio/photo/portrait, unauthorized block & single-refund rollback", async () => {
+  clearRateLimitsForTest();
+
+  // Valid binary headers for JPG, PNG, MP3, WAV, OGG, M4A
+  const b64 = (arr) => Buffer.from(arr).toString("base64");
+  const sampleJpg = "data:image/jpeg;base64," + b64([0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 2, 3]);
+  const samplePng = "data:image/png;base64," + b64([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  const sampleMp3 = "data:audio/mpeg;base64," + b64([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 10, 0x54, 0x49, 0x54, 0x32]);
+  const sampleWav = "data:audio/wave;base64," + b64([0x52, 0x49, 0x46, 0x46, 36, 0, 0, 0, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20]);
+  const sampleOgg = "data:application/ogg;base64," + b64([0x4f, 0x67, 0x67, 0x53, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const sampleM4a = "data:audio/m4a;base64," + b64([0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 0, 0, 0, 0]);
+
+  // 1. Verify getPublicAuthConfig() NEVER exposes serviceRoleKey even when apiKey is empty
+  const noAnonRepo = new SupabaseSaasRepository({
+    supabaseUrl: "https://example.supabase.co",
+    apiKey: "",
+    serviceRoleKey: "test_mock_service_key_SERVER_ONLY_123456",
+  });
+  assert.equal(noAnonRepo.getPublicAuthConfig(), null);
+
+  // 2. Simulate hosted Supabase Storage enforcing private bucket RLS unless service_role key OR valid policy is used
+  const storageAuthCalls = [];
+  const storedObjects = new Map();
+  const reservations = new Map();
+  const websites = [];
+  const mediaMeta = new Map();
+  let licenseUsed = 0;
+  const maxGen = 3;
+  const licenseId = "22222222-2222-4222-8222-222222222222";
+  const anonKey = "sb_publishable_public_anon_key_1234567890";
+  const serviceKey = "test_mock_service_key_9876543210";
+
+  const makeMockSupabaseFetch = ({ enforceAnonRlsRejection = false } = {}) => async (url, init = {}) => {
+    const u = String(url);
+    const headers = Object.fromEntries(new Headers(init.headers || {}).entries());
+    const authHeader = headers.authorization || "";
+    const apiKeyHeader = headers.apikey || "";
+    const okJson = (p) => new Response(JSON.stringify(p), { status: 200, headers: { "content-type": "application/json" } });
+    const errJson = (status, p) => new Response(JSON.stringify(p), { status, headers: { "content-type": "application/json" } });
+
+    if (u.includes("/storage/v1/object/list/")) {
+      return okJson([]);
+    }
+    if (u.includes("/storage/v1/object/")) {
+      const method = (init.method || "GET").toUpperCase();
+      const rel = new URL(u).pathname.replace(/^\/storage\/v1\/object\/(customer-media\/)?/, "");
+      storageAuthCalls.push({ method, rel, isServiceRole: authHeader === `Bearer ${serviceKey}` && apiKeyHeader === serviceKey });
+      if (method === "GET") {
+        const obj = storedObjects.get(rel);
+        if (!obj) return errJson(404, { message: "Object not found" });
+        return new Response(obj.bytes, { status: 200, headers: { "content-type": obj.mimeType } });
+      }
+      if (enforceAnonRlsRejection && !(authHeader === `Bearer ${serviceKey}` && apiKeyHeader === serviceKey)) {
+        return errJson(403, { statusCode: "403", error: "Unauthorized", message: "new row violates row-level security policy" });
+      }
+      const rawBytes = Buffer.from(typeof init.body === "string" ? init.body : await new Response(init.body).arrayBuffer());
+      storedObjects.set(rel, { bytes: rawBytes, mimeType: headers["content-type"] || "application/octet-stream" });
+      return okJson({ Key: `customer-media/${rel}` });
+    }
+
+    const body = typeof init.body === "string" ? JSON.parse(init.body) : {};
+    if (u.includes("saas_validate_session")) {
+      return okJson([{
+        valid: true,
+        license_id: licenseId,
+        url_token_prefix: "tok99999",
+        code_prefix: "BDAY-****-9999",
+        customer_label: "Storage Test Customer",
+        activation_status: "active",
+        max_generations: maxGen,
+        generations_used: licenseUsed,
+        device_label: "Chrome Test",
+        websites,
+      }]);
+    }
+    if (u.includes("saas_reserve_generation_slot")) {
+      if (licenseUsed >= maxGen) {
+        return okJson([{ ok: false, error_code: "GENERATION_LIMIT_REACHED", generations_used: licenseUsed, max_generations: maxGen, generations_remaining: 0 }]);
+      }
+      licenseUsed += 1;
+      reservations.set(body.p_website_id, { generationNumber: licenseUsed, status: "reserved" });
+      return okJson([{
+        ok: true,
+        error_code: "RESERVED",
+        generation_number: licenseUsed,
+        max_generations: maxGen,
+        generations_used: licenseUsed,
+        generations_remaining: maxGen - licenseUsed,
+      }]);
+    }
+    if (u.includes("saas_abort_generation")) {
+      const r = reservations.get(body.p_website_id);
+      if (!r || r.status !== "reserved") {
+        return okJson([{ rolled_back: false, generations_used: licenseUsed, generations_remaining: maxGen - licenseUsed }]);
+      }
+      r.status = "rolled_back";
+      licenseUsed = Math.max(0, licenseUsed - 1);
+      return okJson([{ rolled_back: true, generations_used: licenseUsed, generations_remaining: maxGen - licenseUsed }]);
+    }
+    if (u.includes("saas_commit_generation")) {
+      const r = reservations.get(body.p_website_id);
+      r.status = "committed";
+      const rec = {
+        website_id: body.p_website_id,
+        public_slug: body.p_public_slug,
+        generation_number: r.generationNumber,
+        display_name: body.p_display_name,
+        partner_name: body.p_partner_name,
+        snapshot_config: body.p_snapshot_config,
+        created_at: new Date().toISOString(),
+      };
+      websites.push({ websiteId: rec.website_id, publicSlug: rec.public_slug, generationNumber: rec.generation_number });
+      for (const m of body.p_media_items || []) {
+        mediaMeta.set(`${rec.public_slug}/${m.slot_key}`, {
+          storage_bucket: m.storage_bucket || "customer-media",
+          storage_path: m.storage_path,
+          mime_type: m.mime_type,
+        });
+      }
+      return okJson([{
+        ok: true,
+        error_code: "COMMITTED",
+        website_id: rec.website_id,
+        public_slug: rec.public_slug,
+        generation_number: rec.generation_number,
+        max_generations: maxGen,
+        generations_used: licenseUsed,
+        generations_remaining: maxGen - licenseUsed,
+      }]);
+    }
+    if (u.includes("saas_get_published_site")) {
+      const found = websites.find((w) => w.publicSlug === body.p_slug);
+      if (!found) return okJson([]);
+      return okJson([{
+        website_id: found.websiteId,
+        public_slug: found.publicSlug,
+        generation_number: found.generationNumber,
+        display_name: "Meera",
+        partner_name: "Karan",
+        snapshot_config: {},
+        created_at: new Date().toISOString(),
+      }]);
+    }
+    if (u.includes("saas_read_media_meta")) {
+      const m = mediaMeta.get(`${body.p_slug}/${body.p_slot_key}`);
+      return okJson(m ? [m] : []);
+    }
+    return okJson({});
+  };
+
+  // A) Without serviceRoleKey -> RLS 403 error triggers safe single rollback (no double refund on chunked abort!)
+  const anonOnlyRepo = new SupabaseSaasRepository({
+    supabaseUrl: "https://example.supabase.co",
+    apiKey: anonKey,
+    serviceRoleKey: "",
+    fetchImpl: makeMockSupabaseFetch({ enforceAnonRlsRejection: true }),
+  });
+  const anonSvc = new SaasService(anonOnlyRepo, { adminSecret: ADMIN_SECRET });
+
+  // Single-shot upload RLS failure restores 1 credit cleanly
+  const singleFail = await anonSvc.generateWebsite({
+    sessionToken: "valid-sess",
+    payload: {
+      personName: "Meera",
+      partnerName: "Karan",
+      cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+      music: { action: "set", fileName: "song.mp3", mimeType: "audio/mpeg", data: sampleMp3 },
+    },
+  });
+  assert.equal(singleFail.ok, false);
+  assert.equal(singleFail.status, 403);
+  assert.equal(singleFail.rolledBack, true);
+  assert.equal(licenseUsed, 0, "Failed single upload must leave generations_used at 0");
+  assert.match(singleFail.errors[0], /SUPABASE_SERVICE_ROLE_KEY/);
+
+  // Chunked phase=begin -> phase=upload (403 RLS) -> follow-up phase=abort must NEVER double-refund!
+  licenseUsed = 1; // baseline prior generation
+  const beginRes = await anonSvc.beginChunkedGeneration({
+    sessionToken: "valid-sess",
+    payload: { personName: "Meera", partnerName: "Karan", cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }] },
+  });
+  assert.equal(beginRes.ok, true);
+  assert.equal(licenseUsed, 2);
+  const uploadFail = await anonSvc.uploadChunkedMedia({
+    sessionToken: "valid-sess",
+    websiteId: beginRes.websiteId,
+    item: { music: { action: "set", fileName: "track.m4a", mimeType: "audio/m4a", data: sampleM4a } },
+  });
+  assert.equal(uploadFail.ok, false);
+  assert.equal(uploadFail.rolledBack, true);
+  assert.equal(licenseUsed, 1, "uploadChunkedMedia must restore slot back to 1");
+  const dupAbort = await anonSvc.abortChunkedGeneration({ sessionToken: "valid-sess", websiteId: beginRes.websiteId });
+  assert.equal(dupAbort.rolledBack, false);
+  assert.equal(licenseUsed, 1, "Follow-up phase=abort must never double-refund already rolled-back reservation");
+
+  // B) Unauthorized upload without valid session is rejected before reserving or touching Storage
+  const { handler, saasRepo } = createSaasHarness();
+  const unauthGen = await callHttp(handler, "POST", "/api/websites/generate", {
+    personName: "Intruders",
+    partnerName: "X",
+    cards: [{ heading: "H", message: "M" }, { heading: "H2", message: "M2" }],
+    music: { action: "set", fileName: "hack.mp3", mimeType: "audio/mpeg", data: sampleMp3 },
+  });
+  assert.equal(unauthGen.statusCode, 401);
+
+  // C) With server-side serviceRoleKey configured -> service_role uploads MP3, WAV, OGG, M4A, JPG photo & PNG portrait cleanly
+  licenseUsed = 0;
+  storageAuthCalls.length = 0;
+  const serviceRepo = new SupabaseSaasRepository({
+    supabaseUrl: "https://example.supabase.co",
+    apiKey: anonKey,
+    serviceRoleKey: serviceKey,
+    fetchImpl: makeMockSupabaseFetch({ enforceAnonRlsRejection: true }),
+  });
+  assert.equal(serviceRepo.getPublicAuthConfig().supabaseAnonKey, anonKey);
+  assert.equal(JSON.stringify(serviceRepo.getPublicAuthConfig()).includes(serviceKey), false);
+
+  const serviceSvc = new SaasService(serviceRepo, { adminSecret: ADMIN_SECRET });
+  for (const audioCase of [
+    { fileName: "love.mp3", mimeType: "audio/mpeg", data: sampleMp3, expectedMime: "audio/mpeg" },
+    { fileName: "love.wav", mimeType: "audio/wave", data: sampleWav, expectedMime: "audio/wav" },
+    { fileName: "love.ogg", mimeType: "application/ogg", data: sampleOgg, expectedMime: "audio/ogg" },
+    { fileName: "love.m4a", mimeType: "audio/m4a", data: sampleM4a, expectedMime: "audio/mp4" },
+  ]) {
+    if (licenseUsed >= maxGen) licenseUsed = 0;
+    const genOk = await serviceSvc.generateWebsite({
+      sessionToken: "valid-sess",
+      payload: {
+        personName: "Meera",
+        partnerName: "Karan",
+        cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+        photos: [{ slotIndex: 0, action: "set", fileName: "mem.jpg", mimeType: "image/jpeg", data: sampleJpg }],
+        portrait: { action: "set", fileName: "easel.png", mimeType: "image/png", data: samplePng },
+        music: { action: "set", fileName: audioCase.fileName, mimeType: audioCase.mimeType, data: audioCase.data },
+      },
+    });
+    assert.equal(genOk.ok, true, `Expected upload success for ${audioCase.fileName}: ${JSON.stringify(genOk.errors)}`);
+    assert.match(genOk.snapshot.photos[0].url, /\/api\/media\/.+\/photo-01/);
+    assert.match(genOk.snapshot.portrait.url, /\/api\/media\/.+\/portrait-artwork/);
+    assert.match(genOk.snapshot.music.url, /\/api\/media\/.+\/background-music/);
+
+    const fetchedPhoto = await serviceSvc.getPublishedMediaAsset(genOk.publicSlug, "photo-01");
+    const fetchedPortrait = await serviceSvc.getPublishedMediaAsset(genOk.publicSlug, "portrait-artwork");
+    const fetchedAudio = await serviceSvc.getPublishedMediaAsset(genOk.publicSlug, "background-music");
+    assert.ok(fetchedPhoto?.bytes?.length > 0);
+    assert.equal(fetchedPortrait?.mimeType, "image/png");
+    assert.equal(fetchedAudio?.mimeType, audioCase.expectedMime);
+  }
+  assert.ok(storageAuthCalls.every((c) => c.isServiceRole === true), "All storage calls with serviceRoleKey must use service_role auth");
+
+  // Also confirm supabase-saas-migration.sql defines private customer-media bucket limits & MIME types
+  const migSql = await fs.readFile(path.join(__dirname, "supabase-saas-migration.sql"), "utf8");
+  assert.match(migSql, /26214400/);
+  assert.match(migSql, /audio\/mpeg/);
+  assert.match(migSql, /audio\/x-m4a/);
+  assert.match(migSql, /VALUES\s*\(\s*'customer-media',\s*'customer-media',\s*false,/);
+});

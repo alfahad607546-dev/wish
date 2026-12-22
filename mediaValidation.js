@@ -25,9 +25,12 @@ export const ALLOWED_AUDIO_MIME_EXT = Object.freeze({
   "audio/mp3": ".mp3",
   "audio/wav": ".wav",
   "audio/x-wav": ".wav",
+  "audio/wave": ".wav",
   "audio/ogg": ".ogg",
+  "application/ogg": ".ogg",
   "audio/mp4": ".m4a",
   "audio/x-m4a": ".m4a",
+  "audio/m4a": ".m4a",
 });
 
 const UNSAFE_NAME_RE = /[<>:"/\\|?*\x00-\x1f]|\.\./;

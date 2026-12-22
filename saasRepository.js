@@ -917,8 +917,10 @@ export class SupabaseSaasRepository {
     lockoutMs = 15 * 60 * 1000,
   } = {}) {
     this.baseUrl = String(supabaseUrl || "").replace(/\/$/, "");
-    this.anonKey = String(apiKey || serviceRoleKey || "");
-    this.apiKey = String(serviceRoleKey || apiKey || "");
+    // Never fall back anonKey to serviceRoleKey so public config responses cannot leak privileged credentials
+    this.anonKey = String(apiKey || "").trim();
+    this.serviceRoleKey = String(serviceRoleKey || "").trim();
+    this.apiKey = String(this.serviceRoleKey || this.anonKey || "");
     this.bucketName = bucketName;
     this.fetch = fetchImpl || null;
     this.maxAttempts = Math.max(1, Number(maxAttempts) || 3);
@@ -1129,14 +1131,25 @@ export class SupabaseSaasRepository {
     };
   }
 
-  _makeClient(extraHeaders = {}, { idempotent = false, forceFreshHttps = false } = {}) {
-    return createClient(this.baseUrl, this.apiKey, {
+  _makeClient(extraHeaders = {}, { idempotent = false, forceFreshHttps = false, keyOverride = null } = {}) {
+    const authKey = String(keyOverride || this.apiKey || "").trim();
+    return createClient(this.baseUrl, authKey, {
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
       global: {
         fetch: (input, init) => this._executeFetch(input, init, { idempotent, forceFreshHttps }),
         headers: extraHeaders,
       },
     });
+  }
+
+  _makeStorageClient(sessionTokenHash = "", { idempotent = false } = {}) {
+    // Prefer server-side service_role for private bucket Storage operations after session validation;
+    // otherwise pass customer session hash header for session-scoped Storage RLS policies.
+    if (this.serviceRoleKey) {
+      return this._makeClient({}, { idempotent, keyOverride: this.serviceRoleKey });
+    }
+    const headers = sessionTokenHash ? { "x-saas-session-hash": sessionTokenHash } : {};
+    return this._makeClient(headers, { idempotent, keyOverride: this.anonKey });
   }
 
   _adminRpcClient(adminJwt = null, { idempotent = false, forceFreshHttps = false } = {}) {
@@ -1550,14 +1563,45 @@ export class SupabaseSaasRepository {
   async uploadPermanentMedia({ licenseId, websiteId, slotKey, mediaKind, ext = "", mimeType, fileName, bytes, sessionTokenHash = "" }) {
     const storagePath = buildSaasStoragePath(licenseId, websiteId, slotKey, ext);
     const buf = Buffer.isBuffer(bytes) ? Buffer.from(bytes) : Buffer.from(bytes);
-    const scopedClient = sessionTokenHash
-      ? this._makeClient({ "x-saas-session-hash": sessionTokenHash })
-      : this.client;
+    const scopedClient = this._makeStorageClient(sessionTokenHash);
+    const authMode = this.serviceRoleKey ? "service_role" : sessionTokenHash ? "anon_session_header" : "anon";
     const { error } = await scopedClient.storage.from(this.bucketName).upload(storagePath, buf, {
       contentType: mimeType || "application/octet-stream",
       upsert: true,
     });
-    if (error) throw this._diag("Supabase Storage upload failed", error);
+    if (error) {
+      const status = Number(error?.statusCode || error?.status) || 500;
+      const rawMessage = redactDiagnosticText(String(error?.message || "Unknown Storage error"));
+      console.error("[supabase:storage]", {
+        op: "upload",
+        bucket: this.bucketName,
+        slotKey,
+        mediaKind,
+        mimeType: mimeType || "application/octet-stream",
+        byteSize: buf.length,
+        authMode,
+        status,
+        code: error?.code || null,
+        message: rawMessage,
+      });
+      const isRlsDenied =
+        /row-level security policy/i.test(rawMessage) || status === 403 || String(error?.code || "") === "42501";
+      if (isRlsDenied && !this.serviceRoleKey) {
+        const diagErr = this._diag("Supabase Storage upload failed", {
+          ...error,
+          message:
+            `${rawMessage}. Configure server-side SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables ` +
+            `or install the customer-media Storage INSERT policy cleanly.`,
+        });
+        diagErr.statusCode = 403;
+        throw diagErr;
+      }
+      const diagErr = this._diag("Supabase Storage upload failed", error);
+      if (status >= 400 && status < 600) {
+        diagErr.statusCode = status;
+      }
+      throw diagErr;
+    }
     return {
       websiteId,
       licenseId,
@@ -1572,14 +1616,28 @@ export class SupabaseSaasRepository {
   }
 
   async deletePermanentMediaPrefix({ licenseId, websiteId, sessionTokenHash = "" }) {
-    const scopedClient = sessionTokenHash
-      ? this._makeClient({ "x-saas-session-hash": sessionTokenHash })
-      : this.client;
+    const scopedClient = this._makeStorageClient(sessionTokenHash);
     const folder = `${licenseId}/${websiteId}`;
-    const { data: listed } = await scopedClient.storage.from(this.bucketName).list(folder);
+    const { data: listed, error: listErr } = await scopedClient.storage.from(this.bucketName).list(folder);
+    if (listErr) {
+      console.error("[supabase:storage]", {
+        op: "list_for_cleanup",
+        bucket: this.bucketName,
+        authMode: this.serviceRoleKey ? "service_role" : "anon_session_header",
+        message: redactDiagnosticText(listErr?.message || "Failed to list prefix"),
+      });
+    }
     if (Array.isArray(listed) && listed.length > 0) {
       const paths = listed.map((item) => `${folder}/${item.name}`);
-      await scopedClient.storage.from(this.bucketName).remove(paths);
+      const { error: rmErr } = await scopedClient.storage.from(this.bucketName).remove(paths);
+      if (rmErr) {
+        console.error("[supabase:storage]", {
+          op: "remove_cleanup",
+          bucket: this.bucketName,
+          count: paths.length,
+          message: redactDiagnosticText(rmErr?.message || "Failed to remove prefix objects"),
+        });
+      }
     }
   }
 
@@ -1670,10 +1728,22 @@ export class SupabaseSaasRepository {
     const mediaRow = Array.isArray(metaRows) ? metaRows[0] : metaRows;
     if (!mediaRow) return null;
 
-    const { data, error } = await this.readClient.storage
+    const storageClient = this._makeStorageClient("", { idempotent: true });
+    const { data, error } = await storageClient.storage
       .from(mediaRow.storage_bucket || this.bucketName)
       .download(mediaRow.storage_path);
-    if (error || !data) return null;
+    if (error || !data) {
+      if (error) {
+        console.error("[supabase:storage]", {
+          op: "download",
+          bucket: mediaRow.storage_bucket || this.bucketName,
+          slotKey,
+          authMode: this.serviceRoleKey ? "service_role" : "anon",
+          message: redactDiagnosticText(error?.message || "Storage download failed"),
+        });
+      }
+      return null;
+    }
     const arr = await data.arrayBuffer();
     return {
       slotKey,

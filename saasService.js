@@ -996,22 +996,38 @@ export class SaasService {
     if (!target) {
       return { ok: false, status: 400, errors: ["No valid media file supplied."] };
     }
-    const saved = await this.repo.uploadPermanentMedia({
-      licenseId: auth.license.id,
-      websiteId,
-      slotKey: target.slotKey,
-      mediaKind: target.mediaKind,
-      ext: target.ext,
-      mimeType: target.mimeType,
-      fileName: target.fileName,
-      bytes: target.bytes,
-      sessionTokenHash: auth.sessionTokenHash,
-    });
-    return {
-      ok: true,
-      status: 200,
-      uploaded: { ...saved, kind: target.kind, slotIndex: target.slotIndex, title: target.title },
-    };
+    try {
+      const saved = await this.repo.uploadPermanentMedia({
+        licenseId: auth.license.id,
+        websiteId,
+        slotKey: target.slotKey,
+        mediaKind: target.mediaKind,
+        ext: target.ext,
+        mimeType: target.mimeType,
+        fileName: target.fileName,
+        bytes: target.bytes,
+        sessionTokenHash: auth.sessionTokenHash,
+      });
+      return {
+        ok: true,
+        status: 200,
+        uploaded: { ...saved, kind: target.kind, slotIndex: target.slotIndex, title: target.title },
+      };
+    } catch (err) {
+      await this.repo
+        .deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash })
+        .catch(() => {});
+      const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => ({}));
+      return {
+        ok: false,
+        status: err?.statusCode || 500,
+        code: "GENERATION_ROLLED_BACK",
+        rolledBack: Boolean(rb?.rolledBack),
+        generationsUsed: rb?.generationsUsed,
+        generationsRemaining: rb?.generationsRemaining,
+        errors: [err?.publicMessage || err?.message || "Media upload failed. Generation credit was restored safely."],
+      };
+    }
   }
 
   async commitChunkedGeneration({ sessionToken, expectedUrlToken = null, websiteId, payload = {}, uploadedMedia = [] } = {}) {
@@ -1032,37 +1048,58 @@ export class SaasService {
     }
     const publicSlug = generatePublicWebsiteSlug();
     const snapshotConfig = this._buildSnapshotConfig(textCheck.cleaned, publicSlug, uploadedMedia);
-    const committed = await this.repo.commitGeneration({
-      websiteId,
-      licenseId: auth.license.id,
-      displayName: textCheck.cleaned.personName,
-      partnerName: textCheck.cleaned.partnerName,
-      snapshotConfig,
-      publicSlug,
-      mediaItems: uploadedMedia,
-    });
-    if (!committed.ok) {
+    try {
+      const committed = await this.repo.commitGeneration({
+        websiteId,
+        licenseId: auth.license.id,
+        displayName: textCheck.cleaned.personName,
+        partnerName: textCheck.cleaned.partnerName,
+        snapshotConfig,
+        publicSlug,
+        mediaItems: uploadedMedia,
+      });
+      if (!committed.ok) {
+        await this.repo.deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash }).catch(() => {});
+        const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => ({}));
+        return {
+          ok: false,
+          status: 500,
+          rolledBack: Boolean(rb?.rolledBack),
+          generationsUsed: rb?.generationsUsed,
+          generationsRemaining: rb?.generationsRemaining,
+          errors: [committed.errorMessage],
+        };
+      }
+      const websites = this._normalizeWebsiteHistoryList(
+        await this.repo.listWebsitesForLicense(auth.license.id, { sessionTokenHash: auth.sessionTokenHash })
+      );
+      return {
+        ok: true,
+        status: 201,
+        websiteId: committed.websiteId,
+        publicSlug: committed.publicSlug,
+        publicUrl: `/website/${committed.publicSlug}`,
+        worldUrl: `/website/${committed.publicSlug}/world.html`,
+        generationNumber: committed.generationNumber,
+        maxGenerations: committed.maxGenerations,
+        generationsUsed: committed.generationsUsed,
+        generationsRemaining: committed.generationsRemaining,
+        snapshot: snapshotConfig,
+        websites,
+      };
+    } catch (err) {
       await this.repo.deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash }).catch(() => {});
-      await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => {});
-      return { ok: false, status: 500, errors: [committed.errorMessage] };
+      const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => ({}));
+      return {
+        ok: false,
+        status: err?.statusCode || 500,
+        code: "GENERATION_ROLLED_BACK",
+        rolledBack: Boolean(rb?.rolledBack),
+        generationsUsed: rb?.generationsUsed,
+        generationsRemaining: rb?.generationsRemaining,
+        errors: [err?.publicMessage || err?.message || "Failed to save website snapshot. Credit was restored safely."],
+      };
     }
-    const websites = this._normalizeWebsiteHistoryList(
-      await this.repo.listWebsitesForLicense(auth.license.id, { sessionTokenHash: auth.sessionTokenHash })
-    );
-    return {
-      ok: true,
-      status: 201,
-      websiteId: committed.websiteId,
-      publicSlug: committed.publicSlug,
-      publicUrl: `/website/${committed.publicSlug}`,
-      worldUrl: `/website/${committed.publicSlug}/world.html`,
-      generationNumber: committed.generationNumber,
-      maxGenerations: committed.maxGenerations,
-      generationsUsed: committed.generationsUsed,
-      generationsRemaining: committed.generationsRemaining,
-      snapshot: snapshotConfig,
-      websites,
-    };
   }
 
   async abortChunkedGeneration({ sessionToken, expectedUrlToken = null, websiteId } = {}) {

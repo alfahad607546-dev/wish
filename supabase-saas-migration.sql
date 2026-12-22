@@ -165,9 +165,35 @@ REVOKE ALL ON TABLE public.access_attempt_limits FROM anon, authenticated;
 -- 8. Private Storage Bucket `customer-media` & Header-Scoped Policies
 -- Guarded with exception handling so managed Supabase storage.objects ownership
 -- never rolls back public.licenses or RPC creation when executed in SQL Editor.
-INSERT INTO storage.buckets (id, name, public)
-VALUES ('customer-media', 'customer-media', false)
-ON CONFLICT (id) DO UPDATE SET public = false;
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'customer-media',
+  'customer-media',
+  false,
+  26214400,
+  ARRAY[
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'video/mp4',
+    'video/webm',
+    'audio/mpeg',
+    'audio/mp3',
+    'audio/wav',
+    'audio/x-wav',
+    'audio/wave',
+    'audio/ogg',
+    'application/ogg',
+    'audio/mp4',
+    'audio/x-m4a',
+    'audio/m4a'
+  ]
+)
+ON CONFLICT (id) DO UPDATE SET
+  public = false,
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
 
 CREATE OR REPLACE FUNCTION public.saas_verify_storage_session(
   p_object_name TEXT
@@ -182,13 +208,21 @@ DECLARE
   v_headers JSONB;
   v_sess_hash TEXT;
 BEGIN
+  IF COALESCE(auth.role(), '') = 'service_role' THEN
+    RETURN TRUE;
+  END IF;
+
   v_folders := storage.foldername(p_object_name);
   IF v_folders IS NULL OR array_length(v_folders, 1) < 2 THEN
     RETURN FALSE;
   END IF;
 
   v_headers := NULLIF(current_setting('request.headers', true), '')::jsonb;
-  v_sess_hash := COALESCE(v_headers ->> 'x-saas-session-hash', '');
+  v_sess_hash := COALESCE(
+    v_headers ->> 'x-saas-session-hash',
+    v_headers ->> 'X-Saas-Session-Hash',
+    ''
+  );
   IF length(v_sess_hash) <> 64 THEN
     RETURN FALSE;
   END IF;
@@ -202,6 +236,21 @@ BEGIN
       AND s.expires_at > NOW()
       AND l.id::TEXT = v_folders[1]
       AND l.activation_status IN ('issued', 'active')
+      AND (
+        EXISTS (
+          SELECT 1
+          FROM public.generation_reservations gr
+          WHERE gr.website_id::TEXT = v_folders[2]
+            AND gr.license_id = l.id
+            AND gr.status = 'reserved'
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM public.customer_websites cw
+          WHERE cw.id::TEXT = v_folders[2]
+            AND cw.license_id = l.id
+        )
+      )
   );
 END;
 $$;
@@ -278,7 +327,7 @@ BEGIN
   );
 EXCEPTION
   WHEN insufficient_privilege THEN
-    RAISE NOTICE 'Skipping storage.objects policy updates due to table ownership; configure customer-media Storage policies in Supabase Dashboard -> Storage -> Policies if needed.';
+    RAISE WARNING 'Skipped storage.objects policy updates due to table ownership. Configure SUPABASE_SERVICE_ROLE_KEY on the server or create customer-media policies in Supabase Dashboard -> Storage -> Policies.';
 END $$;
 
 -- 9. Cleanly Create or Replace SaaS RPCs (Non-destructive; no CASCADE drops)
