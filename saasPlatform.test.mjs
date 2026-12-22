@@ -1329,16 +1329,27 @@ test("Studio editor prevents accidental auto-generation via Enter key, Space, fo
     open: () => null,
     setTimeout,
   };
-  globalThis.fetch = async (url) => {
-    apiCalls.push(String(url));
-    if (String(url).includes("/api/license/session")) {
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    apiCalls.push(u);
+    if (u.includes("/api/license/session")) {
       return new Response(JSON.stringify({
         authenticated: true,
         license: { id: "lic-1", codePrefix: "BDAY-****", activationStatus: "active", maxGenerations: 3, generationsUsed: 0, generationsRemaining: 3 },
         websites: [],
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    if (String(url).includes("/api/websites/generate")) {
+    if (u.includes("/api/websites/generate") && u.includes("phase=begin")) {
+      return new Response(JSON.stringify({
+        ok: true,
+        websiteId: "w-begin-1",
+        generationNumber: 1,
+        generationsUsed: 1,
+        generationsRemaining: 2,
+        uploadGrants: [],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (u.includes("/api/websites/generate")) {
       return new Response(JSON.stringify({
         ok: true,
         publicUrl: "/website/ananya-test",
@@ -1358,8 +1369,9 @@ test("Studio editor prevents accidental auto-generation via Enter key, Space, fo
     ctrl = new StudioController();
     await new Promise((r) => setTimeout(r, 15));
 
-    const genCalls = () => apiCalls.filter((u) => u.includes("/api/websites/generate")).length;
-    assert.equal(genCalls(), 0, "Page initialization must never trigger website generation");
+    const genCalls = () => apiCalls.filter((u) => u.includes("/api/websites/generate") && !u.includes("phase=begin") && !u.includes("phase=abort")).length;
+    const allGenTraffic = () => apiCalls.filter((u) => u.includes("/api/websites/generate")).length;
+    assert.equal(allGenTraffic(), 0, "Page initialization must never trigger website generation");
 
     // Typing, focus, blur, Enter in inputs, form submit, Live Review, Space/Enter on Generate button -> ALL 0 gen calls
     getOrCreate("person-name-input").value = "Ananya Updated";
@@ -1553,9 +1565,9 @@ test("Continuous Studio editing across 3 generations, newest-first website histo
     const rawUrl = String(url);
     const parsedUrl = new URL(rawUrl, "https://wish-rouge-tau.vercel.app");
     if (rawUrl.includes("/api/license/websites")) historyCalls.push(rawUrl);
-    if (rawUrl.includes("/api/websites/generate")) generateCalls.push(rawUrl);
+    if (rawUrl.includes("/api/websites/generate") && rawUrl.includes("phase=commit")) generateCalls.push(rawUrl);
     const method = (init?.method || "GET").toUpperCase();
-    const body = init?.body ? JSON.parse(init.body) : undefined;
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     const res = await callHttp(handler, method, parsedUrl.pathname + parsedUrl.search, body, { cookie: cookieA });
     return new Response(res.body, { status: res.statusCode, headers: { "content-type": "application/json" } });
   };
@@ -2038,8 +2050,18 @@ test("Strict temporary-preview vs final-publish separation: zero DB/Storage writ
     const method = (init?.method || "GET").toUpperCase();
     const parsedUrl = new URL(String(url), "https://wish-rouge-tau.vercel.app");
     networkLog.push(`${method} ${parsedUrl.pathname}${parsedUrl.search}`);
-    const body = init?.body ? JSON.parse(init.body) : undefined;
-    const res = await callHttp(handler, method, parsedUrl.pathname + parsedUrl.search, body, { cookie: cookieA });
+    let body = undefined;
+    if (typeof init?.body === "string") {
+      body = JSON.parse(init.body);
+    } else if (init?.body && typeof init.body.arrayBuffer === "function") {
+      body = Buffer.from(await init.body.arrayBuffer());
+    } else if (init?.body instanceof Uint8Array) {
+      body = Buffer.from(init.body);
+    }
+    const res = await callHttp(handler, method, parsedUrl.pathname + parsedUrl.search, body, {
+      cookie: cookieA,
+      ...(init?.headers || {}),
+    });
     return new Response(res.body, { status: res.statusCode, headers: { "content-type": "application/json" } });
   };
 
@@ -2111,13 +2133,14 @@ test("Strict temporary-preview vs final-publish separation: zero DB/Storage writ
     assert.equal(countWriteRequests(), 0, "Opening Live Review must never write to DB");
     assert.deepEqual(snapshotDbState(), baseline);
 
-    // 5. Clicking GENERATE WEBSITE -> executes exactly ONE generation workflow & saves final snapshot + media
+    // 5. Clicking GENERATE WEBSITE -> executes direct-to-Storage upload grants + ONE final commit with zero media bytes in Vercel JSON
     const genBtn = el("create-website-btn");
     genBtn.dispatch("pointerdown");
     genBtn.dispatch("click", { isTrusted: true, detail: 1 });
     await new Promise((r) => setTimeout(r, 80));
 
-    assert.equal(countWriteRequests(), 1, "Explicit Generate click executes exactly one POST /api/websites/generate");
+    const commitLogs = networkLog.filter((l) => l.includes("phase=commit"));
+    assert.equal(commitLogs.length, 1, "Explicit Generate click executes exactly one commit phase");
     assert.equal(saasRepo.websitesById.size, 1);
     assert.equal(saasRepo.linkBySlug.size, 1);
     assert.equal(saasRepo.mediaByKey.size, 3); // photo-01 + portrait-artwork + background-music
@@ -2668,8 +2691,9 @@ test("Canonical Memory Hall & asset versioning apply identically across Live Rev
     "/publicSiteLoader.js?v=20261223",
     "/styles.css?v=20261223",
     "/main.js?v=20261223",
-    "/studio.css?v=12",
-    "/studio.js?v=14",
+    "/studio.css?v=13",
+    "/studio.js?v=15",
+    "/directMediaUpload.js",
     "/boy.glb",
     "/girl.glb",
     "/gift-box.glb",
@@ -3470,4 +3494,364 @@ test("Supabase Storage RLS fix: server service-role upload context, never leakin
   assert.match(migSql, /audio\/mpeg/);
   assert.match(migSql, /audio\/x-m4a/);
   assert.match(migSql, /VALUES\s*\(\s*'customer-media',\s*'customer-media',\s*false,/);
+});
+
+test("Production wiring regression: getSaasService forwards SUPABASE_SERVICE_ROLE_KEY to _makeStorageClient, omits anon fallback in Storage uploads, and studio.js never uploads directly to Supabase", async () => {
+  const { getSaasService, resetCachedSaasServiceForTest } = await import("./saasFactory.js");
+  resetCachedSaasServiceForTest();
+
+  const fakeAnon = "test_public_anon_key_01234567890123456789";
+  const fakeService = "test_private_service_role_key_0123456789";
+  const svcWithService = getSaasService({
+    env: {
+      VERCEL: "1",
+      SUPABASE_URL: "https://example.supabase.co",
+      SUPABASE_ANON_KEY: fakeAnon,
+      SUPABASE_SERVICE_ROLE_KEY: fakeService,
+      ADMIN_ACCESS_SECRET: "admin-secret",
+    },
+  });
+
+  assert.equal(svcWithService.repo.anonKey, fakeAnon);
+  assert.equal(svcWithService.repo.serviceRoleKey, fakeService);
+  assert.equal(svcWithService.repo.getPublicAuthConfig().supabaseAnonKey, fakeAnon);
+  assert.equal(JSON.stringify(svcWithService.repo.getPublicAuthConfig()).includes(fakeService), false);
+
+  const storageClientWithRole = svcWithService.repo._makeStorageClient("b".repeat(64));
+  assert.equal(storageClientWithRole.supabaseKey, fakeService);
+  assert.equal(storageClientWithRole.headers["x-saas-session-hash"], undefined);
+
+  const svcWithoutService = getSaasService({
+    env: {
+      VERCEL: "1",
+      SUPABASE_URL: "https://example.supabase.co",
+      SUPABASE_ANON_KEY: fakeAnon,
+      ADMIN_ACCESS_SECRET: "admin-secret",
+    },
+  });
+  assert.equal(svcWithoutService.repo.serviceRoleKey, "");
+  const storageClientFallback = svcWithoutService.repo._makeStorageClient("b".repeat(64));
+  assert.equal(storageClientFallback.supabaseKey, fakeAnon);
+  assert.equal(storageClientFallback.headers["x-saas-session-hash"], "b".repeat(64));
+
+  const studioJs = await fs.readFile(path.join(__dirname, "studio.js"), "utf8");
+  assert.doesNotMatch(studioJs, /\.storage\.from\(/, "Frontend studio.js must never call Supabase Storage directly");
+  assert.doesNotMatch(studioJs, /SUPABASE_SERVICE_ROLE_KEY/, "Frontend studio.js must never reference service role key");
+  assert.match(studioJs, /\/api\/websites\/generate/, "Frontend uploads must route through /api/websites/generate");
+});
+
+test("Direct-to-Supabase & TUS resumable upload architecture: >4.5MB files, 15MB audio, interrupted TUS retry, unauthorized/cross-customer block, cleanup/single-refund, and media playback", async () => {
+  clearRateLimitsForTest();
+  const { uploadFileWithTus, executeDirectUploadGrant } = await import("./directMediaUpload.js");
+  const { default: mediaAssetHandler } = await import("./api/media-asset.js");
+  const { default: generateWebsiteHandler } = await import("./api/generate-website.js");
+  const { getSaasService, resetCachedSaasServiceForTest } = await import("./saasFactory.js");
+
+  // 1. TUS resumable upload handles a 15 MB audio file across 6 MB chunks, recovers from mid-stream 503/network drop via HEAD offset, and supports cancellation
+  const fifteenMbAudio = Buffer.alloc(15 * 1024 * 1024, 0xaa);
+  // Valid ID3 MP3 header at offset 0
+  fifteenMbAudio[0] = 0x49; fifteenMbAudio[1] = 0x44; fifteenMbAudio[2] = 0x33;
+  const tusState = { created: false, uploadedBuf: Buffer.alloc(0), patchCount: 0, headCount: 0, simulatedDropOnce: false };
+  const progressEvents = [];
+
+  const mockTusFetch = async (url, init = {}) => {
+    const m = (init.method || "GET").toUpperCase();
+    const h = Object.fromEntries(new Headers(init.headers || {}).entries());
+    assert.equal(h["x-signature"], "signed-upload-tok-15mb", "TUS must authenticate strictly via path-scoped x-signature token, never service_role");
+    assert.equal(h["apikey"], undefined, "TUS direct grant upload must not need service_role apikey");
+
+    if (m === "POST") {
+      tusState.created = true;
+      tusState.uploadedBuf = Buffer.alloc(Number(h["upload-length"] || 0));
+      return new Response("", {
+        status: 201,
+        headers: { Location: "https://example.supabase.co/storage/v1/upload/resumable/sess-1", "Upload-Offset": "0" },
+      });
+    }
+    if (m === "HEAD") {
+      tusState.headCount += 1;
+      const committedOffset = Math.min(tusState.uploadedBuf.length, tusState.patchCount * 6 * 1024 * 1024);
+      return new Response("", { status: 200, headers: { "Upload-Offset": String(committedOffset) } });
+    }
+    if (m === "PATCH") {
+      const off = Number(h["upload-offset"] || 0);
+      const chunk = Buffer.isBuffer(init.body)
+        ? init.body
+        : init.body instanceof Uint8Array
+          ? Buffer.from(init.body)
+          : Buffer.from(await init.body.arrayBuffer());
+      chunk.copy(tusState.uploadedBuf, off);
+      // Simulate mid-transfer interruption after first 6 MB chunk succeeds on server
+      if (tusState.patchCount === 1 && !tusState.simulatedDropOnce) {
+        tusState.simulatedDropOnce = true;
+        tusState.patchCount += 1; // Server received chunk before response dropped
+        throw new TypeError("Simulated mobile socket reset mid-upload");
+      }
+      tusState.patchCount += 1;
+      const nextOff = off + chunk.length;
+      return new Response("", { status: 204, headers: { "Upload-Offset": String(nextOff) } });
+    }
+    return new Response("Unexpected", { status: 500 });
+  };
+
+  const tusRes = await uploadFileWithTus({
+    file: new Blob([fifteenMbAudio], { type: "audio/mpeg" }),
+    tusEndpoint: "https://example.supabase.co/storage/v1/upload/resumable",
+    bucketName: "customer-media",
+    objectName: "lic-1/web-1/background-music.mp3",
+    contentType: "audio/mpeg",
+    token: "signed-upload-tok-15mb",
+    retryDelaysMs: [10, 10],
+    fetchImpl: mockTusFetch,
+    onProgress: (ev) => progressEvents.push(ev.percent),
+  });
+  assert.equal(tusRes.ok, true);
+  assert.equal(tusRes.bytesUploaded, 15 * 1024 * 1024);
+  assert.equal(tusState.headCount >= 1, true, "Interrupted TUS PATCH must query server HEAD offset and resume cleanly");
+  assert.equal(Buffer.compare(tusState.uploadedBuf, fifteenMbAudio), 0, "Resumed 15 MB audio bytes must arrive intact");
+  assert.equal(progressEvents.at(-1), 100);
+
+  // Cancellation aborts immediately without finishing transfer
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => uploadFileWithTus({
+      file: new Blob([fifteenMbAudio], { type: "audio/mpeg" }),
+      tusEndpoint: "https://example.supabase.co/storage/v1/upload/resumable",
+      bucketName: "customer-media",
+      objectName: "lic-1/web-1/background-music.mp3",
+      token: "signed-upload-tok-15mb",
+      fetchImpl: mockTusFetch,
+      signal: ac.signal,
+    }),
+    (err) => err?.code === "UPLOAD_CANCELLED"
+  );
+
+  // 2. Large (>4.5 MB) image + 15 MB audio flow through Vercel /api/websites/generate with ZERO media bytes inside JSON body!
+  const storedObjects = new Map();
+  const reservations = new Map();
+  const committedSites = [];
+  const mediaMeta = new Map();
+  const signedUploadCalls = [];
+  let licUsed = 0;
+  const licAId = "aaaa1111-1111-4111-8111-111111111111";
+  const licBId = "bbbb2222-2222-4222-8222-222222222222";
+  const fakeServiceKey = "test_vercel_server_only_service_key_123456";
+  const fakeAnonKey = "test_public_anon_key_12345678901234567890";
+
+  const supaFetch = async (url, init = {}) => {
+    const u = String(url);
+    const m = (init.method || "GET").toUpperCase();
+    const okJson = (p) => new Response(JSON.stringify(p), { status: 200, headers: { "content-type": "application/json" } });
+    const parsedUrl = new URL(u);
+
+    if (parsedUrl.pathname.startsWith("/storage/v1/object/upload/sign/")) {
+      const objPath = parsedUrl.pathname.slice("/storage/v1/object/upload/sign/".length);
+      const token = `sig-${signedUploadCalls.length + 1}`;
+      signedUploadCalls.push({ objPath, token });
+      return okJson({ url: `/storage/v1/object/upload/sign/${objPath}?token=${token}` });
+    }
+    if (parsedUrl.pathname.startsWith("/storage/v1/object/sign/")) {
+      const objPath = parsedUrl.pathname.slice("/storage/v1/object/sign/".length);
+      return okJson({ signedURL: `/object/sign/${objPath}?token=read-signed-600s` });
+    }
+    if (parsedUrl.pathname.startsWith("/storage/v1/object/list/")) {
+      const body = JSON.parse(init.body || "{}");
+      const folder = `${parsedUrl.pathname.slice("/storage/v1/object/list/customer-media/".length).replace(/\/$/, "")}/${body.prefix || ""}`.replace(/\/$/, "");
+      const matches = [];
+      for (const key of storedObjects.keys()) {
+        if (key.startsWith(`${licAId}/`) && key.includes(body.search || "")) {
+          matches.push({ name: path.posix.basename(key), metadata: { size: storedObjects.get(key).byteLength } });
+        }
+      }
+      return okJson(matches);
+    }
+    if (parsedUrl.pathname.startsWith("/storage/v1/object/")) {
+      if (m === "DELETE") {
+        const body = JSON.parse(init.body || "{}");
+        for (const p of body.prefixes || []) storedObjects.delete(p);
+        return okJson([]);
+      }
+      return okJson({});
+    }
+    const rpcBody = typeof init.body === "string" ? JSON.parse(init.body) : {};
+    if (u.includes("saas_validate_session")) {
+      const isCustB = rpcBody.p_session_token_hash === "hashB".padEnd(64, "b");
+      return okJson([{
+        valid: true,
+        license_id: isCustB ? licBId : licAId,
+        url_token_prefix: isCustB ? "tokB" : "tokA",
+        code_prefix: "BDAY-****",
+        customer_label: isCustB ? "Customer B" : "Customer A",
+        activation_status: "active",
+        max_generations: 5,
+        generations_used: licUsed,
+        device_label: "Browser",
+        websites: committedSites,
+      }]);
+    }
+    if (u.includes("saas_reserve_generation_slot")) {
+      licUsed += 1;
+      reservations.set(rpcBody.p_website_id, { licenseId: rpcBody.p_license_id, genNum: licUsed, status: "reserved" });
+      return okJson([{ ok: true, error_code: "RESERVED", generation_number: licUsed, max_generations: 5, generations_used: licUsed, generations_remaining: 5 - licUsed }]);
+    }
+    if (u.includes("saas_abort_generation")) {
+      const r = reservations.get(rpcBody.p_website_id);
+      if (r?.status === "reserved") {
+        r.status = "rolled_back";
+        licUsed = Math.max(0, licUsed - 1);
+        return okJson([{ rolled_back: true, generations_used: licUsed, generations_remaining: 5 - licUsed }]);
+      }
+      return okJson([{ rolled_back: false, generations_used: licUsed, generations_remaining: 5 - licUsed }]);
+    }
+    if (u.includes("saas_commit_generation")) {
+      const r = reservations.get(rpcBody.p_website_id);
+      r.status = "committed";
+      committedSites.push({ websiteId: rpcBody.p_website_id, publicSlug: rpcBody.p_public_slug, generationNumber: r.genNum });
+      for (const mItem of rpcBody.p_media_items || []) {
+        mediaMeta.set(`${rpcBody.p_public_slug}/${mItem.slot_key}`, {
+          storage_bucket: mItem.storage_bucket,
+          storage_path: mItem.storage_path,
+          mime_type: mItem.mime_type,
+        });
+      }
+      return okJson([{
+        ok: true, error_code: "COMMITTED", website_id: rpcBody.p_website_id, public_slug: rpcBody.p_public_slug,
+        generation_number: r.genNum, max_generations: 5, generations_used: licUsed, generations_remaining: 5 - licUsed,
+      }]);
+    }
+    if (u.includes("saas_read_media_meta")) {
+      const mRow = mediaMeta.get(`${rpcBody.p_slug}/${rpcBody.p_slot_key}`);
+      return okJson(mRow ? [mRow] : []);
+    }
+    return okJson({});
+  };
+
+  const repo = new SupabaseSaasRepository({
+    supabaseUrl: "https://example.supabase.co",
+    apiKey: fakeAnonKey,
+    serviceRoleKey: fakeServiceKey,
+    fetchImpl: supaFetch,
+  });
+  const svc = new SaasService(repo, { adminSecret: ADMIN_SECRET });
+
+  // Validate begin -> signed direct upload (>5MB photo + 15MB audio) -> commit with tiny metadata-only JSON (< 5KB)
+  const beginLarge = await svc.beginChunkedGeneration({
+    sessionToken: "valid-token-a",
+    payload: {
+      personName: "Ananya",
+      partnerName: "Karan",
+      cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+      mediaManifest: [
+        { kind: "slot", slotIndex: 0, fileName: "big-shot.png", mimeType: "image/png", size: 5 * 1024 * 1024 },
+        { kind: "music", fileName: "symphony.mp3", mimeType: "audio/mpeg", size: 15 * 1024 * 1024 },
+      ],
+    },
+  });
+  assert.equal(beginLarge.ok, true);
+  assert.equal(beginLarge.uploadGrants.length, 2);
+  assert.equal(beginLarge.uploadGrants[0].prefersTus, true, ">4MB photo should also select TUS");
+  assert.equal(beginLarge.uploadGrants[1].prefersTus, true, "15MB audio must select TUS");
+
+  // Simulate direct uploads directly into storedObjects
+  for (const g of beginLarge.uploadGrants) {
+    storedObjects.set(g.storagePath.replace(/^customer-media\//, ""), Buffer.alloc(g.byteSize, 1));
+  }
+
+  const directUploadsMeta = beginLarge.uploadGrants.map((g) => ({
+    kind: g.kind,
+    slotIndex: g.slotIndex,
+    slotKey: g.slotKey,
+    storagePath: g.storagePath,
+    fileName: g.fileName,
+    mimeType: g.contentType,
+    byteSize: g.byteSize,
+    title: g.title,
+    uploadTicket: g.uploadTicket,
+  }));
+  const commitPayloadBytes = Buffer.byteLength(JSON.stringify({ websiteId: beginLarge.websiteId, directUploads: directUploadsMeta }), "utf8");
+  assert.ok(commitPayloadBytes < 8192, `Vercel commit JSON body must stay tiny (< 8 KB), got ${commitPayloadBytes}`);
+
+  // Reject tampered / cross-customer storage path cleanly and refund credit atomically ONCE
+  const badTamper = await svc.commitChunkedGeneration({
+    sessionToken: "valid-token-a",
+    websiteId: beginLarge.websiteId,
+    payload: { personName: "Ananya", partnerName: "Karan", cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }] },
+    directUploads: [{ ...directUploadsMeta[0], storagePath: `${licBId}/${beginLarge.websiteId}/photo-01.png` }],
+  });
+  assert.equal(badTamper.ok, false);
+  assert.equal(badTamper.status, 403);
+  assert.equal(badTamper.rolledBack, true);
+  assert.equal(licUsed, 0, "Tampered path must restore reservation credit cleanly once");
+
+  // Retry cleanly with legitimate reservation + verified direct uploads -> publishes & redirects audio playback on Vercel
+  storedObjects.clear();
+  const beginValid = await svc.beginChunkedGeneration({
+    sessionToken: "valid-token-a",
+    payload: {
+      personName: "Ananya",
+      partnerName: "Karan",
+      cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+      mediaManifest: [{ kind: "music", fileName: "symphony.mp3", mimeType: "audio/mpeg", size: 15 * 1024 * 1024 }],
+    },
+  });
+  const musicGrant = beginValid.uploadGrants[0];
+  storedObjects.set(musicGrant.storagePath, Buffer.alloc(1024, 2));
+  const committedValid = await svc.commitChunkedGeneration({
+    sessionToken: "valid-token-a",
+    websiteId: beginValid.websiteId,
+    payload: { personName: "Ananya", partnerName: "Karan", cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }] },
+    directUploads: [{
+      kind: musicGrant.kind,
+      slotIndex: musicGrant.slotIndex,
+      slotKey: musicGrant.slotKey,
+      storagePath: musicGrant.storagePath,
+      fileName: musicGrant.fileName,
+      mimeType: musicGrant.contentType,
+      byteSize: musicGrant.byteSize,
+      title: musicGrant.title,
+      uploadTicket: musicGrant.uploadTicket,
+    }],
+  });
+  assert.equal(committedValid.ok, true);
+  assert.equal(licUsed, 1);
+
+  // Verify serverless audio playback endpoint returns 302 Location to short-lived signed Supabase CDN URL (bypassing 4.5MB limit)
+  const signedAudioRedirect = await svc.getPublishedMediaRedirectUrl(committedValid.publicSlug, "background-music");
+  assert.match(signedAudioRedirect.signedUrl, /token=read-signed-600s/);
+
+  // Reject cross-customer carryMedia reference cleanly and restore credit once
+  const beginCarryHack = await svc.beginChunkedGeneration({
+    sessionToken: "valid-token-a",
+    payload: { personName: "Ananya", partnerName: "Karan", cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }] },
+  });
+  const carryHack = await svc.commitChunkedGeneration({
+    sessionToken: "valid-token-a",
+    websiteId: beginCarryHack.websiteId,
+    payload: { personName: "Ananya", partnerName: "Karan", cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }] },
+    carryMedia: [{ kind: "music", sourceSlug: "other-customer-slug-999", sourceSlotKey: "background-music" }],
+  });
+  assert.equal(carryHack.ok, false);
+  assert.equal(carryHack.status, 403);
+  assert.equal(carryHack.rolledBack, true);
+  assert.equal(licUsed, 1);
+
+  // Unauthorized unauthenticated /api/websites/generate call rejected (401)
+  resetCachedSaasServiceForTest();
+  const origEnv = { ...process.env };
+  try {
+    process.env.VERCEL = "1";
+    process.env.SUPABASE_URL = "https://example.supabase.co";
+    process.env.SUPABASE_ANON_KEY = fakeAnonKey;
+    process.env.SUPABASE_SERVICE_ROLE_KEY = fakeServiceKey;
+    const unauthOut = await callHttp(generateWebsiteHandler, "POST", "/api/websites/generate?phase=begin", {
+      personName: "Hack",
+      partnerName: "X",
+      cards: [{ heading: "H", message: "M" }, { heading: "H2", message: "M2" }],
+    });
+    assert.equal(unauthOut.statusCode, 401);
+  } finally {
+    process.env = origEnv;
+    resetCachedSaasServiceForTest();
+  }
 });

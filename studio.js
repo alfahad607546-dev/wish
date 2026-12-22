@@ -19,6 +19,16 @@ import {
   getReviewScopeFromLocation,
   getScopedReviewStorageKey,
 } from "./publicSiteLoader.js";
+import { executeDirectUploadGrant } from "./directMediaUpload.js";
+
+function parsePublicMediaUrlRef(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  const m = /^\/api\/media\/([^/?#]+)\/([^/?#]+)/.exec(s);
+  if (m) {
+    return { sourceSlug: decodeURIComponent(m[1]), sourceSlotKey: decodeURIComponent(m[2]) };
+  }
+  return null;
+}
 
 const SLOT_METADATA = MEMORY_ZONES.flatMap((zone) =>
   zone.photos.map((photo) => ({
@@ -248,6 +258,12 @@ class StudioController {
     this.formErrorBanner = document.getElementById("form-error-banner");
     this.editLinkOptionsEl = document.getElementById("edit-link-options");
     this.regenerateSlugEl = document.getElementById("regenerate-slug-checkbox");
+    this.uploadProgressPanelEl = document.getElementById("upload-progress-panel");
+    this.uploadProgressLabelEl = document.getElementById("upload-progress-label");
+    this.uploadProgressPctEl = document.getElementById("upload-progress-pct");
+    this.uploadProgressFillEl = document.getElementById("upload-progress-fill");
+    this.cancelUploadBtn = document.getElementById("cancel-upload-btn");
+    this.activeUploadAbortController = null;
     this.resultCreditsText = document.getElementById("result-credits-text");
     this.resultEditBox = document.getElementById("result-edit-box");
 
@@ -1594,6 +1610,9 @@ class StudioController {
       this.handleSubmit(e, { explicitButtonClick: true });
     });
 
+    this.cancelUploadBtn?.addEventListener("click", () => {
+      this.activeUploadAbortController?.abort?.();
+    });
     document.getElementById("copy-public-btn")?.addEventListener("click", (e) => {
       this.copyInputValue(this.resultPublicUrlEl, e.currentTarget);
     });
@@ -1875,7 +1894,16 @@ class StudioController {
 
     this.isGenerating = true;
     this.submitBtn.disabled = true;
-    this.submitBtn.textContent = isSecretEditMode ? "Saving Changes…" : "Uploading & Generating Website…";
+    this.submitBtn.textContent = isSecretEditMode ? "Saving Changes…" : "Preparing Upload & Generating…";
+    const setUploadProgress = (visible, label = "", pct = 0) => {
+      if (!this.uploadProgressPanelEl) return;
+      this.uploadProgressPanelEl.hidden = !visible;
+      if (this.uploadProgressLabelEl && label) this.uploadProgressLabelEl.textContent = label;
+      const safePct = Math.max(0, Math.min(100, Math.round(Number(pct || 0))));
+      if (this.uploadProgressPctEl) this.uploadProgressPctEl.textContent = `${safePct}%`;
+      if (this.uploadProgressFillEl) this.uploadProgressFillEl.style.width = `${safePct}%`;
+    };
+    setUploadProgress(false);
 
     const readApiJson = async (res) => {
       const rawText = await res.text();
@@ -1901,9 +1929,8 @@ class StudioController {
     };
 
     try {
-      const payload = await this.encodePayloadMedia(textCheck.cleaned);
-
       if (isSecretEditMode) {
+        const payload = await this.encodePayloadMedia(textCheck.cleaned);
         const res = await fetch(`/api/edit?token=${encodeURIComponent(this.editToken)}&slug=${encodeURIComponent(this.editSlug || "")}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
@@ -1927,88 +1954,185 @@ class StudioController {
         return;
       }
 
-      // SaaS Permanent Snapshot Generation (single atomic request OR chunked begin -> upload -> commit/abort)
+      // Direct Browser-to-Supabase Storage SaaS Generation:
+      // Zero media bytes cross Vercel Functions (avoids 4.5 MB limit & preserves atomic single-refund credits).
       const genTokenQuery = this.requestedUrlToken ? `token=${encodeURIComponent(this.requestedUrlToken)}` : "";
-      const requestPayload = this.requestedUrlToken
-        ? { ...payload, expectedUrlToken: this.requestedUrlToken }
-        : payload;
-      const serialized = JSON.stringify(requestPayload);
-      const VERCEL_SAFE_CHUNK_BYTES = 1_800_000;
-      const hasMedia = payload.photos.length > 0 || Boolean(payload.portrait) || Boolean(payload.music);
+      const mediaManifest = [];
+      const fileBySlotKey = new Map();
+      const carryMedia = [];
 
-      let resultJson = null;
-      if (serialized.length <= VERCEL_SAFE_CHUNK_BYTES || !hasMedia) {
-        const res = await fetch(`/api/websites/generate${genTokenQuery ? `?${genTokenQuery}` : ""}`, {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: serialized,
-        });
-        resultJson = await readApiJson(res);
-        if (!res.ok || !resultJson.ok) {
-          this.showFormError((resultJson.errors || ["Generation failed cleanly."]).join(" "));
-          return;
-        }
-      } else {
-        const beginRes = await fetch(`/api/websites/generate?phase=begin${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...textCheck.cleaned, expectedUrlToken: this.requestedUrlToken || null }),
-        });
-        const beginJson = await readApiJson(beginRes);
-        if (!beginRes.ok || !beginJson.ok) {
-          this.showFormError((beginJson.errors || ["Could not reserve generation credit."]).join(" "));
-          return;
-        }
-
-        const websiteId = beginJson.websiteId;
-        const ops = [
-          ...payload.photos.filter((p) => p.action === "set").map((p) => ({ photos: [p] })),
-          ...(payload.portrait?.action === "set" ? [{ portrait: payload.portrait }] : []),
-          ...(payload.music?.action === "set" ? [{ music: payload.music }] : []),
-        ];
-        const uploadedMedia = [];
-        try {
-          for (const op of ops) {
-            const upRes = await fetch(`/api/websites/generate?phase=upload${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
-              method: "POST",
-              credentials: "same-origin",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ websiteId, item: op, expectedUrlToken: this.requestedUrlToken || null }),
+      for (const s of this.photoSlots) {
+        const slotKey = `photo-${String(s.slotIndex + 1).padStart(2, "0")}`;
+        if (s.action === "set" && s.file) {
+          const uploadEntry = {
+            kind: "slot",
+            slotIndex: s.slotIndex,
+            fileName: s.fileName || s.file.name || `${slotKey}.jpg`,
+            mimeType: s.mimeType || s.file.type || "image/jpeg",
+            size: Number(s.file.size || 0),
+            title: `Memory ${String(s.slotIndex + 1).padStart(2, "0")}`,
+          };
+          mediaManifest.push(uploadEntry);
+          fileBySlotKey.set(slotKey, { file: s.file, meta: uploadEntry });
+        } else if (s.action !== "remove" && s.existingUrl) {
+          const ref = parsePublicMediaUrlRef(s.existingUrl);
+          if (ref) {
+            carryMedia.push({
+              kind: "slot",
+              slotIndex: s.slotIndex,
+              sourceSlug: ref.sourceSlug,
+              sourceSlotKey: ref.sourceSlotKey,
+              fileName: s.fileName || `${slotKey}.jpg`,
+              title: `Memory ${String(s.slotIndex + 1).padStart(2, "0")}`,
             });
-            const upJson = await readApiJson(upRes);
-            if (!upRes.ok || !upJson.ok) {
-              throw new Error((upJson.errors || ["Media upload failed."]).join(" "));
-            }
-            uploadedMedia.push(upJson.uploaded);
           }
-
-          const commitRes = await fetch(`/api/websites/generate?phase=commit${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              websiteId,
-              payload: textCheck.cleaned,
-              uploadedMedia,
-              expectedUrlToken: this.requestedUrlToken || null,
-            }),
-          });
-          resultJson = await readApiJson(commitRes);
-          if (!commitRes.ok || !resultJson.ok) {
-            throw new Error((resultJson.errors || ["Failed to finalize website."]).join(" "));
-          }
-        } catch (chunkErr) {
-          await fetch(`/api/websites/generate?phase=abort${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ websiteId, expectedUrlToken: this.requestedUrlToken || null }),
-          }).catch(() => {});
-          this.showFormError(`${chunkErr.message} Generation credit was safely restored.`);
-          return;
         }
+      }
+
+      if (this.portraitState.action === "set" && this.portraitState.file) {
+        const portraitEntry = {
+          kind: "portrait",
+          fileName: this.portraitState.fileName || this.portraitState.file.name || "portrait.jpg",
+          mimeType: this.portraitState.mimeType || this.portraitState.file.type || "image/jpeg",
+          size: Number(this.portraitState.file.size || 0),
+        };
+        mediaManifest.push(portraitEntry);
+        fileBySlotKey.set("portrait-artwork", { file: this.portraitState.file, meta: portraitEntry });
+      } else if (this.portraitState.action !== "remove" && this.portraitState.existingUrl) {
+        const ref = parsePublicMediaUrlRef(this.portraitState.existingUrl);
+        if (ref) {
+          carryMedia.push({
+            kind: "portrait",
+            sourceSlug: ref.sourceSlug,
+            sourceSlotKey: ref.sourceSlotKey,
+            fileName: this.portraitState.fileName || "portrait.jpg",
+          });
+        }
+      }
+
+      if (this.musicState.action === "set" && this.musicState.file) {
+        const musicEntry = {
+          kind: "music",
+          fileName: this.musicState.fileName || this.musicState.file.name || "music.mp3",
+          mimeType: this.musicState.mimeType || this.musicState.file.type || "audio/mpeg",
+          size: Number(this.musicState.file.size || 0),
+        };
+        mediaManifest.push(musicEntry);
+        fileBySlotKey.set("background-music", { file: this.musicState.file, meta: musicEntry });
+      } else if (this.musicState.action !== "remove" && this.musicState.existingUrl) {
+        const ref = parsePublicMediaUrlRef(this.musicState.existingUrl);
+        if (ref) {
+          carryMedia.push({
+            kind: "music",
+            sourceSlug: ref.sourceSlug,
+            sourceSlotKey: ref.sourceSlotKey,
+            fileName: this.musicState.fileName || "custom-music.mp3",
+          });
+        }
+      }
+
+      const beginRes = await fetch(`/api/websites/generate?phase=begin${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...textCheck.cleaned,
+          mediaManifest,
+          expectedUrlToken: this.requestedUrlToken || null,
+        }),
+      });
+      const beginJson = await readApiJson(beginRes);
+      if (!beginRes.ok || !beginJson.ok) {
+        this.showFormError((beginJson.errors || ["Could not reserve generation credit."]).join(" "));
+        return;
+      }
+
+      const websiteId = beginJson.websiteId;
+      const grants = Array.isArray(beginJson.uploadGrants) ? beginJson.uploadGrants : [];
+      const totalBytes = grants.reduce((acc, g) => acc + Math.max(1, Number(g.byteSize || 0)), 0);
+      let completedBytes = 0;
+
+      this.activeUploadAbortController = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const directUploads = [];
+      let resultJson = null;
+
+      try {
+        if (grants.length > 0) {
+          setUploadProgress(true, `Uploading 0 of ${grants.length} media files…`, 0);
+        }
+
+        for (let idx = 0; idx < grants.length; idx += 1) {
+          const grant = grants[idx];
+          const local = fileBySlotKey.get(grant.slotKey);
+          if (!local?.file) {
+            throw new Error(`Selected file missing for ${grant.slotKey}.`);
+          }
+          const fileBytes = Math.max(1, Number(local.file.size || grant.byteSize || 1));
+          const modeLabel = grant.prefersTus ? "Resumable Upload" : "Direct Upload";
+          this.submitBtn.textContent = `Uploading ${idx + 1}/${grants.length}…`;
+
+          await executeDirectUploadGrant({
+            file: local.file,
+            grant,
+            signal: this.activeUploadAbortController?.signal || null,
+            onProgress: ({ loaded }) => {
+              const overall = totalBytes > 0 ? ((completedBytes + loaded) / totalBytes) * 100 : 100;
+              setUploadProgress(
+                true,
+                `${modeLabel}: ${grant.fileName || grant.slotKey} (${idx + 1}/${grants.length})`,
+                overall
+              );
+            },
+          });
+
+          completedBytes += fileBytes;
+          directUploads.push({
+            kind: grant.kind,
+            slotIndex: grant.slotIndex,
+            slotKey: grant.slotKey,
+            storagePath: grant.storagePath,
+            fileName: grant.fileName,
+            mimeType: grant.contentType || local.meta?.mimeType,
+            byteSize: Number(local.file.size || grant.byteSize || 1),
+            title: grant.title,
+            uploadTicket: grant.uploadTicket,
+          });
+        }
+
+        this.submitBtn.textContent = "Finalizing Website…";
+        if (grants.length > 0) {
+          setUploadProgress(true, "Finalizing website snapshot…", 100);
+        }
+
+        const commitRes = await fetch(`/api/websites/generate?phase=commit${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            websiteId,
+            payload: textCheck.cleaned,
+            directUploads,
+            carryMedia,
+            expectedUrlToken: this.requestedUrlToken || null,
+          }),
+        });
+        resultJson = await readApiJson(commitRes);
+        if (!commitRes.ok || !resultJson.ok) {
+          throw new Error((resultJson.errors || ["Failed to finalize website."]).join(" "));
+        }
+      } catch (uploadErr) {
+        await fetch(`/api/websites/generate?phase=abort${genTokenQuery ? `&${genTokenQuery}` : ""}`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ websiteId, expectedUrlToken: this.requestedUrlToken || null }),
+        }).catch(() => {});
+        const msgPrefix = uploadErr?.code === "UPLOAD_CANCELLED" ? "Upload cancelled." : uploadErr?.message || "Media upload failed.";
+        this.showFormError(`${msgPrefix} Generation credit was safely restored.`);
+        return;
+      } finally {
+        this.activeUploadAbortController = null;
+        setUploadProgress(false);
       }
 
       if (this.activeLicense) {

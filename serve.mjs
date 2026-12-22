@@ -366,10 +366,43 @@ export function createRequestHandler(
       }
 
       // ── SaaS Atomic Website Generation API ─────────────────────────────────
-      if ((relPath === "/api/websites/generate" || relPath === "/api/generate-website") && method === "POST") {
+      if ((relPath === "/api/websites/generate" || relPath === "/api/generate-website") && (method === "POST" || method === "PUT")) {
         if (!activeSaas) return sendJson(res, 503, { ok: false, errors: ["SaaS service unavailable."] });
         const token = extractCustomerSessionToken(req);
         const phase = (reqUrl.searchParams.get("phase") || "single").toLowerCase();
+        if (phase === "direct-upload") {
+          let rawBytes = null;
+          if (Buffer.isBuffer(req.body)) {
+            rawBytes = req.body;
+          } else if (req.body instanceof Uint8Array) {
+            rawBytes = Buffer.from(req.body);
+          } else {
+            const chunks = [];
+            let total = 0;
+            for await (const ch of req) {
+              const b = Buffer.isBuffer(ch) ? ch : Buffer.from(ch);
+              total += b.length;
+              if (total > 26 * 1024 * 1024) {
+                return sendJson(res, 413, { ok: false, errors: ["Uploaded media exceeds maximum 25 MB limit."] });
+              }
+              chunks.push(b);
+            }
+            rawBytes = Buffer.concat(chunks);
+          }
+          const uploadToken = String(reqUrl.searchParams.get("uploadToken") || "").trim();
+          const expectedUrlToken = String(reqUrl.searchParams.get("token") || "").trim() || null;
+          const r = await activeSaas.acceptDirectLocalUpload({
+            sessionToken: token,
+            expectedUrlToken,
+            uploadToken,
+            bytes: rawBytes,
+            mimeType: req.headers?.["content-type"] || "application/octet-stream",
+          });
+          return sendJson(res, r.status || (r.ok ? 200 : 400), r);
+        }
+        if (method !== "POST") {
+          return sendJson(res, 405, { ok: false, errors: ["Method not allowed."] });
+        }
         let body;
         try {
           body = await readJsonBody(req);
@@ -395,6 +428,8 @@ export function createRequestHandler(
             websiteId: body.websiteId,
             payload: body.payload,
             uploadedMedia: body.uploadedMedia || [],
+            directUploads: body.directUploads || [],
+            carryMedia: body.carryMedia || [],
           });
           return sendJson(res, r.status || (r.ok ? 201 : 400), r);
         }

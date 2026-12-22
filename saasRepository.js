@@ -89,6 +89,7 @@ export class MockSaasRepository {
     this.linkByWebsiteId = new Map();
     this.reservations = new Map();
     this.mediaByKey = new Map();
+    this.uploadGrants = new Map();
     this.attemptLimitsByScope = new Map();
     this._activationLocks = new Map();
     this._loaded = false;
@@ -598,6 +599,99 @@ export class MockSaasRepository {
     }
     this.mediaByKey.set(`${websiteId}/${slotKey}`, { meta, bytes: buf });
     return { ...meta };
+  }
+
+  async createDirectUploadAuthorization({ licenseId, websiteId, slotKey, mediaKind, ext = "", mimeType, fileName, byteSize }) {
+    await this.ensureLoaded();
+    const storagePath = buildSaasStoragePath(licenseId, websiteId, slotKey, ext);
+    const token = `locup-${crypto.randomUUID()}`;
+    this.uploadGrants.set(token, {
+      licenseId,
+      websiteId,
+      slotKey,
+      mediaKind,
+      ext,
+      storageBucket: SAAS_STORAGE_BUCKET,
+      storagePath,
+      mimeType: mimeType || "application/octet-stream",
+      fileName: fileName || `${slotKey}${ext}`,
+      byteSize: Number(byteSize || 0),
+      expiresAt: Date.now() + 2 * 3600 * 1000,
+    });
+    return {
+      uploadMode: "local-direct",
+      slotKey,
+      mediaKind,
+      storageBucket: SAAS_STORAGE_BUCKET,
+      storagePath,
+      signedUrl: `/api/websites/generate?phase=direct-upload&uploadToken=${encodeURIComponent(token)}`,
+      tusEndpoint: null,
+      token,
+      contentType: mimeType || "application/octet-stream",
+      byteSize: Number(byteSize || 0),
+    };
+  }
+
+  async acceptDirectLocalUpload({ uploadToken, licenseId, websiteId, bytes }) {
+    await this.ensureLoaded();
+    const grant = this.uploadGrants.get(String(uploadToken || ""));
+    if (!grant || grant.expiresAt <= Date.now()) {
+      const err = new Error("Upload authorization expired or invalid.");
+      err.statusCode = 403;
+      throw err;
+    }
+    if (grant.licenseId !== licenseId || (websiteId && grant.websiteId !== websiteId)) {
+      const err = new Error("Cross-customer upload rejected.");
+      err.statusCode = 403;
+      throw err;
+    }
+    const saved = await this.uploadPermanentMedia({
+      licenseId: grant.licenseId,
+      websiteId: grant.websiteId,
+      slotKey: grant.slotKey,
+      mediaKind: grant.mediaKind,
+      ext: grant.ext,
+      mimeType: grant.mimeType,
+      fileName: grant.fileName,
+      bytes,
+    });
+    return saved;
+  }
+
+  async verifyUploadedMediaObject({ licenseId, websiteId, slotKey, storagePath }) {
+    await this.ensureLoaded();
+    const rec = this.mediaByKey.get(`${websiteId}/${slotKey}`);
+    return Boolean(rec && rec.meta?.licenseId === licenseId && rec.meta?.storagePath === storagePath && rec.bytes?.length > 0);
+  }
+
+  async copyOwnedMediaObject({ sourcePublicSlug, sourceSlotKey, expectedLicenseId, targetWebsiteId, targetSlotKey, ext = "", fileName = "" }) {
+    await this.ensureLoaded();
+    const link = this.linkBySlug.get(String(sourcePublicSlug || "").trim());
+    if (!link || link.licenseId !== expectedLicenseId) return null;
+    const srcSite = this.websitesById.get(link.websiteId);
+    if (!srcSite || srcSite.licenseId !== expectedLicenseId) return null;
+    const srcRec = this.mediaByKey.get(`${srcSite.id}/${sourceSlotKey}`);
+    if (!srcRec) return null;
+    let bytes = srcRec.bytes;
+    if (!bytes && this.persistenceDir && srcRec.meta?.storagePath) {
+      bytes = await fs.readFile(path.join(this.persistenceDir, SAAS_STORAGE_BUCKET, srcRec.meta.storagePath)).catch(() => null);
+    }
+    if (!bytes) return null;
+    const targetExt = ext || path.posix.extname(srcRec.meta.storagePath || "") || "";
+    return this.uploadPermanentMedia({
+      licenseId: expectedLicenseId,
+      websiteId: targetWebsiteId,
+      slotKey: targetSlotKey,
+      mediaKind: srcRec.meta.mediaKind || "image",
+      ext: targetExt,
+      mimeType: srcRec.meta.mimeType || "application/octet-stream",
+      fileName: fileName || srcRec.meta.fileName || `${targetSlotKey}${targetExt}`,
+      bytes,
+    });
+  }
+
+  async createPublishedMediaSignedUrl() {
+    return null;
   }
 
   async deletePermanentMediaPrefix({ licenseId, websiteId }) {
@@ -1639,6 +1733,173 @@ export class SupabaseSaasRepository {
         });
       }
     }
+  }
+
+  async createDirectUploadAuthorization({
+    licenseId,
+    websiteId,
+    slotKey,
+    mediaKind,
+    ext = "",
+    mimeType,
+    fileName,
+    byteSize = 0,
+    sessionTokenHash = "",
+  }) {
+    const storagePath = buildSaasStoragePath(licenseId, websiteId, slotKey, ext);
+    const scopedClient = this._makeStorageClient(sessionTokenHash);
+    const authMode = this.serviceRoleKey ? "service_role" : sessionTokenHash ? "anon_session_header" : "anon";
+    const { data, error } = await scopedClient.storage.from(this.bucketName).createSignedUploadUrl(storagePath, {
+      upsert: true,
+    });
+    if (error || !data?.signedUrl || !data?.token) {
+      const status = Number(error?.statusCode || error?.status) || 500;
+      const rawMessage = redactDiagnosticText(String(error?.message || "Could not create signed upload URL"));
+      console.error("[supabase:storage]", {
+        op: "create_signed_upload_url",
+        bucket: this.bucketName,
+        slotKey,
+        mediaKind,
+        mimeType: mimeType || "application/octet-stream",
+        byteSize: Number(byteSize || 0),
+        authMode,
+        status,
+        code: error?.code || null,
+        message: rawMessage,
+      });
+      const isRlsDenied =
+        /row-level security policy/i.test(rawMessage) || status === 403 || String(error?.code || "") === "42501";
+      if (isRlsDenied && !this.serviceRoleKey) {
+        const diagErr = this._diag("Supabase Storage upload authorization failed", {
+          ...error,
+          message:
+            `${rawMessage}. Configure server-side SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables ` +
+            `or install the customer-media Storage INSERT policy cleanly.`,
+        });
+        diagErr.statusCode = 403;
+        throw diagErr;
+      }
+      const diagErr = this._diag("Supabase Storage upload authorization failed", error || { message: rawMessage });
+      if (status >= 400 && status < 600) diagErr.statusCode = status;
+      throw diagErr;
+    }
+
+    return {
+      uploadMode: "supabase-signed",
+      slotKey,
+      mediaKind,
+      storageBucket: this.bucketName,
+      storagePath,
+      signedUrl: data.signedUrl,
+      tusEndpoint: `${this.baseUrl}/storage/v1/upload/resumable`,
+      token: data.token,
+      contentType: mimeType || "application/octet-stream",
+      byteSize: Number(byteSize || 0),
+      fileName: fileName || `${slotKey}${ext}`,
+    };
+  }
+
+  async verifyUploadedMediaObject({ licenseId, websiteId, storagePath, sessionTokenHash = "" }) {
+    const folder = `${licenseId}/${websiteId}`;
+    if (!String(storagePath || "").startsWith(`${folder}/`)) return false;
+    const expectedName = path.posix.basename(storagePath);
+    const scopedClient = this._makeStorageClient(sessionTokenHash, { idempotent: true });
+    const { data: listed, error } = await scopedClient.storage.from(this.bucketName).list(folder, {
+      limit: 50,
+      search: expectedName,
+    });
+    if (error || !Array.isArray(listed)) return false;
+    return listed.some((entry) => entry?.name === expectedName);
+  }
+
+  async copyOwnedMediaObject({
+    sourcePublicSlug,
+    sourceSlotKey,
+    expectedLicenseId,
+    targetWebsiteId,
+    targetSlotKey,
+    ext = "",
+    fileName = "",
+    sessionTokenHash = "",
+  }) {
+    if (!isSafeIdentifier(sourcePublicSlug) || !isSafeIdentifier(sourceSlotKey)) return null;
+    const { data: metaRows, error: metaErr } = await this.readClient.rpc("saas_read_media_meta", {
+      p_slug: sourcePublicSlug,
+      p_slot_key: sourceSlotKey,
+    });
+    if (metaErr || !metaRows) return null;
+    const mediaRow = Array.isArray(metaRows) ? metaRows[0] : metaRows;
+    if (!mediaRow?.storage_path) return null;
+    if (!String(mediaRow.storage_path).startsWith(`${expectedLicenseId}/`)) {
+      return null;
+    }
+
+    const bucket = mediaRow.storage_bucket || this.bucketName;
+    const srcExt = ext || path.posix.extname(mediaRow.storage_path) || "";
+    const targetPath = buildSaasStoragePath(expectedLicenseId, targetWebsiteId, targetSlotKey, srcExt);
+    const storageClient = this._makeStorageClient(sessionTokenHash);
+
+    const { error: copyErr } = await storageClient.storage.from(bucket).copy(mediaRow.storage_path, targetPath);
+    if (copyErr) {
+      const { data: dlData, error: dlErr } = await storageClient.storage.from(bucket).download(mediaRow.storage_path);
+      if (dlErr || !dlData) return null;
+      const buf = Buffer.from(await dlData.arrayBuffer());
+      return this.uploadPermanentMedia({
+        licenseId: expectedLicenseId,
+        websiteId: targetWebsiteId,
+        slotKey: targetSlotKey,
+        mediaKind: mediaRow.mime_type?.startsWith("audio/") ? "audio" : mediaRow.mime_type?.startsWith("video/") ? "video" : "image",
+        ext: srcExt,
+        mimeType: mediaRow.mime_type || dlData.type || "application/octet-stream",
+        fileName: fileName || `${targetSlotKey}${srcExt}`,
+        bytes: buf,
+        sessionTokenHash,
+      });
+    }
+
+    // Download size metadata via list() cleanly without buffering full object in Vercel memory
+    let byteSize = 1;
+    const folder = `${expectedLicenseId}/${targetWebsiteId}`;
+    const targetName = path.posix.basename(targetPath);
+    const { data: listed } = await storageClient.storage.from(bucket).list(folder, { limit: 20, search: targetName });
+    const found = Array.isArray(listed) ? listed.find((i) => i?.name === targetName) : null;
+    if (found?.metadata?.size) byteSize = Math.max(1, Number(found.metadata.size));
+
+    return {
+      websiteId: targetWebsiteId,
+      licenseId: expectedLicenseId,
+      slotKey: targetSlotKey,
+      mediaKind: mediaRow.mime_type?.startsWith("audio/") ? "audio" : mediaRow.mime_type?.startsWith("video/") ? "video" : "image",
+      storageBucket: bucket,
+      storagePath: targetPath,
+      mimeType: mediaRow.mime_type || "application/octet-stream",
+      fileName: fileName || targetName,
+      byteSize,
+    };
+  }
+
+  async createPublishedMediaSignedUrl({ publicSlug, slotKey, expiresInSec = 600, redirectAllTypes = false }) {
+    if (!isSafeIdentifier(publicSlug) || !isSafeIdentifier(slotKey)) return null;
+    const { data: metaRows, error: metaErr } = await this.readClient.rpc("saas_read_media_meta", {
+      p_slug: publicSlug,
+      p_slot_key: slotKey,
+    });
+    if (metaErr || !metaRows) return null;
+    const mediaRow = Array.isArray(metaRows) ? metaRows[0] : metaRows;
+    if (!mediaRow?.storage_path) return null;
+    const mime = String(mediaRow.mime_type || "application/octet-stream").toLowerCase();
+    const isStreamingOrLarge = redirectAllTypes || mime.startsWith("audio/") || mime.startsWith("video/");
+    if (!isStreamingOrLarge) return null;
+
+    const storageClient = this._makeStorageClient("", { idempotent: true });
+    const { data, error } = await storageClient.storage
+      .from(mediaRow.storage_bucket || this.bucketName)
+      .createSignedUrl(mediaRow.storage_path, expiresInSec);
+    if (error || !data?.signedUrl) return null;
+    return {
+      signedUrl: data.signedUrl,
+      mimeType: mediaRow.mime_type || "application/octet-stream",
+    };
   }
 
   async commitGeneration({ websiteId, licenseId, displayName, partnerName, snapshotConfig, publicSlug, mediaItems = [] }) {

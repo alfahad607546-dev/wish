@@ -6,6 +6,7 @@
  * - Enforces strict per-license isolation, atomic generation credits, idempotent clicks, and rollback on upload error.
  */
 import crypto from "node:crypto";
+import path from "node:path";
 import { generateSecureSecretToken, hashSecretToken, timingSafeHashMatch } from "./customerRepository.js";
 import { decodeBase64Payload } from "./customizationService.js";
 import {
@@ -15,6 +16,7 @@ import {
   validateHallMediaInput,
   validatePhotoInput,
 } from "./mediaValidation.js";
+import { buildSaasStoragePath, SAAS_STORAGE_BUCKET } from "./saasRepository.js";
 
 const LICENSE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 export const SAAS_CUSTOMER_COOKIE = "olw_saas_session";
@@ -948,6 +950,154 @@ export class SaasService {
     }
   }
 
+  _getUploadTicketKey() {
+    const rawAdmin =
+      typeof this._adminSecretOrFn === "function"
+        ? String(this._adminSecretOrFn() || "")
+        : String(this._adminSecretOrFn || "");
+    const parts = [
+      "olw-upload-ticket-v1",
+      rawAdmin,
+      String(this.repo?.serviceRoleKey || ""),
+      String(this.repo?.anonKey || ""),
+      String(process.env.ADMIN_ACCESS_SECRET || ""),
+      String(process.env.SUPABASE_SERVICE_ROLE_KEY || ""),
+      String(process.env.SUPABASE_ANON_KEY || ""),
+    ];
+    return crypto.createHash("sha256").update(parts.join("|")).digest();
+  }
+
+  _signUploadTicket({ sessionTokenHash, licenseId, websiteId, slotKey, storagePath, mimeType, byteSize, expMs }) {
+    const body = Buffer.from(
+      JSON.stringify({
+        s: sessionTokenHash,
+        l: licenseId,
+        w: websiteId,
+        k: slotKey,
+        p: storagePath,
+        m: mimeType,
+        z: Number(byteSize || 0),
+        e: Number(expMs),
+      })
+    ).toString("base64url");
+    const sig = crypto.createHmac("sha256", this._getUploadTicketKey()).update(body).digest("base64url");
+    return `${body}.${sig}`;
+  }
+
+  _verifyUploadTicket(ticket, expected = {}) {
+    const raw = String(ticket || "").trim();
+    const dot = raw.indexOf(".");
+    if (dot <= 0) return { ok: false, error: "Invalid upload authorization ticket." };
+    const body = raw.slice(0, dot);
+    const sig = raw.slice(dot + 1);
+    const expectedSig = crypto.createHmac("sha256", this._getUploadTicketKey()).update(body).digest("base64url");
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { ok: false, error: "Tampered or invalid upload authorization ticket." };
+    }
+    let claims;
+    try {
+      claims = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    } catch {
+      return { ok: false, error: "Corrupted upload authorization ticket." };
+    }
+    if (!claims || Date.now() > Number(claims.e || 0)) {
+      return { ok: false, error: "Upload authorization expired." };
+    }
+    if (
+      claims.s !== expected.sessionTokenHash ||
+      claims.l !== expected.licenseId ||
+      claims.w !== expected.websiteId ||
+      claims.k !== expected.slotKey ||
+      claims.p !== expected.storagePath
+    ) {
+      return { ok: false, error: "Upload authorization does not match customer or target object path." };
+    }
+    return { ok: true, claims };
+  }
+
+  _validateMediaManifest(manifest = []) {
+    const errors = [];
+    const items = [];
+    const seenSlots = new Set();
+    for (const raw of Array.isArray(manifest) ? manifest : []) {
+      if (!raw || typeof raw !== "object") continue;
+      const kind = String(raw.kind || "").trim().toLowerCase();
+      const size = Number(raw.size || 0);
+      const fileName = String(raw.fileName || "").trim();
+      const mimeType = String(raw.mimeType || "").trim().toLowerCase();
+
+      if (kind === "slot") {
+        const slotIndex = Number(raw.slotIndex);
+        if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= PHOTO_SLOT_COUNT) {
+          errors.push(`Invalid photo/video slot index: ${raw.slotIndex}`);
+          continue;
+        }
+        const slotKey = `photo-${String(slotIndex + 1).padStart(2, "0")}`;
+        if (seenSlots.has(slotKey)) continue;
+        const check = validateHallMediaInput({ fileName: fileName || `slot-${slotIndex + 1}`, mimeType, size });
+        if (!check.valid) {
+          errors.push(`Gallery Slot ${slotIndex + 1}: ${check.error}`);
+          continue;
+        }
+        seenSlots.add(slotKey);
+        items.push({
+          kind: "slot",
+          slotIndex,
+          slotKey,
+          mediaKind: check.mediaKind || "image",
+          ext: check.ext || "",
+          mimeType: check.mimeType,
+          fileName: check.safeName,
+          byteSize: size,
+          title: String(raw.title || `Memory ${String(slotIndex + 1).padStart(2, "0")}`).slice(0, 48),
+        });
+      } else if (kind === "portrait") {
+        if (seenSlots.has("portrait-artwork")) continue;
+        const check = validatePhotoInput({ fileName: fileName || "portrait.jpg", mimeType, size });
+        if (!check.valid) {
+          errors.push(`Personal Portrait: ${check.error}`);
+          continue;
+        }
+        seenSlots.add("portrait-artwork");
+        items.push({
+          kind: "portrait",
+          slotIndex: null,
+          slotKey: "portrait-artwork",
+          mediaKind: "image",
+          ext: check.ext || ".jpg",
+          mimeType: check.mimeType,
+          fileName: check.safeName,
+          byteSize: size,
+          title: "Personal Portrait",
+        });
+      } else if (kind === "music") {
+        if (seenSlots.has("background-music")) continue;
+        const check = validateAudioInput({ fileName: fileName || "music.mp3", mimeType, size });
+        if (!check.valid) {
+          errors.push(`Background Music: ${check.error}`);
+          continue;
+        }
+        seenSlots.add("background-music");
+        items.push({
+          kind: "music",
+          slotIndex: null,
+          slotKey: "background-music",
+          mediaKind: "audio",
+          ext: check.ext || ".mp3",
+          mimeType: check.mimeType,
+          fileName: check.safeName,
+          byteSize: size,
+          title: "Background Music",
+        });
+      } else {
+        errors.push("Unsupported media manifest kind.");
+      }
+    }
+    return { errors, items };
+  }
+
   async beginChunkedGeneration({ sessionToken, expectedUrlToken = null, payload = {} } = {}) {
     const auth = await this.validateCustomerSession(sessionToken, {
       expectedUrlToken: expectedUrlToken || payload?.expectedUrlToken || null,
@@ -959,8 +1109,14 @@ export class SaasService {
     if (!textCheck.valid) {
       return { ok: false, status: 400, errors: textCheck.errors };
     }
+    const manifestCheck = this._validateMediaManifest(payload.mediaManifest || []);
+    if (manifestCheck.errors.length > 0) {
+      return { ok: false, status: 400, errors: manifestCheck.errors };
+    }
+
+    const licenseId = auth.license.id;
     const websiteId = crypto.randomUUID();
-    const reserve = await this.repo.reserveGenerationSlot({ licenseId: auth.license.id, websiteId });
+    const reserve = await this.repo.reserveGenerationSlot({ licenseId, websiteId });
     if (!reserve.ok) {
       return {
         ok: false,
@@ -971,6 +1127,58 @@ export class SaasService {
         errors: [reserve.errorMessage],
       };
     }
+
+    const uploadGrants = [];
+    if (manifestCheck.items.length > 0) {
+      const expMs = Date.now() + 15 * 60 * 1000;
+      try {
+        for (const item of manifestCheck.items) {
+          const authGrant = await this.repo.createDirectUploadAuthorization({
+            licenseId,
+            websiteId,
+            slotKey: item.slotKey,
+            mediaKind: item.mediaKind,
+            ext: item.ext,
+            mimeType: item.mimeType,
+            fileName: item.fileName,
+            byteSize: item.byteSize,
+            sessionTokenHash: auth.sessionTokenHash,
+          });
+          const expectedPath = buildSaasStoragePath(licenseId, websiteId, item.slotKey, item.ext);
+          const uploadTicket = this._signUploadTicket({
+            sessionTokenHash: auth.sessionTokenHash,
+            licenseId,
+            websiteId,
+            slotKey: item.slotKey,
+            storagePath: expectedPath,
+            mimeType: item.mimeType,
+            byteSize: item.byteSize,
+            expMs,
+          });
+          uploadGrants.push({
+            ...authGrant,
+            kind: item.kind,
+            slotIndex: item.slotIndex,
+            title: item.title,
+            ext: item.ext,
+            fileName: item.fileName,
+            byteSize: item.byteSize,
+            prefersTus: item.mediaKind === "audio" || item.byteSize > 4 * 1024 * 1024,
+            uploadTicket,
+          });
+        }
+      } catch (err) {
+        await this.repo.abortGeneration({ websiteId, licenseId }).catch(() => {});
+        return {
+          ok: false,
+          status: err?.statusCode || 500,
+          code: "UPLOAD_AUTH_FAILED",
+          rolledBack: true,
+          errors: [err?.publicMessage || err?.message || "Could not authorize media uploads. Generation credit restored."],
+        };
+      }
+    }
+
     return {
       ok: true,
       status: 200,
@@ -978,7 +1186,39 @@ export class SaasService {
       generationNumber: reserve.generationNumber,
       generationsUsed: reserve.generationsUsed,
       generationsRemaining: reserve.generationsRemaining,
+      uploadGrants,
     };
+  }
+
+  async acceptDirectLocalUpload({ sessionToken, expectedUrlToken = null, uploadToken, websiteId = null, bytes, mimeType } = {}) {
+    const auth = await this.validateCustomerSession(sessionToken, {
+      expectedUrlToken: expectedUrlToken || null,
+    });
+    if (!auth) {
+      return { ok: false, status: 401, errors: ["Valid active license session required."] };
+    }
+    if (typeof this.repo?.acceptDirectLocalUpload !== "function") {
+      return { ok: false, status: 400, errors: ["Direct uploads must target Supabase Storage in production."] };
+    }
+    if (!bytes || !bytes.length) {
+      return { ok: false, status: 400, errors: ["Empty direct upload payload."] };
+    }
+    try {
+      const saved = await this.repo.acceptDirectLocalUpload({
+        uploadToken,
+        licenseId: auth.license.id,
+        websiteId,
+        bytes,
+        mimeType,
+      });
+      return { ok: true, status: 200, uploaded: saved };
+    } catch (err) {
+      return {
+        ok: false,
+        status: err?.statusCode || 403,
+        errors: [err?.publicMessage || err?.message || "Direct local upload rejected."],
+      };
+    }
   }
 
   async uploadChunkedMedia({ sessionToken, expectedUrlToken = null, websiteId, item = {} } = {}) {
@@ -1030,24 +1270,161 @@ export class SaasService {
     }
   }
 
-  async commitChunkedGeneration({ sessionToken, expectedUrlToken = null, websiteId, payload = {}, uploadedMedia = [] } = {}) {
+  async commitChunkedGeneration({
+    sessionToken,
+    expectedUrlToken = null,
+    websiteId,
+    payload = {},
+    uploadedMedia = [],
+    directUploads = [],
+    carryMedia = [],
+  } = {}) {
     const auth = await this.validateCustomerSession(sessionToken, {
       expectedUrlToken: expectedUrlToken || payload?.expectedUrlToken || null,
     });
     if (!auth || !websiteId) {
       return { ok: false, status: 401, errors: ["Valid session and websiteId required."] };
     }
+    const rollbackAndFail = async (status, message) => {
+      await this.repo
+        .deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash })
+        .catch(() => {});
+      const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => ({}));
+      return {
+        ok: false,
+        status,
+        code: "GENERATION_ROLLED_BACK",
+        rolledBack: Boolean(rb?.rolledBack),
+        generationsUsed: rb?.generationsUsed,
+        generationsRemaining: rb?.generationsRemaining,
+        errors: [message],
+      };
+    };
+
     const textCheck = validateCustomizationFields(payload);
     if (!textCheck.valid) {
-      await this.abortChunkedGeneration({
-        sessionToken,
-        expectedUrlToken: expectedUrlToken || payload?.expectedUrlToken || null,
-        websiteId,
-      });
-      return { ok: false, status: 400, errors: textCheck.errors };
+      return rollbackAndFail(400, textCheck.errors.join(" "));
     }
+
+    const finalMediaItems = Array.isArray(uploadedMedia) ? [...uploadedMedia] : [];
+    const seenFinalKeys = new Set(finalMediaItems.map((m) => m?.slotKey).filter(Boolean));
+
+    // Verify every direct-to-Storage upload using HMAC uploadTicket + canonical server-side path + Storage check
+    for (const item of Array.isArray(directUploads) ? directUploads : []) {
+      if (!item || typeof item !== "object") continue;
+      const manifestCheck = this._validateMediaManifest([
+        {
+          kind: item.kind,
+          slotIndex: item.slotIndex,
+          fileName: item.fileName,
+          mimeType: item.mimeType,
+          size: item.byteSize,
+          title: item.title,
+        },
+      ]);
+      if (manifestCheck.errors.length > 0 || manifestCheck.items.length === 0) {
+        return rollbackAndFail(400, manifestCheck.errors.join(" ") || "Invalid uploaded media metadata.");
+      }
+      const checked = manifestCheck.items[0];
+      const expectedPath = buildSaasStoragePath(auth.license.id, websiteId, checked.slotKey, checked.ext);
+      if (String(item.storagePath || "") !== expectedPath) {
+        return rollbackAndFail(403, "Rejected unauthorized or mismatched storage path.");
+      }
+      const ticketCheck = this._verifyUploadTicket(item.uploadTicket, {
+        sessionTokenHash: auth.sessionTokenHash,
+        licenseId: auth.license.id,
+        websiteId,
+        slotKey: checked.slotKey,
+        storagePath: expectedPath,
+      });
+      if (!ticketCheck.ok) {
+        return rollbackAndFail(403, ticketCheck.error);
+      }
+      if (typeof this.repo?.verifyUploadedMediaObject === "function") {
+        const exists = await this.repo.verifyUploadedMediaObject({
+          licenseId: auth.license.id,
+          websiteId,
+          slotKey: checked.slotKey,
+          storagePath: expectedPath,
+          sessionTokenHash: auth.sessionTokenHash,
+        });
+        if (!exists) {
+          return rollbackAndFail(400, `Uploaded file for ${checked.slotKey} was not found in Storage. Generation credit was restored.`);
+        }
+      }
+      if (!seenFinalKeys.has(checked.slotKey)) {
+        seenFinalKeys.add(checked.slotKey);
+        finalMediaItems.push({
+          websiteId,
+          licenseId: auth.license.id,
+          slotKey: checked.slotKey,
+          kind: checked.kind,
+          slotIndex: checked.slotIndex,
+          title: checked.title,
+          mediaKind: checked.mediaKind,
+          storageBucket: SAAS_STORAGE_BUCKET,
+          storagePath: expectedPath,
+          mimeType: checked.mimeType,
+          fileName: checked.fileName,
+          byteSize: Number(item.byteSize || 1),
+        });
+      }
+    }
+
+    // Carry over media from a previous version owned by THIS license (server-to-server copy; zero bytes through Vercel)
+    if (Array.isArray(carryMedia) && carryMedia.length > 0) {
+      const ownedSites = await this.repo.listWebsitesForLicense(auth.license.id, {
+        sessionTokenHash: auth.sessionTokenHash,
+      });
+      const ownedSlugs = new Set((ownedSites || []).map((w) => String(w.publicSlug || "").trim()).filter(Boolean));
+      for (const carry of carryMedia) {
+        if (!carry || typeof carry !== "object") continue;
+        const srcSlug = String(carry.sourceSlug || "").trim();
+        const srcSlotKey = String(carry.sourceSlotKey || "").trim();
+        if (!srcSlug || !srcSlotKey || !ownedSlugs.has(srcSlug)) {
+          return rollbackAndFail(403, "Rejected unauthorized media carry-over reference.");
+        }
+        const targetKind = String(carry.kind || "slot").toLowerCase();
+        const targetSlotIndex = targetKind === "slot" ? Number(carry.slotIndex) : null;
+        const targetSlotKey =
+          targetKind === "portrait"
+            ? "portrait-artwork"
+            : targetKind === "music"
+              ? "background-music"
+              : `photo-${String(targetSlotIndex + 1).padStart(2, "0")}`;
+        if (seenFinalKeys.has(targetSlotKey)) continue;
+        if (targetKind === "slot" && (!Number.isInteger(targetSlotIndex) || targetSlotIndex < 0 || targetSlotIndex >= PHOTO_SLOT_COUNT)) {
+          return rollbackAndFail(400, "Invalid carry-over slot index.");
+        }
+        if (typeof this.repo?.copyOwnedMediaObject !== "function") {
+          return rollbackAndFail(500, "Media carry-over not supported by active storage adapter.");
+        }
+        const ext = path.posix.extname(String(carry.fileName || "")) || "";
+        const copied = await this.repo.copyOwnedMediaObject({
+          sourcePublicSlug: srcSlug,
+          sourceSlotKey: srcSlotKey,
+          expectedLicenseId: auth.license.id,
+          targetWebsiteId: websiteId,
+          targetSlotKey,
+          ext,
+          fileName: carry.fileName || "",
+          sessionTokenHash: auth.sessionTokenHash,
+        });
+        if (!copied) {
+          return rollbackAndFail(404, `Could not transfer previous media (${srcSlotKey}).`);
+        }
+        seenFinalKeys.add(targetSlotKey);
+        finalMediaItems.push({
+          ...copied,
+          kind: targetKind,
+          slotIndex: targetSlotIndex,
+          title: carry.title || targetSlotKey,
+        });
+      }
+    }
+
     const publicSlug = generatePublicWebsiteSlug();
-    const snapshotConfig = this._buildSnapshotConfig(textCheck.cleaned, publicSlug, uploadedMedia);
+    const snapshotConfig = this._buildSnapshotConfig(textCheck.cleaned, publicSlug, finalMediaItems);
     try {
       const committed = await this.repo.commitGeneration({
         websiteId,
@@ -1056,19 +1433,10 @@ export class SaasService {
         partnerName: textCheck.cleaned.partnerName,
         snapshotConfig,
         publicSlug,
-        mediaItems: uploadedMedia,
+        mediaItems: finalMediaItems,
       });
       if (!committed.ok) {
-        await this.repo.deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash }).catch(() => {});
-        const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => ({}));
-        return {
-          ok: false,
-          status: 500,
-          rolledBack: Boolean(rb?.rolledBack),
-          generationsUsed: rb?.generationsUsed,
-          generationsRemaining: rb?.generationsRemaining,
-          errors: [committed.errorMessage],
-        };
+        return rollbackAndFail(500, committed.errorMessage);
       }
       const websites = this._normalizeWebsiteHistoryList(
         await this.repo.listWebsitesForLicense(auth.license.id, { sessionTokenHash: auth.sessionTokenHash })
@@ -1088,17 +1456,10 @@ export class SaasService {
         websites,
       };
     } catch (err) {
-      await this.repo.deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash }).catch(() => {});
-      const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => ({}));
-      return {
-        ok: false,
-        status: err?.statusCode || 500,
-        code: "GENERATION_ROLLED_BACK",
-        rolledBack: Boolean(rb?.rolledBack),
-        generationsUsed: rb?.generationsUsed,
-        generationsRemaining: rb?.generationsRemaining,
-        errors: [err?.publicMessage || err?.message || "Failed to save website snapshot. Credit was restored safely."],
-      };
+      return rollbackAndFail(
+        err?.statusCode || 500,
+        err?.publicMessage || err?.message || "Failed to save website snapshot. Credit was restored safely."
+      );
     }
   }
 
@@ -1150,5 +1511,10 @@ export class SaasService {
 
   async getPublishedMediaAsset(publicSlug, slotKey) {
     return this.repo.readPermanentMedia({ publicSlug, slotKey });
+  }
+
+  async getPublishedMediaRedirectUrl(publicSlug, slotKey, { redirectAllTypes = false } = {}) {
+    if (typeof this.repo?.createPublishedMediaSignedUrl !== "function") return null;
+    return this.repo.createPublishedMediaSignedUrl({ publicSlug, slotKey, redirectAllTypes });
   }
 }

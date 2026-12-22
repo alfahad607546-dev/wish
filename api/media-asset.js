@@ -1,4 +1,4 @@
-import { getCustomizationService, sendBinaryWithRange } from "../repositoryFactory.js";
+import { getCustomizationService, isServerlessRuntime, sendBinaryWithRange } from "../repositoryFactory.js";
 import { getSaasService } from "../saasFactory.js";
 
 export default async function handler(req, res) {
@@ -14,6 +14,20 @@ export default async function handler(req, res) {
     const assetKey = url.searchParams.get("assetKey") || req.query?.assetKey || parts[3] || "";
 
     const saasService = getSaasService();
+    // On Vercel serverless, redirect large/streaming assets (audio, video, large photos) directly to short-lived signed CDN URL
+    // so playback supports native byte-range seeking and avoids Vercel's 4.5 MB response payload limit.
+    if (isServerlessRuntime()) {
+      const signed = await saasService.getPublishedMediaRedirectUrl(slug, assetKey, { redirectAllTypes: true }).catch(() => null);
+      if (signed?.signedUrl) {
+        res.writeHead(302, {
+          Location: signed.signedUrl,
+          "Cache-Control": "private, max-age=120",
+        });
+        res.end();
+        return;
+      }
+    }
+
     const saasMedia = await saasService.getPublishedMediaAsset(slug, assetKey);
     if (saasMedia) {
       const mime = String(saasMedia.mimeType || "application/octet-stream");

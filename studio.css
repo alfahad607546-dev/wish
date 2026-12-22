@@ -3544,3 +3544,44 @@ body.studio-page .saas-credits-actions a {
   display: inline-flex;
   align-items: center;
 }
+
+body.studio-page .upload-progress-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #f8fafc;
+  border: 1px solid var(--studio-border-strong);
+}
+
+body.studio-page .upload-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--studio-emerald-deep);
+  margin-bottom: 8px;
+}
+
+body.studio-page .upload-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(6, 78, 59, 0.12);
+  overflow: hidden;
+}
+
+body.studio-page .upload-progress-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #059669, #d97706);
+  transition: width 0.2s ease;
+}
+
+body.studio-page .upload-progress-actions {
+  margin-top: 8px;
+  display: flex;
+  justify-content: flex-end;
+}
