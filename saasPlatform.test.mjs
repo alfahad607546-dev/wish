@@ -3542,25 +3542,52 @@ test("Production wiring regression: getSaasService forwards SUPABASE_SERVICE_ROL
 
 test("Direct-to-Supabase & TUS resumable upload architecture: >4.5MB files, 15MB audio, interrupted TUS retry, unauthorized/cross-customer block, cleanup/single-refund, and media playback", async () => {
   clearRateLimitsForTest();
-  const { uploadFileWithTus, executeDirectUploadGrant } = await import("./directMediaUpload.js");
+  const { uploadFileWithTus, executeDirectUploadGrant, resolveSignedTusLocation } = await import("./directMediaUpload.js");
   const { default: mediaAssetHandler } = await import("./api/media-asset.js");
   const { default: generateWebsiteHandler } = await import("./api/generate-website.js");
   const { getSaasService, resetCachedSaasServiceForTest } = await import("./saasFactory.js");
 
-  // 1. TUS resumable upload handles a 15 MB audio file across 6 MB chunks, recovers from mid-stream 503/network drop via HEAD offset, and supports cancellation
+  // 0. Signed TUS Location normalization preserves /storage/v1/upload/resumable/sign across full, relative, and http proxy Location headers
+  assert.equal(
+    resolveSignedTusLocation(
+      "https://example.supabase.co/storage/v1/upload/resumable/sess-1",
+      "https://example.supabase.co/storage/v1/upload/resumable/sign"
+    ),
+    "https://example.supabase.co/storage/v1/upload/resumable/sign/sess-1"
+  );
+  assert.equal(
+    resolveSignedTusLocation(
+      "/upload/resumable/sess-2",
+      "https://example.supabase.co/storage/v1/upload/resumable/sign"
+    ),
+    "https://example.supabase.co/storage/v1/upload/resumable/sign/sess-2"
+  );
+  assert.equal(
+    resolveSignedTusLocation(
+      "http://example.supabase.co/storage/v1/upload/resumable/sign/sess-3",
+      "https://example.supabase.co/storage/v1/upload/resumable/sign"
+    ),
+    "https://example.supabase.co/storage/v1/upload/resumable/sign/sess-3"
+  );
+
+  // 1. TUS resumable upload handles a 15 MB audio file across 6 MB chunks, keeps POST/HEAD/PATCH on /upload/resumable/sign, recovers via HEAD offset, and supports cancellation
   const fifteenMbAudio = Buffer.alloc(15 * 1024 * 1024, 0xaa);
   // Valid ID3 MP3 header at offset 0
   fifteenMbAudio[0] = 0x49; fifteenMbAudio[1] = 0x44; fifteenMbAudio[2] = 0x33;
-  const tusState = { created: false, uploadedBuf: Buffer.alloc(0), patchCount: 0, headCount: 0, simulatedDropOnce: false };
+  const tusState = { created: false, uploadedBuf: Buffer.alloc(0), patchCount: 0, headCount: 0, simulatedDropOnce: false, urls: [] };
   const progressEvents = [];
 
   const mockTusFetch = async (url, init = {}) => {
     const m = (init.method || "GET").toUpperCase();
+    const u = new URL(String(url));
+    tusState.urls.push({ method: m, pathname: u.pathname });
     const h = Object.fromEntries(new Headers(init.headers || {}).entries());
     assert.equal(h["x-signature"], "signed-upload-tok-15mb", "TUS must authenticate strictly via path-scoped x-signature token, never service_role");
+    assert.equal(h["authorization"], undefined, "Signed TUS must never send Authorization header");
     assert.equal(h["apikey"], undefined, "TUS direct grant upload must not need service_role apikey");
 
     if (m === "POST") {
+      assert.equal(u.pathname, "/storage/v1/upload/resumable/sign", "TUS POST must hit signed /upload/resumable/sign endpoint");
       tusState.created = true;
       tusState.uploadedBuf = Buffer.alloc(Number(h["upload-length"] || 0));
       return new Response("", {
@@ -3569,11 +3596,13 @@ test("Direct-to-Supabase & TUS resumable upload architecture: >4.5MB files, 15MB
       });
     }
     if (m === "HEAD") {
+      assert.equal(u.pathname, "/storage/v1/upload/resumable/sign/sess-1", "TUS HEAD recovery must keep /upload/resumable/sign prefix");
       tusState.headCount += 1;
       const committedOffset = Math.min(tusState.uploadedBuf.length, tusState.patchCount * 6 * 1024 * 1024);
       return new Response("", { status: 200, headers: { "Upload-Offset": String(committedOffset) } });
     }
     if (m === "PATCH") {
+      assert.equal(u.pathname, "/storage/v1/upload/resumable/sign/sess-1", "TUS PATCH chunk must keep /upload/resumable/sign prefix");
       const off = Number(h["upload-offset"] || 0);
       const chunk = Buffer.isBuffer(init.body)
         ? init.body
@@ -3596,16 +3625,18 @@ test("Direct-to-Supabase & TUS resumable upload architecture: >4.5MB files, 15MB
 
   const tusRes = await uploadFileWithTus({
     file: new Blob([fifteenMbAudio], { type: "audio/mpeg" }),
-    tusEndpoint: "https://example.supabase.co/storage/v1/upload/resumable",
+    tusEndpoint: "https://example.supabase.co/storage/v1/upload/resumable/sign",
     bucketName: "customer-media",
     objectName: "lic-1/web-1/background-music.mp3",
     contentType: "audio/mpeg",
     token: "signed-upload-tok-15mb",
+    authHeaders: { Authorization: "Bearer should-never-be-sent", apikey: "should-never-be-sent" },
     retryDelaysMs: [10, 10],
     fetchImpl: mockTusFetch,
     onProgress: (ev) => progressEvents.push(ev.percent),
   });
   assert.equal(tusRes.ok, true);
+  assert.equal(tusRes.location, "https://example.supabase.co/storage/v1/upload/resumable/sign/sess-1");
   assert.equal(tusRes.bytesUploaded, 15 * 1024 * 1024);
   assert.equal(tusState.headCount >= 1, true, "Interrupted TUS PATCH must query server HEAD offset and resume cleanly");
   assert.equal(Buffer.compare(tusState.uploadedBuf, fifteenMbAudio), 0, "Resumed 15 MB audio bytes must arrive intact");
@@ -3617,7 +3648,7 @@ test("Direct-to-Supabase & TUS resumable upload architecture: >4.5MB files, 15MB
   await assert.rejects(
     () => uploadFileWithTus({
       file: new Blob([fifteenMbAudio], { type: "audio/mpeg" }),
-      tusEndpoint: "https://example.supabase.co/storage/v1/upload/resumable",
+      tusEndpoint: "https://example.supabase.co/storage/v1/upload/resumable/sign",
       bucketName: "customer-media",
       objectName: "lic-1/web-1/background-music.mp3",
       token: "signed-upload-tok-15mb",
@@ -3626,6 +3657,41 @@ test("Direct-to-Supabase & TUS resumable upload architecture: >4.5MB files, 15MB
     }),
     (err) => err?.code === "UPLOAD_CANCELLED"
   );
+
+  // 1b. Signed PUT direct upload for <= 4 MB image keeps exact signedUrl query token with zero Authorization/apikey headers
+  const putRequests = [];
+  const smallPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+  const putResult = await executeDirectUploadGrant({
+    file: new Blob([smallPng], { type: "image/png" }),
+    grant: {
+      uploadMode: "supabase-signed",
+      mediaKind: "image",
+      prefersTus: false,
+      storageBucket: "customer-media",
+      storagePath: "lic-1/web-1/photo-01.png",
+      signedUrl: "https://example.supabase.co/storage/v1/object/upload/sign/customer-media/lic-1/web-1/photo-01.png?token=put-tok-1",
+      tusEndpoint: "https://example.supabase.co/storage/v1/upload/resumable/sign",
+      token: "put-tok-1",
+      contentType: "image/png",
+    },
+    useXhr: false,
+    fetchImpl: async (url, init = {}) => {
+      const u = new URL(String(url));
+      const h = Object.fromEntries(new Headers(init.headers || {}).entries());
+      putRequests.push({ method: init.method, pathname: u.pathname, token: u.searchParams.get("token"), headers: h });
+      return new Response(JSON.stringify({ Key: "customer-media/lic-1/web-1/photo-01.png" }), { status: 200 });
+    },
+  });
+  assert.equal(putResult.ok, true);
+  assert.equal(putResult.protocol, "signed-put");
+  assert.equal(putRequests.length, 1);
+  assert.equal(putRequests[0].method, "PUT");
+  assert.equal(putRequests[0].token, "put-tok-1");
+  assert.equal(putRequests[0].headers["content-type"], "image/png");
+  assert.equal(putRequests[0].headers["x-upsert"], "true");
+  assert.equal(putRequests[0].headers["authorization"], undefined);
+  assert.equal(putRequests[0].headers["apikey"], undefined);
+  assert.equal(putRequests[0].headers["x-signature"], undefined);
 
   // 2. Large (>4.5 MB) image + 15 MB audio flow through Vercel /api/websites/generate with ZERO media bytes inside JSON body!
   const storedObjects = new Map();
@@ -3752,6 +3818,15 @@ test("Direct-to-Supabase & TUS resumable upload architecture: >4.5MB files, 15MB
   assert.equal(beginLarge.uploadGrants.length, 2);
   assert.equal(beginLarge.uploadGrants[0].prefersTus, true, ">4MB photo should also select TUS");
   assert.equal(beginLarge.uploadGrants[1].prefersTus, true, "15MB audio must select TUS");
+  assert.equal(
+    beginLarge.uploadGrants[0].tusEndpoint,
+    "https://example.supabase.co/storage/v1/upload/resumable/sign",
+    "Repository grant must point TUS clients to /storage/v1/upload/resumable/sign"
+  );
+  assert.equal(
+    beginLarge.uploadGrants[1].tusEndpoint,
+    "https://example.supabase.co/storage/v1/upload/resumable/sign"
+  );
 
   // Simulate direct uploads directly into storedObjects
   for (const g of beginLarge.uploadGrants) {

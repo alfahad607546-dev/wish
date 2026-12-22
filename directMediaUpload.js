@@ -72,16 +72,67 @@ async function waitWithAbort(ms, signal) {
   });
 }
 
+function sanitizeUploadErrorMessage(rawText, fallbackMsg) {
+  const cleaned = String(rawText || "")
+    .replace(/([?&]token=)[^&\s"']+/gi, "$1[REDACTED]")
+    .trim();
+  if (!cleaned) return fallbackMsg;
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === "object") {
+      const parts = [parsed.statusCode || parsed.code, parsed.error, parsed.message].filter(Boolean);
+      if (parts.length > 0) return parts.join(" - ");
+    }
+  } catch {
+    // plain text response
+  }
+  return cleaned;
+}
+
+export function resolveSignedTusLocation(locationHeader, tusEndpoint) {
+  const rawLoc = String(locationHeader || "").trim();
+  if (!rawLoc) {
+    throw new Error("TUS server did not return upload Location header.");
+  }
+  const endpointUrl = new URL(String(tusEndpoint));
+  const resolved = /^https?:\/\//i.test(rawLoc) ? new URL(rawLoc) : new URL(rawLoc, endpointUrl);
+
+  // Preserve HTTPS / endpoint protocol if an upstream reverse proxy emitted http:// for the same host
+  if (resolved.hostname === endpointUrl.hostname && resolved.protocol !== endpointUrl.protocol) {
+    resolved.protocol = endpointUrl.protocol;
+  }
+
+  const normalizedEndpointPath = endpointUrl.pathname.replace(/\/+$/, "");
+  if (normalizedEndpointPath.endsWith("/upload/resumable/sign")) {
+    const mountPrefix = normalizedEndpointPath.slice(0, normalizedEndpointPath.indexOf("/upload/resumable/sign"));
+    if (mountPrefix && (resolved.pathname.startsWith("/upload/resumable/") || resolved.pathname === "/upload/resumable")) {
+      resolved.pathname = `${mountPrefix}${resolved.pathname}`;
+    }
+    const unsignedBase = `${mountPrefix}/upload/resumable/`;
+    const signedBase = `${mountPrefix}/upload/resumable/sign/`;
+    if (resolved.pathname.startsWith(unsignedBase) && !resolved.pathname.startsWith(signedBase)) {
+      resolved.pathname = `${signedBase}${resolved.pathname.slice(unsignedBase.length)}`;
+    }
+  }
+
+  return resolved.toString();
+}
+
 function buildTusAuthHeaders({ token = "", authHeaders = {} } = {}) {
   const headers = { ...authHeaders };
-  if (token && !headers["x-signature"]) {
-    headers["x-signature"] = token;
+  if (token) {
+    delete headers.Authorization;
+    delete headers.authorization;
+    delete headers.apikey;
+    if (!headers["x-signature"]) {
+      headers["x-signature"] = token;
+    }
   }
   return headers;
 }
 
 /**
- * Uploads any File/Blob/Buffer using TUS 1.0.0 resumable protocol against Supabase `/storage/v1/upload/resumable`
+ * Uploads any File/Blob/Buffer using TUS 1.0.0 resumable protocol against Supabase `/storage/v1/upload/resumable/sign`
  * (authorized strictly with the short-lived path-scoped `x-signature` token from `createSignedUploadUrl`).
  */
 export async function uploadFileWithTus({
@@ -140,7 +191,9 @@ export async function uploadFileWithTus({
       });
       if (!createRes.ok) {
         const errBody = await createRes.text().catch(() => "");
-        const httpErr = new Error(errBody || `TUS upload session failed (HTTP ${createRes.status}).`);
+        const httpErr = new Error(
+          sanitizeUploadErrorMessage(errBody, `TUS upload session failed (HTTP ${createRes.status}).`)
+        );
         httpErr.statusCode = createRes.status;
         if (createRes.status >= 400 && createRes.status < 500 && createRes.status !== 409 && createRes.status !== 423) {
           throw httpErr;
@@ -149,10 +202,7 @@ export async function uploadFileWithTus({
         continue;
       }
       const loc = createRes.headers?.get?.("location") || createRes.headers?.get?.("Location") || "";
-      if (!loc) {
-        throw new Error("TUS server did not return upload Location header.");
-      }
-      uploadLocation = /^https?:\/\//i.test(loc) ? loc : new URL(loc, tusEndpoint).toString();
+      uploadLocation = resolveSignedTusLocation(loc, tusEndpoint);
       const initOffset = Number(createRes.headers?.get?.("upload-offset") || createRes.headers?.get?.("Upload-Offset") || 0);
       offset = Number.isFinite(initOffset) && initOffset >= 0 ? initOffset : 0;
       createErr = null;
@@ -227,7 +277,9 @@ export async function uploadFileWithTus({
         });
         if (!patchRes.ok) {
           const errText = await patchRes.text().catch(() => "");
-          const patchErr = new Error(errText || `TUS chunk upload failed (HTTP ${patchRes.status}).`);
+          const patchErr = new Error(
+            sanitizeUploadErrorMessage(errText, `TUS chunk upload failed (HTTP ${patchRes.status}).`)
+          );
           patchErr.statusCode = patchRes.status;
           if (patchRes.status >= 400 && patchRes.status < 500 && patchRes.status !== 409 && patchRes.status !== 423) {
             throw patchErr;
@@ -317,7 +369,9 @@ function uploadViaXhrPut({ url, file, contentType, headers = {}, signal = null, 
         onProgress?.({ loaded: total, total, percent: 100, protocol: "signed-put" });
         resolve({ ok: true, status: xhr.status });
       } else {
-        const err = new Error(xhr.responseText || `Direct upload failed (HTTP ${xhr.status}).`);
+        const err = new Error(
+          sanitizeUploadErrorMessage(xhr.responseText, `Direct upload failed (HTTP ${xhr.status}).`)
+        );
         err.statusCode = xhr.status;
         reject(err);
       }
@@ -388,7 +442,7 @@ export async function uploadFileToSignedUrl({
         });
         if (!res.ok) {
           const msg = await res.text().catch(() => "");
-          const httpErr = new Error(msg || `Direct upload failed (HTTP ${res.status}).`);
+          const httpErr = new Error(sanitizeUploadErrorMessage(msg, `Direct upload failed (HTTP ${res.status}).`));
           httpErr.statusCode = res.status;
           throw httpErr;
         }

@@ -1791,7 +1791,7 @@ export class SupabaseSaasRepository {
       storageBucket: this.bucketName,
       storagePath,
       signedUrl: data.signedUrl,
-      tusEndpoint: `${this.baseUrl}/storage/v1/upload/resumable`,
+      tusEndpoint: `${this.baseUrl}/storage/v1/upload/resumable/sign`,
       token: data.token,
       contentType: mimeType || "application/octet-stream",
       byteSize: Number(byteSize || 0),
