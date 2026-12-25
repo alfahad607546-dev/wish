@@ -21,7 +21,7 @@ export default async function handler(req, res) {
       if (signed?.signedUrl) {
         res.writeHead(302, {
           Location: signed.signedUrl,
-          "Cache-Control": "private, max-age=120",
+          "Cache-Control": "no-store, must-revalidate",
         });
         res.end();
         return;

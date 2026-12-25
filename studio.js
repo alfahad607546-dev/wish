@@ -49,8 +49,9 @@ function readFileAsDataUrl(file) {
 async function readImageAsUploadDataUrl(file) {
   const rawType = String(file?.type || "").toLowerCase();
   const rawSize = Number(file?.size || 0);
+  // Preserve original resolution, lossless PNG format, and full bytes whenever safe under JSON body limits
   if (
-    rawSize <= 1_400_000 ||
+    rawSize <= 3_100_000 ||
     !rawType.startsWith("image/") ||
     typeof Image === "undefined" ||
     typeof document === "undefined" ||
@@ -72,7 +73,7 @@ async function readImageAsUploadDataUrl(file) {
 
     const srcW = Math.max(1, img.naturalWidth || img.width || 1);
     const srcH = Math.max(1, img.naturalHeight || img.height || 1);
-    const maxEdge = 1920;
+    const maxEdge = 2560;
     const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
     const dstW = Math.max(1, Math.round(srcW * scale));
     const dstH = Math.max(1, Math.round(srcH * scale));
@@ -85,17 +86,25 @@ async function readImageAsUploadDataUrl(file) {
       const dataUrl = await readFileAsDataUrl(file);
       return { dataUrl, mimeType: file?.type || "image/jpeg", fileName: file?.name || "photo.jpg" };
     }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     ctx.drawImage(img, 0, 0, dstW, dstH);
 
-    // Keep JPEG/WebP crisp under Vercel's 4.5 MB JSON body limit even for high-res phone camera shots
-    const targetMime = rawType === "image/png" ? "image/jpeg" : rawType;
-    let outUrl = canvas.toDataURL(targetMime, 0.86);
-    if (outUrl.length > 2_500_000) {
-      outUrl = canvas.toDataURL("image/jpeg", 0.76);
+    // Preserve WebP/PNG crispness where possible; only fall back to high-quality JPEG if payload remains too large
+    const targetMime = rawType === "image/png" ? "image/png" : rawType;
+    let outUrl = canvas.toDataURL(targetMime, 0.92);
+    let finalMime = targetMime;
+    if (outUrl.length > 3_400_000) {
+      finalMime = rawType === "image/webp" ? "image/webp" : "image/jpeg";
+      outUrl = canvas.toDataURL(finalMime, 0.9);
+    }
+    if (outUrl.length > 3_400_000) {
+      finalMime = "image/jpeg";
+      outUrl = canvas.toDataURL(finalMime, 0.84);
     }
     const baseName = String(file?.name || "photo").replace(/\.[^.]+$/, "");
-    const ext = targetMime === "image/webp" ? ".webp" : ".jpg";
-    return { dataUrl: outUrl, mimeType: targetMime, fileName: `${baseName}${ext}` };
+    const ext = finalMime === "image/png" ? ".png" : finalMime === "image/webp" ? ".webp" : ".jpg";
+    return { dataUrl: outUrl, mimeType: finalMime, fileName: `${baseName}${ext}` };
   } catch {
     const dataUrl = await readFileAsDataUrl(file);
     return { dataUrl, mimeType: file?.type || "image/jpeg", fileName: file?.name || "photo.jpg" };

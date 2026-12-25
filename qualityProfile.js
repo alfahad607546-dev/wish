@@ -38,7 +38,7 @@ export const QUALITY_PRESETS = Object.freeze({
   },
   high: {
     tier: "high",
-    maxPixelRatio: 1.75,
+    maxPixelRatio: 2.0,
     antialias: true,
     shadowsEnabled: true,
     shadowMapSize: 1024,

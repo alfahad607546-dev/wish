@@ -142,3 +142,152 @@ test("world.html includes fullscreen video player controls and zoom viewer witho
     globalThis.window = origWin;
   }
 });
+
+test("GalleryFrames preserves original photo resolution, crisp filtering, matte anti-glare material, and aspect ratio on desktop & mobile", () => {
+  const origDoc = globalThis.document;
+  const drawCalls = [];
+  globalThis.document = {
+    createElement: () => ({
+      width: 128,
+      height: 128,
+      getContext: () => ({
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        imageSmoothingEnabled: false,
+        imageSmoothingQuality: "low",
+        fillRect() {},
+        beginPath() {},
+        arc() {},
+        fill() {},
+        stroke() {},
+        moveTo() {},
+        lineTo() {},
+        closePath() {},
+        drawImage(img, _x, _y, w, h) {
+          drawCalls.push({ srcW: img.naturalWidth || img.width, srcH: img.naturalHeight || img.height, w, h, quality: this.imageSmoothingQuality });
+        },
+      }),
+    }),
+  };
+
+  try {
+    // 1. Desktop (high tier) & Mobile (medium tier) support up to hardware maxAnisotropy without quality degradation
+    assert.equal(QUALITY_PRESETS.high.maxPixelRatio, 2.0);
+    assert.equal(QUALITY_PRESETS.medium.maxPixelRatio, 1.5);
+
+    const gallery = new GalleryFrames(new THREE.Scene(), QUALITY_PRESETS.medium, {
+      maxAnisotropy: 16,
+      maxTextureSize: 4096,
+    });
+    assert.equal(gallery.loader.crossOrigin, "anonymous", "Cross-origin Supabase signed URLs require anonymous CORS");
+
+    // 2. Original image within GPU maxTextureSize (3024x4032) is preserved pixel-for-pixel without resampling
+    const frame = gallery.frames[0];
+    frame.src = "/api/media/cust-1/photo-01?v=123";
+    frame.loaded = false;
+    const origImg = { naturalWidth: 3024, naturalHeight: 4032, width: 3024, height: 4032 };
+    const tex = new THREE.Texture(origImg);
+    gallery.loader = {
+      load(_src, onLoad) {
+        onLoad(tex);
+      },
+    };
+    gallery.ensureLazyLoaded(new THREE.Vector3(0, 0, frame.worldPos.z));
+
+    assert.equal(tex.image, origImg, "Original photo within GPU maxTextureSize must not be downscaled");
+    assert.equal(tex.colorSpace, THREE.SRGBColorSpace);
+    assert.equal(tex.wrapS, THREE.ClampToEdgeWrapping);
+    assert.equal(tex.wrapT, THREE.ClampToEdgeWrapping);
+    assert.equal(tex.generateMipmaps, true);
+    assert.equal(tex.minFilter, THREE.LinearMipmapLinearFilter);
+    assert.equal(tex.magFilter, THREE.LinearFilter);
+    assert.equal(tex.anisotropy, 16);
+    assert.equal(frame.photoMat.roughness, 0.92, "Matte print roughness prevents specular glare washout");
+    assert.equal(frame.photoMat.metalness, 0);
+    assert.equal(frame.photoMat.envMapIntensity, 0.06);
+    assert.equal(frame.photoMat.emissiveMap, tex);
+    assert.equal(drawCalls.length, 0);
+
+    const worldW = frame.artMesh.scale.x * frame.baseW;
+    const worldH = frame.artMesh.scale.y * frame.baseH;
+    assert.ok(Math.abs(worldW / worldH - 3024 / 4032) < 1e-4, "Original aspect ratio must remain uncropped");
+
+    // 3. Oversized image > GPU maxTextureSize (6000x4000) resizes cleanly with high smoothing & exact aspect ratio
+    const hugeFrame = gallery.frames[1];
+    hugeFrame.src = "/api/media/cust-1/photo-02?v=123";
+    hugeFrame.loaded = false;
+    const hugeImg = { naturalWidth: 6000, naturalHeight: 4000, width: 6000, height: 4000 };
+    const hugeTex = new THREE.Texture(hugeImg);
+    gallery.loader = {
+      load(_src, onLoad) {
+        onLoad(hugeTex);
+      },
+    };
+    gallery.ensureLazyLoaded(new THREE.Vector3(0, 0, hugeFrame.worldPos.z));
+    assert.equal(drawCalls.length, 1);
+    assert.equal(drawCalls[0].w, 4096);
+    assert.equal(drawCalls[0].h, 2731);
+    assert.equal(drawCalls[0].quality, "high");
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
+test("Media delivery routes preserve raw original bytes and never serve stale cache on unversioned photo URLs", async () => {
+  const { sendBinaryWithRange } = await import("./repositoryFactory.js");
+  const { SupabaseSaasRepository } = await import("./saasRepository.js");
+
+  const captureHeaders = (url) => {
+    let hdrs = {};
+    sendBinaryWithRange(
+      { url, headers: {} },
+      {
+        writeHead(_code, h) {
+          hdrs = h;
+        },
+        end() {},
+      },
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      "image/jpeg",
+      false
+    );
+    return hdrs;
+  };
+
+  assert.match(captureHeaders("/api/media/site-1/photo-01?v=abc")["Cache-Control"], /immutable/);
+  assert.match(captureHeaders("/api/media/site-1/photo-01")["Cache-Control"], /max-age=0, must-revalidate/);
+
+  const signedRequests = [];
+  const repo = new SupabaseSaasRepository({
+    supabaseUrl: "https://example.supabase.co",
+    apiKey: "anon-key",
+    serviceRoleKey: "service-key",
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      signedRequests.push({ u, body: init?.body });
+      if (u.includes("saas_read_media_meta")) {
+        return new Response(JSON.stringify([{ storage_bucket: "customer-media", storage_path: "lic/web/photo-01.jpg", mime_type: "image/jpeg" }]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ signedURL: "/object/sign/customer-media/lic/web/photo-01.jpg?token=sig-raw" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const signed = await repo.createPublishedMediaSignedUrl({
+    publicSlug: "site-1",
+    slotKey: "photo-01",
+    redirectAllTypes: true,
+  });
+  assert.ok(signed?.signedUrl);
+  const signCall = signedRequests.find((r) => r.u.includes("/storage/v1/object/sign/"));
+  assert.ok(signCall);
+  const bodyObj = JSON.parse(signCall.body);
+  assert.equal(bodyObj.transform, undefined, "Signed URL generation must never attach Supabase image transform resizing");
+  assert.equal(bodyObj.expiresIn, 3600);
+});

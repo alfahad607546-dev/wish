@@ -53,10 +53,12 @@ export class GalleryFrames {
     this.scene = scene;
     this.quality = quality;
     this.maxAnisotropy = Math.max(1, Number(options.maxAnisotropy || quality.maxAnisotropy || 4));
+    this.maxTextureSize = Math.max(2048, Number(options.maxTextureSize || 4096));
     this.zones = Array.isArray(options.zones) && options.zones.length > 0 ? options.zones : MEMORY_ZONES;
     this.group = new THREE.Group();
     this.frames = [];
     this.loader = new THREE.TextureLoader();
+    this.loader.setCrossOrigin?.("anonymous");
     this.activeLoads = 0;
 
     this.buildFrames();
@@ -169,9 +171,11 @@ export class GalleryFrames {
               metalness: 0.0,
             })
           : new THREE.MeshStandardMaterial({
+              color: 0xffffff,
               map: sharedCanvasTex,
-              roughness: isVideo ? 0.28 : 0.36,
-              metalness: 0.02,
+              roughness: isVideo ? 0.32 : 0.92,
+              metalness: 0.0,
+              envMapIntensity: isVideo ? 0.12 : 0.06,
             });
         const artMesh = new THREE.Mesh(new THREE.PlaneGeometry(dims.artW, dims.artH), photoMat);
         artMesh.position.z = 0.064;
@@ -350,6 +354,46 @@ export class GalleryFrames {
     return meshes;
   }
 
+  preparePhotoTexture(tex) {
+    if (!tex) return tex;
+    const img = tex.image;
+    const naturalW = img?.naturalWidth || img?.width || 0;
+    const naturalH = img?.naturalHeight || img?.height || 0;
+
+    // Preserve 100% original resolution unless image exceeds GPU MAX_TEXTURE_SIZE
+    if (
+      img &&
+      naturalW > 0 &&
+      naturalH > 0 &&
+      Math.max(naturalW, naturalH) > this.maxTextureSize &&
+      typeof document !== "undefined"
+    ) {
+      const scale = this.maxTextureSize / Math.max(naturalW, naturalH);
+      const dstW = Math.max(1, Math.round(naturalW * scale));
+      const dstH = Math.max(1, Math.round(naturalH * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = dstW;
+      canvas.height = dstH;
+      const ctx = canvas.getContext?.("2d");
+      if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(img, 0, 0, dstW, dstH);
+        tex.image = canvas;
+      }
+    }
+
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = this.maxAnisotropy;
+    tex.needsUpdate = true;
+    return { tex, naturalW, naturalH };
+  }
+
   ensureLazyLoaded(playerPos) {
     const maxLoads = this.quality.maxConcurrentPhotoLoads ?? 2;
     for (const f of this.frames) {
@@ -365,18 +409,27 @@ export class GalleryFrames {
         this.loader.load(
           f.src,
           (tex) => {
-            tex.colorSpace = THREE.SRGBColorSpace;
-            tex.generateMipmaps = true;
-            tex.minFilter = THREE.LinearMipmapLinearFilter;
-            tex.magFilter = THREE.LinearFilter;
-            tex.anisotropy = this.maxAnisotropy;
+            const prepared = this.preparePhotoTexture(tex);
+            const naturalW = prepared?.naturalW || 0;
+            const naturalH = prepared?.naturalH || 0;
+            if (naturalW > 0 && naturalH > 0) {
+              this.applyAspectFit(f, naturalW, naturalH);
+            }
 
             const img = tex.image;
-            if (img) {
-              this.applyAspectFit(f, img.width, img.height);
+            if (typeof img?.decode === "function") {
+              img.decode().then(() => {
+                tex.needsUpdate = true;
+                f.photoMat.needsUpdate = true;
+              }).catch(() => {});
             }
 
             f.photoMat.map = tex;
+            if (f.photoMat.emissive && typeof f.photoMat.emissive.setHex === "function") {
+              f.photoMat.emissive.setHex(0xffffff);
+              f.photoMat.emissiveMap = tex;
+              f.photoMat.emissiveIntensity = 0.16;
+            }
             f.photoMat.needsUpdate = true;
             f.loaded = true;
             f.loading = false;

@@ -1878,7 +1878,7 @@ export class SupabaseSaasRepository {
     };
   }
 
-  async createPublishedMediaSignedUrl({ publicSlug, slotKey, expiresInSec = 600, redirectAllTypes = false }) {
+  async createPublishedMediaSignedUrl({ publicSlug, slotKey, expiresInSec = 3600, redirectAllTypes = false }) {
     if (!isSafeIdentifier(publicSlug) || !isSafeIdentifier(slotKey)) return null;
     const { data: metaRows, error: metaErr } = await this.readClient.rpc("saas_read_media_meta", {
       p_slug: publicSlug,

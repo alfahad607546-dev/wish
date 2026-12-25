@@ -159,7 +159,14 @@ export async function readJsonBody(req) {
 
 export function sendBinaryWithRange(req, res, data, contentType, supportsRange = false) {
   const isImmutableMedia = supportsRange || /^(image|font|model|audio|video)\//i.test(String(contentType || ""));
-  const cacheHeader = isImmutableMedia ? "public, max-age=31536000, immutable" : "no-cache";
+  const reqUrl = String(req?.url || "");
+  const isMediaEndpoint = reqUrl.startsWith("/api/media/") || reqUrl.startsWith("/api/media-asset");
+  const hasVersionParam = /[?&]v=[^&]+/.test(reqUrl);
+  const cacheHeader = isImmutableMedia
+    ? isMediaEndpoint && !hasVersionParam
+      ? "public, max-age=0, must-revalidate"
+      : "public, max-age=31536000, immutable"
+    : "no-cache";
   const rangeHeader = req.headers?.range;
   if (rangeHeader && supportsRange) {
     const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);

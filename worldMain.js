@@ -407,12 +407,12 @@ class MemoryWorldExperience {
     this.entranceDoor = new GrandEntranceDoor(this.scene);
     this.floralDecor = new FloralDecor(this.scene, this.quality);
     this.butterflies = new HallButterflies(this.scene);
+    const hwMaxAniso = this.renderer.capabilities?.getMaxAnisotropy?.() || 4;
+    const desiredAniso = this.quality.tier === "low" ? 8 : 16;
     this.frames = new GalleryFrames(this.scene, this.quality, {
       zones: this.customZones,
-      maxAnisotropy: Math.min(
-        this.quality.maxAnisotropy || 4,
-        this.renderer.capabilities?.getMaxAnisotropy?.() || 4
-      ),
+      maxAnisotropy: Math.max(this.quality.maxAnisotropy || 4, Math.min(desiredAniso, hwMaxAniso)),
+      maxTextureSize: this.renderer.capabilities?.maxTextureSize || 4096,
     });
     this.celebration3D = new HallCelebration3D(this.scene, this.quality);
     this.fireflies = new FireflySystem(this.scene, this.quality);
