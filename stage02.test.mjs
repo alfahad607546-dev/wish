@@ -15,7 +15,7 @@ import {
   getViewportMetrics,
   isMobileDevice,
   isPortraitOrientation,
-  tryEnterLandscapeFullscreen,
+  tryEnterPortraitMode,
 } from "./mobileLandscape.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -236,29 +236,30 @@ test("Mobile landscape detection, Screen Orientation / Fullscreen API, and fallb
     aspect: 844 / 390,
   });
 
-  // 4. Desktop skips fullscreen/orientation lock completely
-  let fsCalls = 0;
-  const desktopAttempt = await tryEnterLandscapeFullscreen({
-    rootEl: { requestFullscreen: async () => { fsCalls += 1; } },
-    doc: { fullscreenElement: null },
-    win: { innerWidth: 1280, innerHeight: 720, screen: { orientation: { lock: async () => {} } } },
+  // 4. Desktop skips portrait orientation lock completely
+  let lockCalls = 0;
+  const desktopAttempt = await tryEnterPortraitMode({
+    win: {
+      innerWidth: 1280,
+      innerHeight: 720,
+      screen: {
+        orientation: {
+          lock: async () => {
+            lockCalls += 1;
+          },
+        },
+      },
+    },
     nav: { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", maxTouchPoints: 0 },
   });
   assert.equal(desktopAttempt.skipped, true);
-  assert.equal(fsCalls, 0);
+  assert.equal(lockCalls, 0);
 
-  // 5. Android Chrome requests fullscreen (navigationUI: hide) & locks landscape orientation cleanly
+  // 5. Android Chrome prefers portrait-primary orientation cleanly without forcing landscape lock
   let lockedModes = [];
   let unlocked = false;
   let exitedFs = false;
-  const androidAttempt = await tryEnterLandscapeFullscreen({
-    rootEl: {
-      requestFullscreen: async (opts) => {
-        fsCalls += 1;
-        assert.equal(opts.navigationUI, "hide");
-      },
-    },
-    doc: { fullscreenElement: null, exitFullscreen: async () => { exitedFs = true; } },
+  const androidAttempt = await tryEnterPortraitMode({
     win: {
       innerWidth: 412,
       innerHeight: 915,
@@ -275,9 +276,9 @@ test("Mobile landscape detection, Screen Orientation / Fullscreen API, and fallb
     },
     nav: { userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/130 Mobile Safari/537.36", maxTouchPoints: 5 },
   });
-  assert.equal(androidAttempt.fullscreenRequested, true);
+  assert.equal(androidAttempt.skipped, false);
   assert.equal(androidAttempt.orientationLocked, true);
-  assert.deepEqual(lockedModes, ["landscape"]);
+  assert.deepEqual(lockedModes, ["portrait-primary"]);
 
   await exitLandscapeFullscreen({
     doc: { fullscreenElement: {}, exitFullscreen: async () => { exitedFs = true; } },
@@ -286,7 +287,7 @@ test("Mobile landscape detection, Screen Orientation / Fullscreen API, and fallb
   assert.equal(unlocked, true);
   assert.equal(exitedFs, true);
 
-  // 6. iPhone Safari (orientation lock unsupported/throws) degrades gracefully without crashing
+  // 6. iPhone Safari (orientation lock unsupported/throws) degrades gracefully and keeps portrait gameplay unlocked
   const iosWin = {
     innerWidth: 390,
     innerHeight: 844,
@@ -299,29 +300,27 @@ test("Mobile landscape detection, Screen Orientation / Fullscreen API, and fallb
     },
   };
   assert.equal(canLockOrientation(iosWin), true);
-  const iosAttempt = await tryEnterLandscapeFullscreen({
-    rootEl: {},
-    doc: {},
+  const iosAttempt = await tryEnterPortraitMode({
     win: iosWin,
     nav: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Safari/604.1", maxTouchPoints: 5 },
   });
   assert.equal(iosAttempt.skipped, false);
   assert.equal(iosAttempt.orientationLocked, false);
 
-  // 7. Compact mobile landscape VirtualJoystick adapts radius proportionally to CSS container size
+  // 7. Compact mobile portrait VirtualJoystick adapts radius proportionally to CSS container size
   const origWin = globalThis.window;
   globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
   try {
     const fakeKnob = { style: { transform: "" } };
     const fakeZone = {
-      clientWidth: 88,
+      clientWidth: 96,
       classList: { add: () => {}, remove: () => {} },
-      getBoundingClientRect: () => ({ left: 16, top: 280, width: 88, height: 88 }),
+      getBoundingClientRect: () => ({ left: 16, top: 680, width: 96, height: 96 }),
       addEventListener: () => {},
       removeEventListener: () => {},
     };
     const compactJoy = new VirtualJoystick(fakeZone, fakeKnob);
-    compactJoy.updateKnobFromPointer(16 + 44 + 80, 280 + 44);
+    compactJoy.updateKnobFromPointer(16 + 48 + 90, 680 + 48);
     const clampedVec = compactJoy.getInputVector();
     assert.ok(Math.abs(clampedVec.x - 1) < 1e-6);
     compactJoy.destroy();
@@ -329,19 +328,22 @@ test("Mobile landscape detection, Screen Orientation / Fullscreen API, and fallb
     globalThis.window = origWin;
   }
 
-  // 8. HTML, CSS, and static route serve mobileRotate overlay, 100vw x 100dvh, scroll lock & landscape HUD layout
+  // 8. HTML, CSS, worldMain.js, and static routes enforce portrait-first gameplay without blocking portrait screens
   const html = await fs.readFile(path.join(ROOT_DIR, "world.html"), "utf8");
   const css = await fs.readFile(path.join(ROOT_DIR, "world.css"), "utf8");
+  const worldMainSrc = await fs.readFile(path.join(ROOT_DIR, "worldMain.js"), "utf8");
   assert.match(html, /id="mobile-rotate-overlay"/);
-  assert.match(html, /Rotate Your Device/);
-  assert.match(html, /id="rotate-lock-btn"/);
-  assert.match(html, /id="rotate-back-btn"/);
   assert.match(html, /id="virtual-joystick"/);
   assert.match(html, /class="zoom-controls"/);
+  assert.match(worldMainSrc, /tryEnterPortraitMode/);
+  assert.match(worldMainSrc, /this\.isBlockedByPortrait\s*=\s*false/);
+  assert.doesNotMatch(worldMainSrc, /tryEnterLandscapeFullscreen/);
   assert.match(css, /\.hall-stage[\s\S]*width:\s*100vw;[\s\S]*height:\s*100dvh;/);
   assert.match(css, /\.is-hall-gameplay[\s\S]*touch-action:\s*none;/);
-  assert.match(css, /@keyframes rotatePhoneTile/);
-  assert.match(css, /@media \(max-height:\s*540px\) and \(orientation:\s*landscape\)/);
+  assert.match(css, /@media \(max-width:\s*900px\) and \(orientation:\s*portrait\)/);
+  assert.match(css, /aspect-ratio:\s*auto/);
+  assert.match(css, /max-height:\s*66dvh/);
+  assert.match(css, /object-fit:\s*contain/);
 
   const modRes = await fetchFromHandler("/mobileLandscape.js");
   assert.equal(modRes.statusCode, 200);
@@ -452,11 +454,25 @@ test("Recipient gender role assignment: male controls Boy with Girl following sm
   assert.match(worldMainSrc, /this\.frames\.findNearestInRange\(activePlayerPos\)/);
 });
 
-test("computeResponsiveCameraSettings widens portrait mobile FOV, balances mobile landscape, and preserves desktop framing", () => {
-  const portraitPhone = computeResponsiveCameraSettings({ width: 390, height: 844, aspect: 390 / 844 }, true);
-  assert.ok(portraitPhone.fov >= 68 && portraitPhone.fov <= 70, `Expected wider portrait FOV, got ${portraitPhone.fov}`);
-  assert.equal(portraitPhone.distance, 6.3);
-  assert.equal(portraitPhone.outsideZ, 23.6);
+test("computeResponsiveCameraSettings optimizes portrait mobile viewports for wall frames while keeping desktop framing unchanged", () => {
+  const portraitViewports = [
+    { name: "360x800 Android", width: 360, height: 800 },
+    { name: "375x667 iPhone SE", width: 375, height: 667 },
+    { name: "390x844 iPhone 14/15", width: 390, height: 844 },
+    { name: "412x915 Pixel/Galaxy", width: 412, height: 915 },
+    { name: "430x932 Pro Max", width: 430, height: 932 },
+    { name: "768x1024 Tablet Portrait", width: 768, height: 1024 },
+  ];
+  for (const vp of portraitViewports) {
+    const aspect = vp.width / vp.height;
+    const cfg = computeResponsiveCameraSettings({ width: vp.width, height: vp.height, aspect }, true);
+    const horizFovDeg = (2 * Math.atan(Math.tan((cfg.fov * Math.PI) / 360) * aspect) * 180) / Math.PI;
+    assert.ok(cfg.fov >= 64 && cfg.fov <= 80, `${vp.name}: unexpected vertical FOV ${cfg.fov}`);
+    assert.ok(horizFovDeg >= 40, `${vp.name}: horizontal FOV ${horizFovDeg.toFixed(1)}° too narrow for wall frames`);
+    assert.ok(cfg.distance <= 5.15, `${vp.name}: distance ${cfg.distance} should stay close enough for sharp wall frames`);
+    assert.equal(cfg.targetY, 1.42, `${vp.name}: targetY should elevate view toward gallery wall frames`);
+    assert.equal(cfg.pitch, 0.2);
+  }
 
   const landscapePhone = computeResponsiveCameraSettings({ width: 844, height: 390, aspect: 844 / 390 }, true);
   assert.equal(landscapePhone.fov, 58);
@@ -465,5 +481,10 @@ test("computeResponsiveCameraSettings widens portrait mobile FOV, balances mobil
   const desktop = computeResponsiveCameraSettings({ width: 1280, height: 800, aspect: 1.6 }, false);
   assert.equal(desktop.fov, 54);
   assert.equal(desktop.distance, 4.9);
+  assert.equal(desktop.pitch, 0.28);
+  assert.equal(desktop.targetY, 1.15);
   assert.equal(desktop.outsideZ, 22.1);
+
+  const desktop1080 = computeResponsiveCameraSettings({ width: 1920, height: 1080, aspect: 16 / 9 }, false);
+  assert.deepEqual(desktop1080, desktop);
 });

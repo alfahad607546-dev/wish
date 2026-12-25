@@ -17,13 +17,12 @@ import { CharacterController } from "./CharacterController.js";
 import { HallCelebration3D } from "./HallCelebration3D.js";
 import { FireflySystem } from "./FireflySystem.js";
 import {
-  canLockOrientation,
   computeResponsiveCameraSettings,
   exitLandscapeFullscreen,
   getViewportMetrics,
   isMobileDevice,
   isPortraitOrientation,
-  tryEnterLandscapeFullscreen,
+  tryEnterPortraitMode,
 } from "./mobileLandscape.js";
 export { computeResponsiveCameraSettings };
 import {
@@ -192,7 +191,7 @@ class MemoryWorldExperience {
     });
 
     this.rotateLockBtn?.addEventListener("click", () => {
-      tryEnterLandscapeFullscreen({ rootEl: document.documentElement }).finally(() => {
+      tryEnterPortraitMode().finally(() => {
         this.scheduleOrientationRefresh();
       });
     });
@@ -256,7 +255,7 @@ class MemoryWorldExperience {
   }
 
   adjustZoom(delta) {
-    this.targetCameraDistance = Math.max(2.7, Math.min(8.8, this.targetCameraDistance + delta));
+    this.targetCameraDistance = Math.max(2.2, Math.min(8.8, this.targetCameraDistance + delta));
   }
 
   scheduleOrientationRefresh() {
@@ -274,24 +273,19 @@ class MemoryWorldExperience {
   updateMobileOrientationGate() {
     const mobileNow = isMobileDevice();
     this.isMobileClient = mobileNow;
+    const portraitNow = isPortraitOrientation(window);
     document.body?.classList?.toggle("is-mobile-hall", Boolean(this.isInMemoryHall && mobileNow));
+    document.body?.classList?.toggle("is-mobile-portrait", Boolean(this.isInMemoryHall && mobileNow && portraitNow));
 
-    const shouldBlock = Boolean(this.isInMemoryHall && mobileNow && isPortraitOrientation(window));
-    const wasBlocked = this.isBlockedByPortrait;
-    this.isBlockedByPortrait = shouldBlock;
-
+    // Portrait-first experience: never block vertical gameplay or force landscape rotate overlay
+    this.isBlockedByPortrait = false;
     if (this.rotateOverlayEl) {
-      this.rotateOverlayEl.hidden = !shouldBlock;
+      this.rotateOverlayEl.hidden = true;
     }
     if (this.rotateLockBtn) {
-      this.rotateLockBtn.hidden = !(shouldBlock && canLockOrientation(window));
+      this.rotateLockBtn.hidden = true;
     }
-
-    if (shouldBlock) {
-      this.activePointers.clear();
-      this.lastPinchDist = null;
-      this.joystick.setEnabled(false);
-    } else if (wasBlocked && this.characters?.surprisePhase === "exploring" && !this.photoViewer.isOpen()) {
+    if (this.characters?.surprisePhase === "exploring" && !this.photoViewer.isOpen()) {
       this.joystick.setEnabled(true);
     }
   }
@@ -312,7 +306,7 @@ class MemoryWorldExperience {
       this.rotateOverlayEl.hidden = true;
     }
     document.documentElement?.classList?.remove("is-hall-gameplay");
-    document.body?.classList?.remove("is-hall-gameplay", "is-mobile-hall");
+    document.body?.classList?.remove("is-hall-gameplay", "is-mobile-hall", "is-mobile-portrait");
     this.hallStageEl.hidden = true;
     exitLandscapeFullscreen();
     this.lettersStage.show();
@@ -325,10 +319,11 @@ class MemoryWorldExperience {
     document.body?.classList?.add("is-hall-gameplay");
     if (this.isMobileClient) {
       document.body?.classList?.add("is-mobile-hall");
+      document.body?.classList?.toggle("is-mobile-portrait", isPortraitOrientation(window));
     }
 
-    // Request fullscreen + landscape lock inside active user click gesture before async asset loading.
-    const lockPromise = tryEnterLandscapeFullscreen({ rootEl: document.documentElement });
+    // Prefer vertical portrait orientation on mobile without blocking the experience
+    const lockPromise = tryEnterPortraitMode();
     this.updateMobileOrientationGate();
 
     this.lettersStage.hide();
@@ -453,8 +448,8 @@ class MemoryWorldExperience {
     if (!this.openDoorBound && this.openDoorBtn) {
       this.openDoorBound = true;
       this.openDoorBtn.addEventListener("click", () => {
-        if (this.isMobileClient && !document.fullscreenElement && !document.webkitFullscreenElement) {
-          tryEnterLandscapeFullscreen({ rootEl: document.documentElement }).finally(() => {
+        if (this.isMobileClient) {
+          tryEnterPortraitMode().finally(() => {
             this.scheduleOrientationRefresh();
           });
         }
@@ -539,7 +534,7 @@ class MemoryWorldExperience {
     );
     this.raycaster.setFromCamera(ndc, this.camera);
     const hits = this.raycaster.intersectObjects(this.frames.getInteractiveMeshes(), false);
-    if (hits.length > 0 && hits[0].distance < 12) {
+    if (hits.length > 0 && hits[0].distance < 14) {
       const photoId = hits[0].object.userData.photoId;
       if (photoId) this.openFrame(photoId);
     }

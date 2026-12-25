@@ -1,6 +1,6 @@
 /**
- * Mobile device detection, Screen Orientation / Fullscreen helpers,
- * and reliable viewport sizing for 3D Memory Hall landscape gameplay.
+ * Mobile device detection, Screen Orientation helpers,
+ * and reliable viewport sizing for portrait-first 3D Memory Hall gameplay.
  */
 
 const MOBILE_UA_RE = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i;
@@ -40,6 +40,43 @@ export function isPortraitOrientation(win = typeof window !== "undefined" ? wind
 
 export function canLockOrientation(win = typeof window !== "undefined" ? window : null) {
   return Boolean(win?.screen?.orientation && typeof win.screen.orientation.lock === "function");
+}
+
+export async function tryEnterPortraitMode({
+  win = typeof window !== "undefined" ? window : null,
+  nav = typeof navigator !== "undefined" ? navigator : null,
+} = {}) {
+  const mobile = isMobileDevice({
+    userAgent: nav?.userAgent || "",
+    maxTouchPoints: Number(nav?.maxTouchPoints || 0),
+    innerWidth: win?.innerWidth || 1280,
+    innerHeight: win?.innerHeight || 720,
+    matchMedia: typeof win?.matchMedia === "function" ? win.matchMedia.bind(win) : null,
+  });
+  if (!mobile) {
+    return { skipped: true, orientationLocked: false };
+  }
+
+  let orientationLocked = false;
+  try {
+    if (canLockOrientation(win)) {
+      try {
+        await win.screen.orientation.lock("portrait-primary");
+        orientationLocked = true;
+      } catch {
+        try {
+          await win.screen.orientation.lock("portrait");
+          orientationLocked = true;
+        } catch {
+          orientationLocked = false;
+        }
+      }
+    }
+  } catch {
+    orientationLocked = false;
+  }
+
+  return { skipped: false, orientationLocked };
 }
 
 export async function tryEnterLandscapeFullscreen({
@@ -126,16 +163,19 @@ export function computeResponsiveCameraSettings(
   isMobile = false
 ) {
   const safeAspect = Math.max(0.35, Number(aspect) || width / Math.max(1, height) || 1.77);
-  if (safeAspect < 0.85) {
-    // Portrait mobile: widen vertical FOV cleanly so side gallery walls, columns & couple fit without fisheye stretch
-    const portraitFov = Math.round(Math.min(70, Math.max(58, 54 / Math.max(0.76, safeAspect))));
+  if (safeAspect < 0.95) {
+    // Portrait mobile / vertical screens: balance vertical FOV for ~42°–50° horizontal visibility of both gallery walls,
+    // keep camera closer & slightly raised toward eye/frame height so wall photos look crisp and upright without fisheye distortion.
+    const portraitFov = Math.round(
+      Math.min(80, Math.max(64, (2 * Math.atan(0.395 / Math.max(0.42, safeAspect)) * 180) / Math.PI))
+    );
     return {
       fov: portraitFov,
-      distance: 6.3,
-      pitch: 0.26,
-      targetY: 1.24,
-      outsideZ: 23.6,
-      enteringOffsetZ: 5.7,
+      distance: safeAspect < 0.6 ? 4.85 : 5.15,
+      pitch: 0.2,
+      targetY: 1.42,
+      outsideZ: 22.8,
+      enteringOffsetZ: 5.0,
     };
   }
   if (isMobile) {
