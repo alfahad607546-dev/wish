@@ -379,6 +379,244 @@ function createButterflyActorDom(hostEl) {
   };
 }
 
+const FLOWER_THEME_CYCLE = Object.freeze([
+  "white",
+  "pink",
+  "yellow",
+  "pink-cream",
+  "white-gold",
+]);
+
+function circlesOverlapLetterBox(x, y, radius, box, pad = 2) {
+  const nearestX = clamp(x, box.left, box.right);
+  const nearestY = clamp(y, box.top, box.bottom);
+  return Math.hypot(x - nearestX, y - nearestY) < radius + pad;
+}
+
+function pushOutsideLetterBox(x, y, radius, box, bounds, pad = 2) {
+  if (!circlesOverlapLetterBox(x, y, radius, box, pad)) {
+    return {
+      x: clamp(x, bounds.minX + radius, bounds.maxX - radius),
+      y: clamp(y, bounds.minY + radius, bounds.maxY - radius),
+    };
+  }
+
+  const req = radius + pad;
+  const candidates = [];
+
+  // Push left or right outside horizontal letter bounds if room exists inside showcase bounds
+  const leftCandX = box.left - req;
+  if (leftCandX >= bounds.minX + radius) {
+    candidates.push({ x: leftCandX, y: clamp(y, bounds.minY + radius, bounds.maxY - radius) });
+  }
+  const rightCandX = box.right + req;
+  if (rightCandX <= bounds.maxX - radius) {
+    candidates.push({ x: rightCandX, y: clamp(y, bounds.minY + radius, bounds.maxY - radius) });
+  }
+
+  // Push above or below letter glyph box only if vertical clearance exists without touching kicker/divider
+  const topCandY = box.top - req;
+  if (topCandY >= bounds.minY + radius) {
+    candidates.push({ x: clamp(x, bounds.minX + radius, bounds.maxX - radius), y: topCandY });
+  }
+  const botCandY = box.bottom + req;
+  if (botCandY <= bounds.maxY - radius) {
+    candidates.push({ x: clamp(x, bounds.minX + radius, bounds.maxX - radius), y: botCandY });
+  }
+
+  // Corner diagonal fallbacks just outside glyph corners
+  candidates.push(
+    {
+      x: clamp(box.left - req, bounds.minX + radius, bounds.maxX - radius),
+      y: clamp(y <= (box.top + box.bottom) * 0.5 ? box.top - req * 0.25 : box.bottom + req * 0.25, bounds.minY + radius, bounds.maxY - radius),
+    },
+    {
+      x: clamp(box.right + req, bounds.minX + radius, bounds.maxX - radius),
+      y: clamp(y <= (box.top + box.bottom) * 0.5 ? box.top - req * 0.25 : box.bottom + req * 0.25, bounds.minY + radius, bounds.maxY - radius),
+    }
+  );
+
+  let best = candidates[0];
+  let bestDist = Infinity;
+  for (const c of candidates) {
+    if (circlesOverlapLetterBox(c.x, c.y, radius, box, pad * 0.5)) continue;
+    const d = Math.hypot(c.x - x, c.y - y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = c;
+    }
+  }
+  return best;
+}
+
+/**
+ * Computes a balanced, non-overlapping perimeter floral arrangement around ANY rendered customer name.
+ * Measures actual width, height, character length, space gaps, and available showcase bounds across
+ * desktop, tablet, mobile portrait, and mobile landscape without hardcoding any specific name.
+ */
+export function computeDynamicNameFloralLayout({
+  nameWidth = 300,
+  nameHeight = 60,
+  charCount = 0,
+  spacePositions = [],
+  availableBounds = null,
+} = {}) {
+  const safeW = Math.max(40, Number(nameWidth) || 40);
+  const safeH = Math.max(20, Number(nameHeight) || 20);
+  const widthRatio = safeW / safeH;
+  const effectiveChars =
+    Number(charCount) > 0
+      ? Number(charCount)
+      : Math.max(1, Math.round(safeW / Math.max(16, safeH * 0.62)));
+
+  let count;
+  if (widthRatio < 2.5 || effectiveChars <= 3) {
+    count = 2;
+  } else if (widthRatio < 3.65 || effectiveChars <= 4) {
+    count = 3;
+  } else if (widthRatio < 5.45 || effectiveChars <= 7) {
+    count = 4;
+  } else {
+    count = 5;
+  }
+
+  // Tight glyph box inside heading line box so serifs/ascenders remain completely untouched
+  const textBox = {
+    left: 0,
+    top: safeH * 0.08,
+    right: safeW,
+    bottom: safeH * 0.88,
+  };
+
+  const defaultTopPad = clamp(safeH * 0.42, 14, 34);
+  const defaultBottomPad = clamp(safeH * 0.36, 12, 28);
+  const defaultSidePad = clamp(safeH * 0.62, 22, 52);
+
+  const bounds = {
+    minX: Number.isFinite(availableBounds?.minX) ? availableBounds.minX : -defaultSidePad,
+    maxX: Number.isFinite(availableBounds?.maxX) ? availableBounds.maxX : safeW + defaultSidePad,
+    minY: Number.isFinite(availableBounds?.minY) ? availableBounds.minY : -defaultTopPad,
+    maxY: Number.isFinite(availableBounds?.maxY) ? availableBounds.maxY : safeH + defaultBottomPad,
+  };
+
+  const availLeft = Math.max(0, -bounds.minX);
+  const availRight = Math.max(0, bounds.maxX - safeW);
+  const minSideSpace = Math.min(availLeft, availRight);
+
+  let scale = clamp(safeH / 58, 0.58, 1.04);
+  if (minSideSpace > 0 && minSideSpace < 24) {
+    scale = clamp(Math.min(scale, minSideSpace / 24), 0.5, 1.04);
+  }
+
+  const baseRadius = 12 * scale;
+  const sideClear = baseRadius + clamp(safeH * 0.14, 4, 12);
+  const leftFlankX = clamp(-sideClear, bounds.minX + baseRadius, -baseRadius - 2);
+  const rightFlankX = clamp(safeW + sideClear, safeW + baseRadius + 2, bounds.maxX - baseRadius);
+
+  const upperY = clamp(textBox.top + safeH * 0.06, bounds.minY + baseRadius, textBox.bottom - baseRadius);
+  const lowerY = clamp(textBox.bottom - safeH * 0.06, textBox.top + baseRadius, bounds.maxY - baseRadius);
+  const canPlaceCrownAbove = textBox.top - bounds.minY >= baseRadius * 2 + 2;
+  const crownY = canPlaceCrownAbove
+    ? clamp(textBox.top - baseRadius - 2, bounds.minY + baseRadius, textBox.top - baseRadius)
+    : clamp(textBox.top - baseRadius * 0.35, bounds.minY + baseRadius, upperY);
+
+  const spaceFrac =
+    Array.isArray(spacePositions) && spacePositions.length > 0
+      ? clamp(Number(spacePositions[Math.floor(spacePositions.length / 2)]) || 0.5, 0.25, 0.75)
+      : 0.5;
+  const crownX =
+    count >= 5 && !canPlaceCrownAbove && (!Array.isArray(spacePositions) || spacePositions.length === 0)
+      ? clamp(-sideClear * 1.35, bounds.minX + baseRadius, leftFlankX - baseRadius * 0.4)
+      : clamp(safeW * spaceFrac, bounds.minX + baseRadius, bounds.maxX - baseRadius);
+
+  let rawSlots;
+  if (count === 2) {
+    rawSlots = [
+      { x: leftFlankX, y: upperY, themeKey: FLOWER_THEME_CYCLE[0] },
+      { x: rightFlankX, y: lowerY, themeKey: FLOWER_THEME_CYCLE[1] },
+    ];
+  } else if (count === 3) {
+    rawSlots = [
+      { x: leftFlankX, y: upperY, themeKey: FLOWER_THEME_CYCLE[0] },
+      { x: rightFlankX, y: canPlaceCrownAbove ? upperY : clamp(safeH * 0.22, bounds.minY + baseRadius, safeH * 0.45), themeKey: FLOWER_THEME_CYCLE[1] },
+      { x: canPlaceCrownAbove ? clamp(safeW * 0.62, safeW * 0.35, rightFlankX) : rightFlankX, y: canPlaceCrownAbove ? lowerY : clamp(safeH * 0.82, safeH * 0.55, bounds.maxY - baseRadius), themeKey: FLOWER_THEME_CYCLE[2] },
+    ];
+    if (bounds.maxY - textBox.bottom >= baseRadius * 2 + 2) {
+      rawSlots[1] = { x: rightFlankX, y: upperY, themeKey: FLOWER_THEME_CYCLE[1] };
+      rawSlots[2] = { x: rightFlankX * 0.98, y: textBox.bottom + baseRadius + 1, themeKey: FLOWER_THEME_CYCLE[2] };
+    } else {
+      rawSlots[1] = { x: rightFlankX, y: clamp(textBox.top + safeH * 0.04, bounds.minY + baseRadius, safeH * 0.42), themeKey: FLOWER_THEME_CYCLE[1] };
+      rawSlots[2] = { x: rightFlankX, y: clamp(textBox.bottom - safeH * 0.02, safeH * 0.58, bounds.maxY - baseRadius), themeKey: FLOWER_THEME_CYCLE[2] };
+    }
+  } else if (count === 4) {
+    rawSlots = [
+      { x: leftFlankX, y: upperY, themeKey: FLOWER_THEME_CYCLE[0] },
+      { x: rightFlankX, y: upperY, themeKey: FLOWER_THEME_CYCLE[1] },
+      { x: leftFlankX, y: lowerY, themeKey: FLOWER_THEME_CYCLE[2] },
+      { x: rightFlankX, y: lowerY, themeKey: FLOWER_THEME_CYCLE[3] },
+    ];
+  } else {
+    rawSlots = [
+      { x: leftFlankX, y: upperY, themeKey: FLOWER_THEME_CYCLE[0] },
+      { x: rightFlankX, y: upperY, themeKey: FLOWER_THEME_CYCLE[1] },
+      { x: leftFlankX, y: lowerY, themeKey: FLOWER_THEME_CYCLE[2] },
+      { x: crownX, y: crownY, themeKey: FLOWER_THEME_CYCLE[3] },
+      { x: rightFlankX, y: lowerY, themeKey: FLOWER_THEME_CYCLE[4] },
+    ];
+  }
+
+  // Enforce strict non-overlap against letter bounding box, showcase bounds, and sibling flowers
+  const resolved = [];
+  for (let i = 0; i < rawSlots.length; i += 1) {
+    const raw = rawSlots[i];
+    const theme = FLOWER_THEMES[raw.themeKey] || FLOWER_THEMES.white;
+    const itemRadius = (theme.size * scale) * 0.44;
+    let pos = pushOutsideLetterBox(raw.x, raw.y, itemRadius, textBox, bounds, 2);
+
+    // Resolve flower-to-flower overlap gracefully inside outer perimeter bounds
+    for (let j = 0; j < resolved.length; j += 1) {
+      const other = resolved[j];
+      const minSep = (itemRadius + other.radius) * 0.96;
+      const dx = pos.x - other.x;
+      const dy = pos.y - other.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < minSep) {
+        const pushAngle = dist > 0.5 ? Math.atan2(dy, dx) : i % 2 === 0 ? -Math.PI * 0.5 : Math.PI * 0.5;
+        const nudged = pushOutsideLetterBox(
+          other.x + Math.cos(pushAngle) * (minSep + 2),
+          other.y + Math.sin(pushAngle) * (minSep + 2),
+          itemRadius,
+          textBox,
+          bounds,
+          2
+        );
+        if (Math.hypot(nudged.x - other.x, nudged.y - other.y) >= dist) {
+          pos = nudged;
+        }
+      }
+    }
+
+    resolved.push({
+      id: i,
+      themeKey: raw.themeKey,
+      x: Math.round(pos.x * 10) / 10,
+      y: Math.round(pos.y * 10) / 10,
+      scale: Math.round(scale * 1000) / 1000,
+      radius: Math.round(itemRadius * 10) / 10,
+    });
+  }
+
+  return {
+    count: resolved.length,
+    scale: Math.round(scale * 1000) / 1000,
+    nameWidth: safeW,
+    nameHeight: safeH,
+    textBox,
+    bounds,
+    slots: resolved,
+  };
+}
+
 export class BirthdayButterflyExperience {
   constructor({ stageEl, overlayEl, headingEl } = {}) {
     this.stageEl = stageEl;
@@ -386,17 +624,22 @@ export class BirthdayButterflyExperience {
     this.headingEl = headingEl;
 
     this.flowers = [];
+    this.floralLayerEl = null;
+    this.lastHeadingSignature = "";
+    this.lastLayoutSignature = "";
     this.actor = null;
     this.rafId = 0;
     this.running = false;
     this.destroyed = false;
     this.metricsDirty = true;
+    this.layoutDirty = true;
     this.reducedMotion =
       typeof window !== "undefined" &&
       window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
 
     this.stageRect = { left: 0, top: 0, width: 1024, height: 768 };
     this.headingBox = { x: 512, y: 140, width: 420, height: 70 };
+    this.floralBounds = null;
 
     // Butterfly kinematic state
     this.state = "entering";
@@ -438,32 +681,52 @@ export class BirthdayButterflyExperience {
   init() {
     if (!this.stageEl || !this.overlayEl || !this.headingEl) return;
 
-    const anchors = Array.from(this.headingEl.querySelectorAll("[data-flower-slot]"));
-    this.flowers = anchors.map((anchor, idx) =>
-      createFlowerDom(anchor, anchor.getAttribute("data-flower-slot") || "white", idx)
-    );
-
     this.actor = createButterflyActorDom(this.overlayEl);
+    this.syncFloralComposition({ forceRebuild: true });
     this.refreshMetrics();
 
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(() => {
+        this.layoutDirty = true;
         this.metricsDirty = true;
       });
       ro.observe(this.stageEl);
       ro.observe(this.headingEl);
+      const showcaseEl = this.headingEl.closest?.(".birthday-showcase");
+      if (showcaseEl) ro.observe(showcaseEl);
       this.cleanups.push(() => ro.disconnect());
     }
 
+    if (typeof MutationObserver !== "undefined") {
+      const mo = new MutationObserver(() => {
+        this.layoutDirty = true;
+        this.metricsDirty = true;
+      });
+      mo.observe(this.headingEl, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["aria-label"],
+      });
+      this.cleanups.push(() => mo.disconnect());
+    }
+
     const onResize = () => {
+      this.layoutDirty = true;
       this.metricsDirty = true;
     };
     window.addEventListener("resize", onResize, { passive: true });
-    this.cleanups.push(() => window.removeEventListener("resize", onResize));
+    window.addEventListener("orientationchange", onResize, { passive: true });
+    this.cleanups.push(() => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+    });
 
     if (document.fonts?.ready) {
       document.fonts.ready.then(() => {
         if (!this.destroyed) {
+          this.layoutDirty = true;
           this.metricsDirty = true;
         }
       });
@@ -473,6 +736,8 @@ export class BirthdayButterflyExperience {
       if (document.hidden) {
         this.pause();
       } else if (!this.stageEl.hidden && !this.destroyed) {
+        this.layoutDirty = true;
+        this.metricsDirty = true;
         this.start();
       }
     };
@@ -488,11 +753,195 @@ export class BirthdayButterflyExperience {
     this.start();
   }
 
+  measureHeadingCompositionInputs() {
+    const hRect = this.headingEl.getBoundingClientRect();
+    const sRect = this.stageEl.getBoundingClientRect();
+    const showcaseEl = this.headingEl.closest?.(".birthday-showcase");
+    const showcaseRect = showcaseEl?.getBoundingClientRect?.() || sRect;
+    const kickerEl = showcaseEl?.querySelector?.(".birthday-kicker");
+    const dividerEl = showcaseEl?.querySelector?.(".birthday-divider");
+    const kickerRect = kickerEl?.getBoundingClientRect?.() || null;
+    const dividerRect = dividerEl?.getBoundingClientRect?.() || null;
+
+    const rawText = String(
+      this.headingEl.getAttribute?.("aria-label") || this.headingEl.textContent || ""
+    )
+      .replace(/\u00a0/g, " ")
+      .trim();
+    const charCount = rawText.replace(/\s+/g, "").length;
+
+    const spacePositions = [];
+    if (hRect.width > 0) {
+      const wraps = Array.from(this.headingEl.querySelectorAll(".kayal-letter-wrap"));
+      for (const w of wraps) {
+        const ch = (w.textContent || "").replace(/\u00a0/g, " ");
+        if (ch === " " && typeof w.getBoundingClientRect === "function") {
+          const wr = w.getBoundingClientRect();
+          if (wr.width >= 0) {
+            spacePositions.push((wr.left - hRect.left + wr.width * 0.5) / hRect.width);
+          }
+        }
+      }
+    }
+
+    const sideMargin = 10;
+    const vertMargin = 4;
+    const leftBound = Math.max(showcaseRect.left, sRect.left) + sideMargin;
+    const rightBound = Math.min(showcaseRect.right, sRect.right) - sideMargin;
+    const topBarrier = kickerRect ? kickerRect.bottom + vertMargin : Math.max(showcaseRect.top, sRect.top) + 6;
+    const bottomBarrier = dividerRect ? dividerRect.top - vertMargin : Math.min(showcaseRect.bottom, sRect.bottom) - 6;
+
+    const availableBounds =
+      hRect.width > 0 && hRect.height > 0
+        ? {
+            minX: leftBound - hRect.left,
+            maxX: rightBound - hRect.left,
+            minY: Math.min(-10, topBarrier - hRect.top),
+            maxY: Math.max(hRect.height + 10, bottomBarrier - hRect.top),
+          }
+        : null;
+
+    return {
+      rawText,
+      hRect,
+      sRect,
+      showcaseRect,
+      nameWidth: hRect.width > 0 ? hRect.width : Math.max(120, charCount * 24),
+      nameHeight: hRect.height > 0 ? hRect.height : 48,
+      charCount,
+      spacePositions,
+      availableBounds,
+    };
+  }
+
+  ensureFloralLayer() {
+    if (!this.headingEl || typeof document === "undefined") return null;
+    // Remove legacy static anchors if present so only dynamic measured floral anchors exist
+    for (const oldAnchor of Array.from(this.headingEl.querySelectorAll(".kayal-flower-anchor"))) {
+      if (!oldAnchor.classList.contains("kayal-flower-anchor--dynamic")) {
+        oldAnchor.remove();
+      }
+    }
+    let layer = this.headingEl.querySelector(".birthday-floral-layer");
+    if (!layer) {
+      layer = document.createElement("span");
+      layer.className = "birthday-floral-layer";
+      layer.setAttribute("aria-hidden", "true");
+      this.headingEl.appendChild(layer);
+    }
+    this.floralLayerEl = layer;
+    return layer;
+  }
+
+  syncFloralComposition({ forceRebuild = false } = {}) {
+    if (!this.stageEl || !this.headingEl) return;
+    const inputs = this.measureHeadingCompositionInputs();
+    const layout = computeDynamicNameFloralLayout(inputs);
+    const headingChanged = inputs.rawText !== this.lastHeadingSignature;
+    const countChanged = layout.count !== this.flowers.length;
+    const needsRebuild = forceRebuild || headingChanged || countChanged || !this.floralLayerEl;
+
+    this.lastHeadingSignature = inputs.rawText;
+    this.lastLayoutSignature = `${Math.round(layout.nameWidth)}x${Math.round(layout.nameHeight)}:${layout.count}`;
+
+    const layer = this.ensureFloralLayer();
+    if (!layer) return;
+
+    if (needsRebuild) {
+      this.flowers.forEach((f) => f.anchorEl?.remove?.());
+      this.flowers = [];
+      this.activeFlower = null;
+      this.queuedFlower = null;
+      this.lastFlowerId = -1;
+
+      this.flowers = layout.slots.map((slot, idx) => {
+        const anchor = document.createElement("span");
+        anchor.className = `kayal-flower-anchor kayal-flower-anchor--dynamic kayal-flower-anchor--${slot.themeKey}`;
+        anchor.dataset.flowerSlot = slot.themeKey;
+        anchor.setAttribute("aria-hidden", "true");
+        anchor.style.left = `${slot.x.toFixed(1)}px`;
+        anchor.style.top = `${slot.y.toFixed(1)}px`;
+        anchor.style.transform = `translate(-50%, -50%) scale(${slot.scale})`;
+        layer.appendChild(anchor);
+
+        const flowerObj = createFlowerDom(anchor, slot.themeKey, idx);
+        if (this.bloomTriggerStarted || this.reducedMotion) {
+          flowerObj.bloomed = true;
+          flowerObj.bloomProgress = 1;
+          flowerObj.bloomDelaySec = 0;
+          flowerObj.root.style.opacity = "1";
+          flowerObj.root.style.transform = "scale(1)";
+        }
+        return flowerObj;
+      });
+    } else {
+      layout.slots.forEach((slot, idx) => {
+        const f = this.flowers[idx];
+        if (!f?.anchorEl) return;
+        f.anchorEl.style.left = `${slot.x.toFixed(1)}px`;
+        f.anchorEl.style.top = `${slot.y.toFixed(1)}px`;
+        f.anchorEl.style.transform = `translate(-50%, -50%) scale(${slot.scale})`;
+      });
+    }
+
+    this.layoutDirty = false;
+  }
+
+  getResolvedFloralBounds() {
+    if (this.floralBounds) return this.floralBounds;
+    const w = this.stageRect?.width || 1024;
+    const h = this.stageRect?.height || 768;
+    const hx = this.headingBox?.x || w * 0.5;
+    const hy = this.headingBox?.y || 140;
+    const hw = this.headingBox?.width || 420;
+    const hh = this.headingBox?.height || 70;
+    return {
+      left: Math.max(24, hx - hw * 0.5 - 56),
+      right: Math.min(w - 24, hx + hw * 0.5 + 56),
+      top: Math.max(24, hy - hh * 0.5 - 48),
+      bottom: Math.min(h - 24, hy + hh * 0.5 + 36),
+    };
+  }
+
+  clampToFloralBoundary(x, y, avoidLetters = true) {
+    const b = this.getResolvedFloralBounds();
+    let cx = clamp(x, b.left, b.right);
+    let cy = clamp(y, b.top, b.bottom);
+
+    if (avoidLetters && this.headingBox) {
+      const hLeft = this.headingBox.x - this.headingBox.width * 0.5 - 6;
+      const hRight = this.headingBox.x + this.headingBox.width * 0.5 + 6;
+      const hTop = this.headingBox.y - this.headingBox.height * 0.5 + 2;
+      const hBottom = this.headingBox.y + this.headingBox.height * 0.5 - 2;
+      if (cx > hLeft && cx < hRight && cy > hTop && cy < hBottom) {
+        const aboveY = this.headingBox.y - this.headingBox.height * 0.5 - 16;
+        if (aboveY >= b.top) {
+          cy = aboveY;
+        } else {
+          cx = cx <= this.headingBox.x ? Math.max(b.left, hLeft - 14) : Math.min(b.right, hRight + 14);
+        }
+      }
+    }
+    return { x: cx, y: cy };
+  }
+
   refreshMetrics() {
     if (!this.stageEl || !this.headingEl) return;
     const sRect = this.stageEl.getBoundingClientRect();
-    const hRect = this.headingEl.getBoundingClientRect();
     if (sRect.width === 0 || sRect.height === 0) return;
+
+    if (this.layoutDirty) {
+      this.syncFloralComposition();
+    }
+
+    const hRect = this.headingEl.getBoundingClientRect();
+    const showcaseEl = this.headingEl.closest?.(".birthday-showcase");
+    const showcaseRect = showcaseEl?.getBoundingClientRect?.() || sRect;
+    const headerEl = this.stageEl.querySelector?.(".letters-header");
+    const headerBottom = headerEl?.getBoundingClientRect?.()?.bottom ?? sRect.top + 16;
+    const dividerEl = showcaseEl?.querySelector?.(".birthday-divider");
+    const msgEl = showcaseEl?.querySelector?.(".birthday-message");
+    const showcaseBottom = (msgEl || dividerEl)?.getBoundingClientRect?.()?.bottom ?? showcaseRect.bottom;
 
     this.stageRect = {
       left: sRect.left,
@@ -508,16 +957,40 @@ export class BirthdayButterflyExperience {
       height: hRect.height,
     };
 
+    let minFX = hRect.left - sRect.left;
+    let maxFX = hRect.right - sRect.left;
+    let minFY = hRect.top - sRect.top;
+    let maxFY = hRect.bottom - sRect.top;
+
     for (const f of this.flowers) {
-      const targetRect = (f.coreEl || f.root).getBoundingClientRect();
+      const targetRect = (f.coreEl || f.root || f.anchorEl).getBoundingClientRect();
       f.x = targetRect.left - sRect.left + targetRect.width * 0.5;
       f.y = targetRect.top - sRect.top + targetRect.height * 0.5;
+      minFX = Math.min(minFX, f.x);
+      maxFX = Math.max(maxFX, f.x);
+      minFY = Math.min(minFY, f.y);
+      maxFY = Math.max(maxFY, f.y);
     }
+
+    const actorHalfW = sRect.width < 640 ? 22 : 28;
+    const actorHalfH = sRect.width < 640 ? 20 : 25;
+    const safeMinX = Math.max(showcaseRect.left - sRect.left + actorHalfW, actorHalfW + 8);
+    const safeMaxX = Math.min(showcaseRect.right - sRect.left - actorHalfW, sRect.width - actorHalfW - 8);
+    const safeMinY = Math.max(headerBottom - sRect.top + actorHalfH + 4, showcaseRect.top - sRect.top + actorHalfH * 0.6);
+    const safeMaxY = Math.min(showcaseBottom - sRect.top + 8, sRect.height - actorHalfH - 12);
+
+    this.floralBounds = {
+      left: clamp(minFX - actorHalfW * 0.85, safeMinX, this.headingBox.x - 18),
+      right: clamp(maxFX + actorHalfW * 0.85, this.headingBox.x + 18, safeMaxX),
+      top: clamp(minFY - actorHalfH * 1.15, safeMinY, this.headingBox.y - this.headingBox.height * 0.5 - 8),
+      bottom: clamp(maxFY + actorHalfH * 0.75, this.headingBox.y + this.headingBox.height * 0.5 + 4, safeMaxY),
+    };
 
     this.metricsDirty = false;
   }
 
   applyReducedMotionStaticScene() {
+    this.layoutDirty = true;
     this.refreshMetrics();
     this.flowers.forEach((f) => {
       f.bloomed = true;
@@ -536,24 +1009,29 @@ export class BirthdayButterflyExperience {
   }
 
   setupInitialEntryCurve() {
+    this.layoutDirty = true;
     this.refreshMetrics();
-    const startX = -46;
-    const startY = Math.max(24, this.headingBox.y - 88);
-    const destX = this.headingBox.x - this.headingBox.width * 0.14;
-    const destY = Math.max(44, this.headingBox.y - this.headingBox.height * 0.56);
+    const b = this.getResolvedFloralBounds();
+    const startX = Math.max(10, b.left - 18);
+    const startY = clamp(this.headingBox.y - this.headingBox.height * 0.85, b.top, this.headingBox.y - 16);
+    const rawDest = this.clampToFloralBoundary(
+      this.headingBox.x - this.headingBox.width * 0.16,
+      this.headingBox.y - this.headingBox.height * 0.65 - 12,
+      true
+    );
 
     this.pos = { x: startX, y: startY, alt: 38 };
-    this.vel = { x: 185, y: 16 };
+    this.vel = { x: 165, y: 8 };
     this.yawDeg = (Math.atan2(this.vel.y, this.vel.x) * 180) / Math.PI + 90;
 
     this.curve = {
       p0: { x: startX, y: startY },
-      p1: { x: startX + this.stageRect.width * 0.18, y: startY + 42 },
-      p2: { x: destX - 95, y: destY - 40 },
-      p3: { x: destX, y: destY },
+      p1: this.clampToFloralBoundary(lerp(startX, rawDest.x, 0.35), startY - 12, true),
+      p2: this.clampToFloralBoundary(lerp(startX, rawDest.x, 0.72), rawDest.y - 14, true),
+      p3: rawDest,
       startAlt: 38,
       endAlt: 22,
-      arcAmp: 9,
+      arcAmp: 7,
     };
     this.state = "entering";
     this.stateElapsed = 0;
@@ -584,18 +1062,20 @@ export class BirthdayButterflyExperience {
     const dirY = this.vel.y / speed;
     const leadDist = clamp(dist * 0.36, 36, 125);
 
-    const p1 = {
-      x: p0.x + dirX * leadDist,
-      y: p0.y + dirY * leadDist,
-    };
+    const p1 = this.clampToFloralBoundary(
+      p0.x + dirX * leadDist,
+      p0.y + dirY * leadDist,
+      true
+    );
 
     // Flare-in gently from slightly above and beside the blossom
     const sideSign = p0.x <= p3.x ? -1 : 1;
     const approachDist = clamp(dist * 0.28, 28, 72);
-    const p2 = {
-      x: p3.x + sideSign * approachDist * 0.65,
-      y: p3.y - approachDist * 0.85,
-    };
+    const p2 = this.clampToFloralBoundary(
+      p3.x + sideSign * approachDist * 0.65,
+      p3.y - approachDist * 0.85,
+      true
+    );
 
     this.perchOffsetDeg = sideSign * (14 + Math.random() * 20);
     const perch = this.getFlowerPerchPos(flower);
@@ -638,28 +1118,31 @@ export class BirthdayButterflyExperience {
 
     if (this.metricsDirty) this.refreshMetrics();
     const p0 = { x: this.pos.x, y: this.pos.y };
+    const b = this.getResolvedFloralBounds();
 
-    // Sometimes swoop briefly around the letters before heading to the next flower
+    // Arc gracefully over the upper floral canopy between blossoms, never slicing across the letters
     const nextFlower = this.pickNextFlower();
-    const midSign = Math.random() > 0.45 ? -1 : 1;
-    const destX = nextFlower
-      ? lerp(p0.x, nextFlower.x, 0.42) + (Math.random() - 0.5) * 44
-      : this.headingBox.x;
-    const destY = Math.max(
-      28,
-      this.headingBox.y + midSign * clamp(this.headingBox.height * 0.56, 26, 48)
+    const targetCanopyY = clamp(
+      this.headingBox.y - this.headingBox.height * 0.65 - 12,
+      b.top,
+      this.headingBox.y - 16
     );
+    const rawDestX = nextFlower
+      ? lerp(p0.x, nextFlower.x, 0.48) + (Math.random() - 0.5) * 28
+      : this.headingBox.x;
+    const p3 = this.clampToFloralBoundary(rawDestX, targetCanopyY, true);
 
     const yawRad = ((this.yawDeg - 90) * Math.PI) / 180;
-    const p1 = {
-      x: p0.x + Math.cos(yawRad) * 34,
-      y: p0.y + Math.sin(yawRad) * 34 - 30,
-    };
-    const p2 = {
-      x: destX - (destX - p0.x) * 0.25,
-      y: Math.min(p0.y, destY) - 42,
-    };
-    const p3 = { x: destX, y: destY };
+    const p1 = this.clampToFloralBoundary(
+      p0.x + Math.cos(yawRad) * 28,
+      Math.min(p0.y, targetCanopyY) - 18,
+      true
+    );
+    const p2 = this.clampToFloralBoundary(
+      lerp(p0.x, p3.x, 0.68),
+      Math.min(p0.y, p3.y) - 22,
+      true
+    );
 
     this.curve = {
       p0,
@@ -667,8 +1150,8 @@ export class BirthdayButterflyExperience {
       p2,
       p3,
       startAlt: 0,
-      endAlt: 28,
-      arcAmp: 9,
+      endAlt: 26,
+      arcAmp: 7,
     };
     this.queuedFlower = nextFlower;
     this.state = "cruising";
@@ -801,13 +1284,24 @@ export class BirthdayButterflyExperience {
         this.exploreOrigin = { x: this.pos.x, y: this.pos.y };
       }
     } else if (this.state === "exploring") {
-      // Gentle curved botanical figure-8 flight around the KAYALVIZHI letters
+      // Delicate curved canopy glide tracing the upper floral perimeter proportionally to headingBox width
       const p = clamp(this.stateElapsed / this.stateDuration, 0, 1);
+      const b = this.getResolvedFloralBounds();
       const theta = p * Math.PI * 1.45;
-      const spanX = clamp(this.headingBox.width * 0.28, 70, 165);
-      const spanY = clamp(this.headingBox.height * 0.42, 22, 38);
-      const targetX = this.headingBox.x + Math.sin(theta - 0.55) * spanX;
-      const targetY = this.headingBox.y - 12 + Math.sin(theta * 2) * spanY;
+      const spanX = clamp((b.right - b.left) * 0.36, 38, Math.max(60, this.headingBox.width * 0.46));
+      const canopyCenterY = clamp(
+        this.headingBox.y - this.headingBox.height * 0.65 - 12,
+        b.top + 8,
+        this.headingBox.y - 16
+      );
+      const spanY = clamp((this.headingBox.y - b.top) * 0.16, 6, 14);
+      const clampedTarget = this.clampToFloralBoundary(
+        this.headingBox.x + Math.sin(theta - 0.55) * spanX,
+        canopyCenterY + Math.sin(theta * 2) * spanY,
+        true
+      );
+      const targetX = clampedTarget.x;
+      const targetY = clampedTarget.y;
 
       const k = 1 - Math.exp(-6.5 * dt);
       const nx = lerp(this.pos.x, targetX, k);
@@ -1053,8 +1547,13 @@ export class BirthdayButterflyExperience {
     this.pause();
     this.cleanups.forEach((fn) => fn());
     this.cleanups = [];
-    this.flowers.forEach((f) => f.root.remove());
+    this.flowers.forEach((f) => {
+      f.root?.remove?.();
+      f.anchorEl?.remove?.();
+    });
     this.flowers = [];
+    this.floralLayerEl?.remove?.();
+    this.floralLayerEl = null;
     if (this.actor) {
       this.actor.shadowEl.remove();
       this.actor.actorEl.remove();

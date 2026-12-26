@@ -259,19 +259,8 @@ export function renderCustomizedHeadingLetters(headingEl, personName, doc = null
   headingEl.setAttribute("aria-label", chars.join(""));
   headingEl.innerHTML = "";
 
-  const n = chars.length;
-  const flowerIndices = new Set();
-  if (n > 0) {
-    const desired = Math.min(FLOWER_SLOTS.length, n);
-    for (let i = 0; i < desired; i += 1) {
-      const idx = Math.min(n - 1, Math.round((i * Math.max(1, n - 1)) / Math.max(1, desired - 1)));
-      if (chars[idx] !== " ") {
-        flowerIndices.add(idx);
-      }
-    }
-  }
-
-  let slotPtr = 0;
+  // Render clean typography spans only; BirthdayButterflyExperience dynamically builds
+  // and measures the balanced perimeter floral composition around the actual rendered text.
   chars.forEach((ch, idx) => {
     const wrap = targetDoc.createElement("span");
     wrap.className = "kayal-letter-wrap";
@@ -281,16 +270,6 @@ export function renderCustomizedHeadingLetters(headingEl, personName, doc = null
     letterSpan.className = "kayal-letter";
     letterSpan.textContent = ch === " " ? "\u00A0" : ch;
     wrap.appendChild(letterSpan);
-
-    if (flowerIndices.has(idx) && ch !== " ") {
-      const slot = FLOWER_SLOTS[slotPtr % FLOWER_SLOTS.length];
-      slotPtr += 1;
-      const anchor = targetDoc.createElement("span");
-      anchor.className = `kayal-flower-anchor kayal-flower-anchor--${slot}`;
-      anchor.dataset.flowerSlot = slot;
-      anchor.setAttribute("aria-hidden", "true");
-      wrap.appendChild(anchor);
-    }
 
     headingEl.appendChild(wrap);
   });

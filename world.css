@@ -293,10 +293,27 @@ body {
   display: inline-block;
 }
 
+.birthday-floral-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 6;
+}
+
 .kayal-flower-anchor {
   position: absolute;
   pointer-events: none;
   z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: center center;
+}
+
+.kayal-flower-anchor--dynamic {
+  width: 0;
+  height: 0;
 }
 
 .kayal-flower-anchor--k {
@@ -2355,7 +2372,7 @@ body.is-mobile-hall .controls-hint {
     letter-spacing: 0.06em;
   }
 
-  .kayal-flower-anchor {
+  .kayal-flower-anchor:not(.kayal-flower-anchor--dynamic) {
     transform: scale(0.76);
   }
 
