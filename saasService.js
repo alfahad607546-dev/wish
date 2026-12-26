@@ -913,9 +913,20 @@ export class SaasService {
       });
 
       if (!committed.ok) {
-        await this.repo.deletePermanentMediaPrefix({ licenseId, websiteId, sessionTokenHash: auth.sessionTokenHash });
-        await this.repo.abortGeneration({ websiteId, licenseId });
-        return { ok: false, status: 500, errors: [committed.errorMessage || "Failed to save website snapshot."] };
+        const rb = await this._rollbackGenerationSlot({
+          websiteId,
+          licenseId,
+          sessionTokenHash: auth.sessionTokenHash,
+          cleanupMedia: true,
+        });
+        return {
+          ok: false,
+          status: 500,
+          rolledBack: rb.rolledBack,
+          generationsUsed: rb.generationsUsed,
+          generationsRemaining: rb.generationsRemaining,
+          errors: [committed.errorMessage || "Failed to save website snapshot."],
+        };
       }
 
       const websites = this._normalizeWebsiteHistoryList(
@@ -936,16 +947,61 @@ export class SaasService {
         websites,
       };
     } catch (err) {
-      await this.repo.deletePermanentMediaPrefix({ licenseId, websiteId, sessionTokenHash: auth.sessionTokenHash }).catch(() => {});
-      const rb = await this.repo.abortGeneration({ websiteId, licenseId }).catch(() => ({}));
+      const rb = await this._rollbackGenerationSlot({
+        websiteId,
+        licenseId,
+        sessionTokenHash: auth.sessionTokenHash,
+        cleanupMedia: true,
+      });
       return {
         ok: false,
         status: err?.statusCode || 500,
         code: "GENERATION_ROLLED_BACK",
-        rolledBack: true,
+        rolledBack: rb.rolledBack,
         generationsUsed: rb.generationsUsed,
         generationsRemaining: rb.generationsRemaining,
-        errors: [err?.publicMessage || err?.message || "Upload failed. Generation credit was restored safely."],
+        ...(rb.rollbackError ? { rollbackError: rb.rollbackError } : {}),
+        errors: [
+          err?.publicMessage ||
+            err?.message ||
+            (rb.rolledBack
+              ? "Upload failed. Generation credit was restored safely."
+              : "Upload failed and automatic credit rollback could not be verified."),
+        ],
+      };
+    }
+  }
+
+  async _rollbackGenerationSlot({ websiteId, licenseId, sessionTokenHash = "", cleanupMedia = true } = {}) {
+    if (cleanupMedia) {
+      try {
+        await this.repo.deletePermanentMediaPrefix({ licenseId, websiteId, sessionTokenHash });
+      } catch (cleanErr) {
+        console.error("[saas:rollback]", {
+          stage: "cleanup_media",
+          message: String(cleanErr?.message || "Failed to delete staged media prefix").slice(0, 180),
+        });
+      }
+    }
+    try {
+      const rb = await this.repo.abortGeneration({ websiteId, licenseId });
+      return {
+        rolledBack: Boolean(rb?.rolledBack),
+        generationsUsed: rb?.generationsUsed,
+        generationsRemaining: rb?.generationsRemaining,
+        rollbackError: rb?.rollbackError || null,
+      };
+    } catch (rbErr) {
+      const msg = String(rbErr?.publicMessage || rbErr?.message || "Generation credit rollback failed").slice(0, 200);
+      console.error("[saas:rollback]", {
+        stage: "abort_generation",
+        message: msg,
+      });
+      return {
+        rolledBack: false,
+        generationsUsed: undefined,
+        generationsRemaining: undefined,
+        rollbackError: msg,
       };
     }
   }
@@ -1128,53 +1184,90 @@ export class SaasService {
       };
     }
 
-    const uploadGrants = [];
+    let uploadGrants = [];
     if (manifestCheck.items.length > 0) {
       const expMs = Date.now() + 15 * 60 * 1000;
-      try {
-        for (const item of manifestCheck.items) {
-          const authGrant = await this.repo.createDirectUploadAuthorization({
-            licenseId,
-            websiteId,
-            slotKey: item.slotKey,
-            mediaKind: item.mediaKind,
-            ext: item.ext,
-            mimeType: item.mimeType,
-            fileName: item.fileName,
-            byteSize: item.byteSize,
-            sessionTokenHash: auth.sessionTokenHash,
-          });
-          const expectedPath = buildSaasStoragePath(licenseId, websiteId, item.slotKey, item.ext);
-          const uploadTicket = this._signUploadTicket({
-            sessionTokenHash: auth.sessionTokenHash,
-            licenseId,
-            websiteId,
-            slotKey: item.slotKey,
-            storagePath: expectedPath,
-            mimeType: item.mimeType,
-            byteSize: item.byteSize,
-            expMs,
-          });
-          uploadGrants.push({
-            ...authGrant,
-            kind: item.kind,
-            slotIndex: item.slotIndex,
-            title: item.title,
-            ext: item.ext,
-            fileName: item.fileName,
-            byteSize: item.byteSize,
-            prefersTus: item.mediaKind === "audio" || item.byteSize > 4 * 1024 * 1024,
-            uploadTicket,
-          });
+      const maxSigningConcurrency = 4;
+      const items = manifestCheck.items;
+      const results = new Array(items.length);
+      let nextIdx = 0;
+      let firstError = null;
+
+      const worker = async () => {
+        while (true) {
+          if (firstError) return;
+          const idx = nextIdx;
+          nextIdx += 1;
+          if (idx >= items.length) return;
+          const item = items[idx];
+          try {
+            const authGrant = await this.repo.createDirectUploadAuthorization({
+              licenseId,
+              websiteId,
+              slotKey: item.slotKey,
+              mediaKind: item.mediaKind,
+              ext: item.ext,
+              mimeType: item.mimeType,
+              fileName: item.fileName,
+              byteSize: item.byteSize,
+              sessionTokenHash: auth.sessionTokenHash,
+            });
+            const expectedPath = buildSaasStoragePath(licenseId, websiteId, item.slotKey, item.ext);
+            const uploadTicket = this._signUploadTicket({
+              sessionTokenHash: auth.sessionTokenHash,
+              licenseId,
+              websiteId,
+              slotKey: item.slotKey,
+              storagePath: expectedPath,
+              mimeType: item.mimeType,
+              byteSize: item.byteSize,
+              expMs,
+            });
+            results[idx] = {
+              ...authGrant,
+              kind: item.kind,
+              slotIndex: item.slotIndex,
+              title: item.title,
+              ext: item.ext,
+              fileName: item.fileName,
+              byteSize: item.byteSize,
+              prefersTus: item.mediaKind === "audio" || item.byteSize > 4 * 1024 * 1024,
+              uploadTicket,
+            };
+          } catch (itemErr) {
+            if (!firstError) firstError = itemErr;
+            return;
+          }
         }
+      };
+
+      try {
+        await Promise.all(
+          Array.from({ length: Math.min(maxSigningConcurrency, items.length) }, () => worker())
+        );
+        if (firstError) throw firstError;
+        uploadGrants = results;
       } catch (err) {
-        await this.repo.abortGeneration({ websiteId, licenseId }).catch(() => {});
+        const rb = await this._rollbackGenerationSlot({
+          websiteId,
+          licenseId,
+          sessionTokenHash: auth.sessionTokenHash,
+          cleanupMedia: false,
+        });
+        const baseMsg = err?.publicMessage || err?.message || "Could not authorize media uploads.";
         return {
           ok: false,
           status: err?.statusCode || 500,
           code: "UPLOAD_AUTH_FAILED",
-          rolledBack: true,
-          errors: [err?.publicMessage || err?.message || "Could not authorize media uploads. Generation credit restored."],
+          rolledBack: rb.rolledBack,
+          generationsUsed: rb.generationsUsed,
+          generationsRemaining: rb.generationsRemaining,
+          ...(rb.rollbackError ? { rollbackError: rb.rollbackError } : {}),
+          errors: [
+            rb.rolledBack
+              ? `${baseMsg} Generation credit was safely restored.`
+              : `${baseMsg} Automatic credit rollback could not be confirmed (${rb.rollbackError || "unknown error"}).`,
+          ],
         };
       }
     }
@@ -1254,17 +1347,20 @@ export class SaasService {
         uploaded: { ...saved, kind: target.kind, slotIndex: target.slotIndex, title: target.title },
       };
     } catch (err) {
-      await this.repo
-        .deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash })
-        .catch(() => {});
-      const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => ({}));
+      const rb = await this._rollbackGenerationSlot({
+        websiteId,
+        licenseId: auth.license.id,
+        sessionTokenHash: auth.sessionTokenHash,
+        cleanupMedia: true,
+      });
       return {
         ok: false,
         status: err?.statusCode || 500,
         code: "GENERATION_ROLLED_BACK",
-        rolledBack: Boolean(rb?.rolledBack),
-        generationsUsed: rb?.generationsUsed,
-        generationsRemaining: rb?.generationsRemaining,
+        rolledBack: rb.rolledBack,
+        generationsUsed: rb.generationsUsed,
+        generationsRemaining: rb.generationsRemaining,
+        ...(rb.rollbackError ? { rollbackError: rb.rollbackError } : {}),
         errors: [err?.publicMessage || err?.message || "Media upload failed. Generation credit was restored safely."],
       };
     }
@@ -1286,17 +1382,20 @@ export class SaasService {
       return { ok: false, status: 401, errors: ["Valid session and websiteId required."] };
     }
     const rollbackAndFail = async (status, message) => {
-      await this.repo
-        .deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash })
-        .catch(() => {});
-      const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id }).catch(() => ({}));
+      const rb = await this._rollbackGenerationSlot({
+        websiteId,
+        licenseId: auth.license.id,
+        sessionTokenHash: auth.sessionTokenHash,
+        cleanupMedia: true,
+      });
       return {
         ok: false,
         status,
         code: "GENERATION_ROLLED_BACK",
-        rolledBack: Boolean(rb?.rolledBack),
-        generationsUsed: rb?.generationsUsed,
-        generationsRemaining: rb?.generationsRemaining,
+        rolledBack: rb.rolledBack,
+        generationsUsed: rb.generationsUsed,
+        generationsRemaining: rb.generationsRemaining,
+        ...(rb.rollbackError ? { rollbackError: rb.rollbackError } : {}),
         errors: [message],
       };
     };
@@ -1466,9 +1565,13 @@ export class SaasService {
   async abortChunkedGeneration({ sessionToken, expectedUrlToken = null, websiteId } = {}) {
     const auth = await this.validateCustomerSession(sessionToken, { expectedUrlToken: expectedUrlToken || null });
     if (!auth || !websiteId) return { ok: false, rolledBack: false };
-    await this.repo.deletePermanentMediaPrefix({ licenseId: auth.license.id, websiteId, sessionTokenHash: auth.sessionTokenHash }).catch(() => {});
-    const rb = await this.repo.abortGeneration({ websiteId, licenseId: auth.license.id });
-    return { ok: true, ...rb };
+    const rb = await this._rollbackGenerationSlot({
+      websiteId,
+      licenseId: auth.license.id,
+      sessionTokenHash: auth.sessionTokenHash,
+      cleanupMedia: true,
+    });
+    return { ok: rb.rolledBack || !rb.rollbackError, ...rb };
   }
 
   async getPublishedSite(publicSlug) {

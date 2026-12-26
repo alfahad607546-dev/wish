@@ -825,27 +825,63 @@ export class MockSaasRepository {
   }
 }
 
+function sanitizeEndpointPathForLog(rawPath) {
+  return String(rawPath || "")
+    .replace(
+      /(\/storage\/v1\/object\/(?:upload\/sign|sign|list|info|copy|move)?\/?[^/]+\/)(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/){1,2}([^\s?#]+)/gi,
+      "$1[REDACTED]/$2"
+    )
+    .replace(/(customer-media\/)[^\s?#]+/gi, "$1[REDACTED]")
+    .replace(/([?&](?:token|uploadToken|signature)=)[^&\s"']+/gi, "$1[REDACTED]");
+}
+
 function redactDiagnosticText(raw) {
   return String(raw || "")
+    .replace(/([?&](?:token|uploadToken|signature)=)[^&\s"']+/gi, "$1[REDACTED]")
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
     .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+/g, "[REDACTED_JWT]")
     .replace(/sb_(?:publishable|secret)_[A-Za-z0-9_-]+/g, "[REDACTED_KEY]")
     .replace(/BDAY-[A-Z0-9]{4}-[A-Z0-9]{4}/gi, "BDAY-[REDACTED]")
+    .replace(/customer-media\/[^\s"')]+/gi, "customer-media/[REDACTED]")
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[^\s"')]+/gi, "[REDACTED_PATH]")
     .slice(0, 220);
 }
 
 function extractFetchCause(error) {
-  const cause = error?.cause && typeof error.cause === "object" ? error.cause : null;
-  let causeCode = cause?.code ? String(cause.code) : null;
+  // Unwrap @supabase/storage-js StorageUnknownError.originalError -> TypeError.cause
+  const wrappedOrig =
+    error?.originalError && typeof error.originalError === "object" ? error.originalError : null;
+  const rootErr = wrappedOrig || error;
+  const cause =
+    rootErr?.cause && typeof rootErr.cause === "object"
+      ? rootErr.cause
+      : error?.cause && typeof error.cause === "object"
+        ? error.cause
+        : null;
+
+  let causeCode = cause?.code
+    ? String(cause.code)
+    : rootErr?.code
+      ? String(rootErr.code)
+      : rootErr?.name === "TimeoutError" || error?.name === "TimeoutError"
+        ? "ETIMEDOUT"
+        : null;
   const parts = [];
   if (cause) {
-    if (causeCode) parts.push(causeCode);
+    if (causeCode && !parts.includes(causeCode)) parts.push(causeCode);
     if (cause.syscall) parts.push(String(cause.syscall));
-    if (cause.message && String(cause.message) !== String(error?.message || "")) {
+    if (cause.message && String(cause.message) !== String(rootErr?.message || "")) {
       parts.push(String(cause.message));
     }
+  } else if (wrappedOrig) {
+    if (causeCode) parts.push(causeCode);
+    if (wrappedOrig.message && String(wrappedOrig.message) !== String(error?.message || "")) {
+      parts.push(String(wrappedOrig.message));
+    }
+  } else if (rootErr?.name === "TimeoutError") {
+    parts.push("ETIMEDOUT Request timed out");
   }
-  const details = String(error?.details || "");
+  const details = String(rootErr?.details || error?.details || "");
   if (parts.length === 0 && details) {
     const causedByLine = details
       .split(/\r?\n/)
@@ -865,8 +901,11 @@ function extractFetchCause(error) {
 
 function isTransientTransportError(error) {
   if (!error) return false;
-  if (error.code && !String(error.code).startsWith("PGRST") && !/^\d{5}$/.test(String(error.code))) {
-    const code = String(error.code).toUpperCase();
+  const wrappedOrig =
+    error?.originalError && typeof error.originalError === "object" ? error.originalError : null;
+  const target = wrappedOrig || error;
+  const code = target?.code ? String(target.code).toUpperCase() : "";
+  if (code && !code.startsWith("PGRST") && !/^\d{5}$/.test(code)) {
     if (
       [
         "ECONNRESET",
@@ -885,11 +924,29 @@ function isTransientTransportError(error) {
       return true;
     }
   }
-  const msg = String(error?.message || "");
-  const details = String(error?.details || "");
-  if (error?.name === "AbortError" || error?.name === "TimeoutError") return true;
-  if (/TypeError:\s*fetch failed/i.test(msg) || /fetch failed/i.test(msg)) return true;
-  if (/ECONNRESET|ETIMEDOUT|UND_ERR_|socket hang up|TLS|certificate/i.test(details)) return true;
+  const causeCode = target?.cause?.code ? String(target.cause.code).toUpperCase() : "";
+  if (
+    [
+      "ECONNRESET",
+      "ETIMEDOUT",
+      "UND_ERR_SOCKET",
+      "UND_ERR_CONNECT_TIMEOUT",
+      "UND_ERR_HEADERS_TIMEOUT",
+      "UND_ERR_BODY_TIMEOUT",
+      "EPIPE",
+      "ECONNABORTED",
+      "EAI_AGAIN",
+      "ENOTFOUND",
+      "ECONNREFUSED",
+    ].includes(causeCode)
+  ) {
+    return true;
+  }
+  const msg = String(target?.message || error?.message || "");
+  const details = String(target?.details || error?.details || "");
+  if (target?.name === "AbortError" || target?.name === "TimeoutError" || error?.name === "TimeoutError") return true;
+  if (/TypeError:\s*fetch failed/i.test(msg) || /fetch failed/i.test(msg) || /timed out/i.test(msg)) return true;
+  if (/ECONNRESET|ETIMEDOUT|UND_ERR_|socket hang up|TLS|certificate|TimeoutError/i.test(details)) return true;
   return false;
 }
 
@@ -1037,7 +1094,8 @@ export class SupabaseSaasRepository {
       }
     })();
 
-    const perAttemptTimeoutMs = process.env?.VERCEL ? 4_500 : 12_000;
+    const safeEndpointPath = sanitizeEndpointPathForLog(endpointPath);
+    const perAttemptTimeoutMs = process.env?.VERCEL ? 8_000 : 12_000;
     const doSingleAttempt = async (useHttpsFallback) => {
       if (this.fetch) {
         return await this.fetch(input, init);
@@ -1053,13 +1111,24 @@ export class SupabaseSaasRepository {
         init?.signal || !timeoutSignal
           ? init
           : { ...init, signal: timeoutSignal };
-      return await fetch(input, mergedInit);
+      try {
+        return await fetch(input, mergedInit);
+      } catch (fetchErr) {
+        if (fetchErr?.name === "TimeoutError" || fetchErr?.code === 23) {
+          const toErr = new Error(`HTTPS request timed out after ${perAttemptTimeoutMs}ms`);
+          toErr.code = "ETIMEDOUT";
+          throw new TypeError("fetch failed", { cause: toErr });
+        }
+        throw fetchErr;
+      }
     };
 
     const maxAttempts = idempotent ? (this.fetch ? 2 : 3) : 1;
     let lastErr = null;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const useFallback = !this.fetch && (forceFreshHttps || attempt === maxAttempts - 1);
+      // Attempt 0 always uses pooled native fetch() unless forceFreshHttps is requested;
+      // node:https fallback is used only on the final retry attempt when native fetch fails.
+      const useFallback = !this.fetch && (forceFreshHttps || (attempt > 0 && attempt === maxAttempts - 1));
       try {
         const res = await doSingleAttempt(useFallback);
         if (idempotent && attempt < maxAttempts - 1 && [502, 503, 504].includes(res.status)) {
@@ -1072,7 +1141,7 @@ export class SupabaseSaasRepository {
         lastErr = err;
         const { causeCode, causeSummary } = extractFetchCause(err);
         console.error("[supabase:transport]", {
-          endpoint: endpointPath,
+          endpoint: safeEndpointPath,
           attempt: attempt + 1,
           idempotent,
           transport: this.fetch ? "injected" : useFallback ? "node:https" : "fetch",
@@ -1747,13 +1816,16 @@ export class SupabaseSaasRepository {
     sessionTokenHash = "",
   }) {
     const storagePath = buildSaasStoragePath(licenseId, websiteId, slotKey, ext);
-    const scopedClient = this._makeStorageClient(sessionTokenHash);
+    // Retrying createSignedUploadUrl(..., { upsert: true }) is safe & idempotent:
+    // it deterministically mints a signed upload token for the newly-reserved websiteId slot without duplicating records or credits.
+    const scopedClient = this._makeStorageClient(sessionTokenHash, { idempotent: true });
     const authMode = this.serviceRoleKey ? "service_role" : sessionTokenHash ? "anon_session_header" : "anon";
     const { data, error } = await scopedClient.storage.from(this.bucketName).createSignedUploadUrl(storagePath, {
       upsert: true,
     });
     if (error || !data?.signedUrl || !data?.token) {
       const status = Number(error?.statusCode || error?.status) || 500;
+      const { causeCode, causeSummary } = extractFetchCause(error);
       const rawMessage = redactDiagnosticText(String(error?.message || "Could not create signed upload URL"));
       console.error("[supabase:storage]", {
         op: "create_signed_upload_url",
@@ -1764,8 +1836,9 @@ export class SupabaseSaasRepository {
         byteSize: Number(byteSize || 0),
         authMode,
         status,
-        code: error?.code || null,
+        code: error?.code || causeCode || null,
         message: rawMessage,
+        cause: causeSummary || null,
       });
       const isRlsDenied =
         /row-level security policy/i.test(rawMessage) || status === 403 || String(error?.code || "") === "42501";
@@ -1780,7 +1853,9 @@ export class SupabaseSaasRepository {
         throw diagErr;
       }
       const diagErr = this._diag("Supabase Storage upload authorization failed", error || { message: rawMessage });
-      if (status >= 400 && status < 600) diagErr.statusCode = status;
+      if (causeCode === "ETIMEDOUT") diagErr.statusCode = 504;
+      else if (isTransientTransportError(error)) diagErr.statusCode = 503;
+      else if (status >= 400 && status < 600) diagErr.statusCode = status;
       throw diagErr;
     }
 
@@ -1937,11 +2012,21 @@ export class SupabaseSaasRepository {
   }
 
   async abortGeneration({ websiteId, licenseId }) {
-    const { data, error } = await this.client.rpc("saas_abort_generation", {
+    // saas_abort_generation is idempotent via status='reserved' row guard; allow bounded transient retries.
+    const { data, error } = await this.readClient.rpc("saas_abort_generation", {
       p_website_id: websiteId,
       p_license_id: licenseId,
     });
-    if (error) return { rolledBack: false, generationsUsed: 0, generationsRemaining: 0 };
+    if (error) {
+      const { causeCode, causeSummary } = extractFetchCause(error);
+      console.error("[supabase:rollback]", {
+        op: "saas_abort_generation",
+        code: error?.code || causeCode || null,
+        message: redactDiagnosticText(error?.message || "abort_generation RPC failed"),
+        cause: causeSummary || null,
+      });
+      throw this._diag("Generation rollback failed", error);
+    }
     const row = Array.isArray(data) ? data[0] : data;
     return {
       rolledBack: Boolean(row?.rolled_back),

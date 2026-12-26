@@ -4222,3 +4222,218 @@ test("Direct upload resilience: XHR->Fetch->signed-TUS fallback, 45s timeout, ca
   assert.equal(abort2.rolledBack, false, "Duplicate abort must restore credit at most once");
   assert.equal((await repo.findLicenseById(created.license.id)).generationsUsed, creditsBeforeFail);
 });
+
+test("Server-side createSignedUploadUrl resilience: pooled fetch first attempt, 8000ms Vercel timeout, ETIMEDOUT retries & originalError unwrap, concurrency<=4 for 1/5/10/10+audio, path redaction, and explicit rollback errors", async () => {
+  const { SupabaseSaasRepository } = await import("./saasRepository.js");
+  const { SaasService } = await import("./saasService.js");
+
+  const fakeAnonKey = "test_public_anon_key_12345678901234567890";
+  const fakeServiceKey = "test_server_only_service_key_1234567890";
+  const licId = "e0996fc1-a4db-484b-86a3-ae10294102c2";
+
+  // 1. Attempt 0 uses pooled native fetch() (NOT forced node:https) even when idempotent=false
+  const origGlobalFetch = globalThis.fetch;
+  const origVercel = process.env.VERCEL;
+  const origConsoleError = console.error;
+  const capturedLogs = [];
+  console.error = (...args) => capturedLogs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+
+  try {
+    process.env.VERCEL = "1";
+    const nativeCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      nativeCalls.push({ url: String(url), hasSignal: Boolean(init.signal) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+
+    const nativeRepo = new SupabaseSaasRepository({
+      supabaseUrl: "https://example.supabase.co",
+      apiKey: fakeAnonKey,
+      serviceRoleKey: fakeServiceKey,
+    });
+    const nonIdempRes = await nativeRepo._executeFetch("https://example.supabase.co/storage/v1/object/upload/sign/customer-media/a/b/p.jpg", { method: "POST" }, { idempotent: false });
+    assert.equal(nonIdempRes.status, 200);
+    assert.equal(nativeCalls.length, 1, "Attempt 1 must use pooled native fetch() instead of cold node:https");
+    assert.equal(nativeCalls[0].hasSignal, true, "Vercel native fetch attempt must carry 8000ms AbortSignal timeout");
+  } finally {
+    globalThis.fetch = origGlobalFetch;
+    if (origVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = origVercel;
+    console.error = origConsoleError;
+  }
+
+  // 2. Multi-batch (1, 5, 10 photos & 10 photos + audio) with transient ETIMEDOUT retries, concurrency <= 4,
+  //    StorageUnknownError.originalError unwrap, private storage path redaction, and non-swallowed rollback failure
+  capturedLogs.length = 0;
+  console.error = (...args) => capturedLogs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+
+  try {
+    let usedCredits = 0;
+    let activeSignCalls = 0;
+    let peakSignConcurrency = 0;
+    let failSlot06Once = true;
+    let failAllSignCalls = false;
+    let failAbortRpc = false;
+    let reserveCount = 0;
+    let abortCalls = 0;
+    const signCallCountsBySlot = new Map();
+
+    const supaFetch = async (url, init = {}) => {
+      const u = String(url);
+      const parsed = new URL(u);
+      const okJson = (p) => new Response(JSON.stringify(p), { status: 200, headers: { "content-type": "application/json" } });
+
+      if (parsed.pathname.startsWith("/storage/v1/object/upload/sign/")) {
+        const objPath = parsed.pathname.slice("/storage/v1/object/upload/sign/".length);
+        const slotName = objPath.split("/").pop();
+        signCallCountsBySlot.set(slotName, (signCallCountsBySlot.get(slotName) || 0) + 1);
+        activeSignCalls += 1;
+        peakSignConcurrency = Math.max(peakSignConcurrency, activeSignCalls);
+        await new Promise((r) => setTimeout(r, 12));
+        try {
+          if (failAllSignCalls) {
+            throw new TypeError("fetch failed", {
+              cause: Object.assign(new Error("HTTPS request timed out after 8000ms"), { code: "ETIMEDOUT" }),
+            });
+          }
+          if (failSlot06Once && slotName === "photo-06.jpg") {
+            failSlot06Once = false;
+            throw new TypeError("fetch failed", {
+              cause: Object.assign(new Error("HTTPS request timed out after 8000ms"), { code: "ETIMEDOUT" }),
+            });
+          }
+          return okJson({ url: `/storage/v1/object/upload/sign/${objPath}?token=tok-${slotName}` });
+        } finally {
+          activeSignCalls -= 1;
+        }
+      }
+
+      if (u.includes("saas_validate_session")) {
+        return okJson([{
+          valid: true,
+          license_id: licId,
+          url_token_prefix: "tokA",
+          code_prefix: "BDAY-****",
+          customer_label: "Customer A",
+          activation_status: "active",
+          max_generations: 10,
+          generations_used: usedCredits,
+          device_label: "Mobile",
+          websites: [],
+        }]);
+      }
+      if (u.includes("saas_reserve_generation_slot")) {
+        reserveCount += 1;
+        usedCredits += 1;
+        return okJson([{ ok: true, error_code: "RESERVED", generation_number: usedCredits, max_generations: 10, generations_used: usedCredits, generations_remaining: 10 - usedCredits }]);
+      }
+      if (u.includes("saas_abort_generation")) {
+        abortCalls += 1;
+        if (failAbortRpc) {
+          return new Response(JSON.stringify({ code: "57014", message: "Abort RPC connection drop" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        usedCredits = Math.max(0, usedCredits - 1);
+        return okJson([{ rolled_back: true, generations_used: usedCredits, generations_remaining: 10 - usedCredits }]);
+      }
+      return okJson({});
+    };
+
+    const repo = new SupabaseSaasRepository({
+      supabaseUrl: "https://example.supabase.co",
+      apiKey: fakeAnonKey,
+      serviceRoleKey: fakeServiceKey,
+      fetchImpl: supaFetch,
+    });
+    const svc = new SaasService(repo, { adminSecret: ADMIN_SECRET });
+
+    for (const sc of [
+      { label: "1 photo", photos: 1, audio: false },
+      { label: "5 photos", photos: 5, audio: false },
+      { label: "10 photos (with photo-06 ETIMEDOUT retry)", photos: 10, audio: false },
+      { label: "10 photos + audio", photos: 10, audio: true },
+    ]) {
+      const manifest = Array.from({ length: sc.photos }, (_, i) => ({
+        kind: "slot",
+        slotIndex: i,
+        fileName: `pic-${i + 1}.jpg`,
+        mimeType: "image/jpeg",
+        size: 120_000,
+      }));
+      if (sc.audio) {
+        manifest.push({ kind: "music", fileName: "song.mp3", mimeType: "audio/mpeg", size: 5 * 1024 * 1024 });
+      }
+      const begin = await svc.beginChunkedGeneration({
+        sessionToken: "valid-sess-token",
+        payload: {
+          personName: "Meera",
+          partnerName: "Dev",
+          recipientGender: "female",
+          cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+          mediaManifest: manifest,
+        },
+      });
+      assert.equal(begin.ok, true, `${sc.label}: transient ETIMEDOUT retry must succeed`);
+      assert.equal(begin.uploadGrants.length, manifest.length);
+      for (const g of begin.uploadGrants) {
+        assert.match(g.tusEndpoint, /\/storage\/v1\/upload\/resumable\/sign$/);
+        assert.match(g.signedUrl, /\/storage\/v1\/object\/upload\/sign\/customer-media\//);
+        assert.ok(g.token && g.uploadTicket);
+      }
+    }
+
+    assert.equal(reserveCount, 4, "4 beginChunkedGeneration runs reserve exactly 4 times despite photo-06 retry");
+    assert.equal(usedCredits, 4);
+    assert.equal(signCallCountsBySlot.get("photo-06.jpg"), 3, "photo-06 retried after transient ETIMEDOUT (1 fail + 1 retry in 10-photo + 1 run in 10+audio)");
+    assert.ok(peakSignConcurrency <= 4, `Signed URL concurrency must be <= 4, got ${peakSignConcurrency}`);
+    assert.ok(peakSignConcurrency >= 2, `10-photo signing should parallelize cleanly (peak=${peakSignConcurrency})`);
+
+    // Logs emitted during photo-06 retry must NEVER contain raw licenseId UUID paths
+    const combinedLogs = capturedLogs.join("\n");
+    assert.doesNotMatch(combinedLogs, new RegExp(licId), "Transport/storage logs must redact private licenseId storage paths");
+    assert.match(combinedLogs, /ETIMEDOUT/);
+
+    // 3. Exhausted retries unwrap StorageUnknownError.originalError -> ETIMEDOUT + 504 + atomic credit rollback
+    failAllSignCalls = true;
+    const creditsBeforeTimeout = usedCredits;
+    const failedBegin = await svc.beginChunkedGeneration({
+      sessionToken: "valid-sess-token",
+      payload: {
+        personName: "Meera",
+        partnerName: "Dev",
+        recipientGender: "female",
+        cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+        mediaManifest: [{ kind: "slot", slotIndex: 0, fileName: "shot.jpg", mimeType: "image/jpeg", size: 120_000 }],
+      },
+    });
+    assert.equal(failedBegin.ok, false);
+    assert.equal(failedBegin.status, 504);
+    assert.equal(failedBegin.code, "UPLOAD_AUTH_FAILED");
+    assert.equal(failedBegin.rolledBack, true);
+    assert.equal(usedCredits, creditsBeforeTimeout, "Credit must be restored atomically when signing fails");
+    assert.match(failedBegin.errors[0], /ETIMEDOUT/, "StorageUnknownError.originalError cause must surface cleanly");
+    assert.equal(abortCalls, 1);
+
+    // 4. If rollback itself fails, never swallow silently or lie with rolledBack=true
+    failAbortRpc = true;
+    const failedRollback = await svc.beginChunkedGeneration({
+      sessionToken: "valid-sess-token",
+      payload: {
+        personName: "Meera",
+        partnerName: "Dev",
+        recipientGender: "female",
+        cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+        mediaManifest: [{ kind: "slot", slotIndex: 0, fileName: "shot.jpg", mimeType: "image/jpeg", size: 120_000 }],
+      },
+    });
+    assert.equal(failedRollback.ok, false);
+    assert.equal(failedRollback.rolledBack, false);
+    assert.match(failedRollback.rollbackError || "", /Generation rollback failed/i);
+    assert.match(failedRollback.errors[0], /Automatic credit rollback could not be confirmed/i);
+    assert.match(capturedLogs.join("\n"), /\[supabase:rollback\]|\[saas:rollback\]/);
+  } finally {
+    console.error = origConsoleError;
+  }
+});
