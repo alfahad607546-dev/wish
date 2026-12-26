@@ -19,7 +19,7 @@ import {
   getReviewScopeFromLocation,
   getScopedReviewStorageKey,
 } from "./publicSiteLoader.js";
-import { executeDirectUploadGrant } from "./directMediaUpload.js";
+import { runDirectUploadBatch } from "./directMediaUpload.js";
 
 function parsePublicMediaUrlRef(rawUrl) {
   const s = String(rawUrl || "").trim();
@@ -2058,8 +2058,6 @@ class StudioController {
 
       const websiteId = beginJson.websiteId;
       const grants = Array.isArray(beginJson.uploadGrants) ? beginJson.uploadGrants : [];
-      const totalBytes = grants.reduce((acc, g) => acc + Math.max(1, Number(g.byteSize || 0)), 0);
-      let completedBytes = 0;
 
       this.activeUploadAbortController = typeof AbortController !== "undefined" ? new AbortController() : null;
       const directUploads = [];
@@ -2070,39 +2068,35 @@ class StudioController {
           setUploadProgress(true, `Uploading 0 of ${grants.length} media files…`, 0);
         }
 
-        for (let idx = 0; idx < grants.length; idx += 1) {
-          const grant = grants[idx];
+        const uploadedBatch = await runDirectUploadBatch({
+          grants,
+          maxConcurrency: 2,
+          getFileForGrant: (grant) => fileBySlotKey.get(grant.slotKey)?.file || null,
+          signal: this.activeUploadAbortController?.signal || null,
+          onSlotStart: ({ index, totalCount }) => {
+            this.submitBtn.textContent = `Uploading ${index + 1}/${totalCount}…`;
+          },
+          onProgress: ({ percent, completedCount, totalCount, slotLabel, protocol }) => {
+            const modeLabel = protocol === "tus" ? "Resumable Upload" : "Direct Upload";
+            setUploadProgress(
+              true,
+              `${modeLabel}: ${slotLabel} (${Math.min(completedCount + 1, totalCount)}/${totalCount})`,
+              percent
+            );
+          },
+        });
+
+        for (const item of uploadedBatch) {
+          const grant = item.grant;
           const local = fileBySlotKey.get(grant.slotKey);
-          if (!local?.file) {
-            throw new Error(`Selected file missing for ${grant.slotKey}.`);
-          }
-          const fileBytes = Math.max(1, Number(local.file.size || grant.byteSize || 1));
-          const modeLabel = grant.prefersTus ? "Resumable Upload" : "Direct Upload";
-          this.submitBtn.textContent = `Uploading ${idx + 1}/${grants.length}…`;
-
-          await executeDirectUploadGrant({
-            file: local.file,
-            grant,
-            signal: this.activeUploadAbortController?.signal || null,
-            onProgress: ({ loaded }) => {
-              const overall = totalBytes > 0 ? ((completedBytes + loaded) / totalBytes) * 100 : 100;
-              setUploadProgress(
-                true,
-                `${modeLabel}: ${grant.fileName || grant.slotKey} (${idx + 1}/${grants.length})`,
-                overall
-              );
-            },
-          });
-
-          completedBytes += fileBytes;
           directUploads.push({
             kind: grant.kind,
             slotIndex: grant.slotIndex,
             slotKey: grant.slotKey,
             storagePath: grant.storagePath,
             fileName: grant.fileName,
-            mimeType: grant.contentType || local.meta?.mimeType,
-            byteSize: Number(local.file.size || grant.byteSize || 1),
+            mimeType: grant.contentType || local?.meta?.mimeType,
+            byteSize: Number(local?.file?.size || grant.byteSize || 1),
             title: grant.title,
             uploadTicket: grant.uploadTicket,
           });

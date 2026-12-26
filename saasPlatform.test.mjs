@@ -3930,3 +3930,295 @@ test("Direct-to-Supabase & TUS resumable upload architecture: >4.5MB files, 15MB
     resetCachedSaasServiceForTest();
   }
 });
+
+test("Direct upload resilience: XHR->Fetch->signed-TUS fallback, 45s timeout, cancellation, bounded concurrency <=2, batch sizes (1/5/10/10+audio), and photo #7 atomic rollback without leaking secrets", async () => {
+  clearRateLimitsForTest();
+  const {
+    executeDirectUploadGrant,
+    runDirectUploadBatch,
+    DEFAULT_UPLOAD_TIMEOUT_MS,
+  } = await import("./directMediaUpload.js");
+  const { MockSaasRepository } = await import("./saasRepository.js");
+  const { SaasService } = await import("./saasService.js");
+
+  assert.equal(DEFAULT_UPLOAD_TIMEOUT_MS, 45_000, "Default direct upload timeout must be 45 seconds");
+
+  const origXhr = globalThis.XMLHttpRequest;
+  const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const sampleGrant = {
+    uploadMode: "supabase-signed",
+    kind: "slot",
+    slotIndex: 0,
+    slotKey: "photo-01",
+    mediaKind: "image",
+    prefersTus: false,
+    storageBucket: "customer-media",
+    storagePath: "lic-secret-uuid/web-secret-uuid/photo-01.jpg",
+    signedUrl: "https://example.supabase.co/storage/v1/object/upload/sign/customer-media/lic-secret-uuid/web-secret-uuid/photo-01.jpg?token=SECRET_SIGNED_TOK",
+    tusEndpoint: "https://example.supabase.co/storage/v1/upload/resumable/sign",
+    token: "SECRET_TUS_SIG_TOK",
+    contentType: "image/jpeg",
+    fileName: "private-customer-selfie.jpg",
+    byteSize: jpgBytes.byteLength,
+  };
+
+  try {
+    // 1. XHR PUT onerror automatically falls back to buffered Fetch PUT & records xhr.timeout = 45000
+    let observedXhrTimeout = 0;
+    let xhrCalls = 0;
+    let fetchPutCalls = 0;
+    globalThis.XMLHttpRequest = class {
+      open() {}
+      setRequestHeader() {}
+      send() {
+        xhrCalls += 1;
+        observedXhrTimeout = this.timeout;
+        queueMicrotask(() => this.onerror?.());
+      }
+    };
+
+    const progress1 = [];
+    const fetchFallbackRes = await executeDirectUploadGrant({
+      file: new Blob([jpgBytes], { type: "image/jpeg" }),
+      grant: sampleGrant,
+      retryDelaysMs: [0, 0],
+      onProgress: (ev) => progress1.push(ev.percent),
+      fetchImpl: async (url, init = {}) => {
+        fetchPutCalls += 1;
+        assert.equal(init.method, "PUT");
+        assert.match(String(url), /\/storage\/v1\/object\/upload\/sign\//);
+        return new Response(JSON.stringify({ Key: "ok" }), { status: 200 });
+      },
+    });
+    assert.equal(xhrCalls, 1);
+    assert.equal(observedXhrTimeout, 45_000);
+    assert.equal(fetchPutCalls, 1);
+    assert.equal(fetchFallbackRes.ok, true);
+    assert.equal(fetchFallbackRes.protocol, "signed-put");
+    assert.equal(fetchFallbackRes.transport, "fetch");
+    assert.equal(progress1.at(-1), 100);
+
+    // 2. XHR PUT fails + Fetch PUT fails -> automatic signed TUS (/storage/v1/upload/resumable/sign) fallback
+    const tusFallbackTrace = [];
+    const tusFallbackRes = await executeDirectUploadGrant({
+      file: new Blob([jpgBytes], { type: "image/jpeg" }),
+      grant: sampleGrant,
+      retryDelaysMs: [0],
+      fetchImpl: async (url, init = {}) => {
+        const u = new URL(String(url));
+        const h = Object.fromEntries(new Headers(init.headers || {}).entries());
+        if (u.pathname.includes("/object/upload/sign/")) {
+          throw new TypeError("Simulated ISP/HTTP2 reset on PUT");
+        }
+        assert.equal(h["x-signature"], "SECRET_TUS_SIG_TOK");
+        assert.equal(h["authorization"], undefined, "Fallback TUS must never attach Authorization");
+        assert.equal(h["apikey"], undefined, "Fallback TUS must never attach apikey");
+        tusFallbackTrace.push({ method: init.method, pathname: u.pathname });
+        if (init.method === "POST") {
+          assert.equal(u.pathname, "/storage/v1/upload/resumable/sign");
+          return new Response("", {
+            status: 201,
+            headers: { Location: "https://example.supabase.co/storage/v1/upload/resumable/sign/sess-fb", "Upload-Offset": "0" },
+          });
+        }
+        if (init.method === "PATCH") {
+          assert.equal(u.pathname, "/storage/v1/upload/resumable/sign/sess-fb");
+          return new Response(null, { status: 204, headers: { "Upload-Offset": String(jpgBytes.byteLength) } });
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+    assert.equal(tusFallbackRes.ok, true);
+    assert.equal(tusFallbackRes.protocol, "tus");
+    assert.deepEqual(tusFallbackTrace.map((t) => t.method), ["POST", "PATCH"]);
+
+    // 3. Configurable timeout & AbortSignal cancellation
+    await assert.rejects(
+      () =>
+        executeDirectUploadGrant({
+          file: new Blob([jpgBytes], { type: "image/jpeg" }),
+          grant: { ...sampleGrant, tusEndpoint: null },
+          retryDelaysMs: [0],
+          timeoutMs: 50,
+          useXhr: false,
+          fetchImpl: (_url, init = {}) =>
+            new Promise((_resolve, reject) => {
+              init.signal?.addEventListener?.("abort", () => reject(new DOMException("Aborted", "AbortError")));
+            }),
+        }),
+      (err) => err?.category === "UPLOAD_TIMEOUT" && err?.statusCode === 408
+    );
+
+    const cancelAc = new AbortController();
+    cancelAc.abort();
+    await assert.rejects(
+      () =>
+        executeDirectUploadGrant({
+          file: new Blob([jpgBytes], { type: "image/jpeg" }),
+          grant: sampleGrant,
+          signal: cancelAc.signal,
+        }),
+      (err) => err?.code === "UPLOAD_CANCELLED"
+    );
+  } finally {
+    if (origXhr === undefined) delete globalThis.XMLHttpRequest;
+    else globalThis.XMLHttpRequest = origXhr;
+  }
+
+  // 4. MockSaasRepository batch tests: 1, 5, 10 photos, and 10 photos + 1 audio track (with bounded concurrency <= 2)
+  const repo = new MockSaasRepository();
+  const svc = new SaasService(repo, { adminSecret: ADMIN_SECRET });
+  const created = await svc.adminCreateLicense({ customerName: "Batch Test", maxGenerations: 10 });
+  const urlTok = decodeURIComponent(created.license.customerPath.split("/").pop());
+  const act = await svc.activateLicense({ licenseCode: created.license.accessCode, urlToken: urlTok });
+  assert.equal(act.ok, true);
+  const sessionToken = act.sessionToken;
+
+  const batchCases = [
+    { label: "1 photo", photos: 1, audio: false },
+    { label: "5 photos", photos: 5, audio: false },
+    { label: "10 photos", photos: 10, audio: false },
+    { label: "10 photos + audio", photos: 10, audio: true },
+  ];
+
+  for (const bc of batchCases) {
+    const manifest = [];
+    const files = new Map();
+    for (let i = 0; i < bc.photos; i += 1) {
+      const slotKey = `photo-${String(i + 1).padStart(2, "0")}`;
+      const f = new Blob([jpgBytes], { type: "image/jpeg" });
+      manifest.push({ kind: "slot", slotIndex: i, fileName: `secret-photo-${i + 1}.jpg`, mimeType: "image/jpeg", size: f.size });
+      files.set(slotKey, { file: f, bytes: Buffer.from(jpgBytes) });
+    }
+    if (bc.audio) {
+      const mp3Buf = Buffer.alloc(1024, 0x22);
+      mp3Buf[0] = 0x49; mp3Buf[1] = 0x44; mp3Buf[2] = 0x33;
+      const af = new Blob([mp3Buf], { type: "audio/mpeg" });
+      manifest.push({ kind: "music", fileName: "secret-song.mp3", mimeType: "audio/mpeg", size: af.size });
+      files.set("background-music", { file: af, bytes: mp3Buf });
+    }
+
+    const begin = await svc.beginChunkedGeneration({
+      sessionToken,
+      payload: {
+        personName: "Asha",
+        partnerName: "Vikram",
+        recipientGender: "female",
+        cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+        mediaManifest: manifest,
+      },
+    });
+    assert.equal(begin.ok, true, `${bc.label}: begin must succeed`);
+
+    let inFlight = 0;
+    let peakConcurrency = 0;
+    const batchOut = await runDirectUploadBatch({
+      grants: begin.uploadGrants,
+      maxConcurrency: 8, // Requested higher concurrency, must be clamped to <= 2
+      retryDelaysMs: [0],
+      useXhr: false,
+      getFileForGrant: (g) => files.get(g.slotKey)?.file || null,
+      executeGrantImpl: async ({ file, grant }) => {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        await new Promise((r) => setTimeout(r, 4));
+        try {
+          await repo.acceptDirectLocalUpload({
+            uploadToken: grant.token,
+            licenseId: created.license.id,
+            websiteId: begin.websiteId,
+            bytes: files.get(grant.slotKey).bytes,
+            mimeType: grant.contentType,
+          });
+          return { ok: true, protocol: grant.prefersTus ? "tus" : "signed-put-xhr", bytesUploaded: file.size };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+    assert.ok(peakConcurrency <= 2, `${bc.label}: concurrency exceeded max 2 (peak=${peakConcurrency})`);
+    assert.equal(batchOut.length, begin.uploadGrants.length);
+
+    const directUploads = batchOut.map(({ grant }) => ({
+      kind: grant.kind,
+      slotIndex: grant.slotIndex,
+      slotKey: grant.slotKey,
+      storagePath: grant.storagePath,
+      fileName: grant.fileName,
+      mimeType: grant.contentType,
+      byteSize: files.get(grant.slotKey).bytes.length,
+      title: grant.title,
+      uploadTicket: grant.uploadTicket,
+    }));
+    const commit = await svc.commitChunkedGeneration({
+      sessionToken,
+      websiteId: begin.websiteId,
+      payload: {
+        personName: "Asha",
+        partnerName: "Vikram",
+        recipientGender: "female",
+        cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+      },
+      directUploads,
+    });
+    assert.equal(commit.ok, true, `${bc.label}: commit must succeed`);
+  }
+
+  // 5. Failure on photo #7 out of 10 triggers safe categorized error (zero secrets/filenames/paths) + atomic single credit rollback
+  const creditsBeforeFail = (await repo.findLicenseById(created.license.id)).generationsUsed;
+  const manifest10 = Array.from({ length: 10 }, (_, i) => ({
+    kind: "slot",
+    slotIndex: i,
+    fileName: `secret-family-shot-${i + 1}.jpg`,
+    mimeType: "image/jpeg",
+    size: jpgBytes.byteLength,
+  }));
+  const beginFail7 = await svc.beginChunkedGeneration({
+    sessionToken,
+    payload: {
+      personName: "Asha",
+      partnerName: "Vikram",
+      recipientGender: "female",
+      cards: [{ heading: "H1", message: "M1" }, { heading: "H2", message: "M2" }],
+      mediaManifest: manifest10,
+    },
+  });
+  assert.equal(beginFail7.ok, true);
+  assert.equal((await repo.findLicenseById(created.license.id)).generationsUsed, creditsBeforeFail + 1);
+
+  let fail7Err = null;
+  try {
+    await runDirectUploadBatch({
+      grants: beginFail7.uploadGrants,
+      maxConcurrency: 2,
+      retryDelaysMs: [0],
+      useXhr: false,
+      getFileForGrant: () => new Blob([jpgBytes], { type: "image/jpeg" }),
+      executeGrantImpl: async ({ grant }) => {
+        if (grant.slotIndex === 6) {
+          throw Object.assign(
+            new Error(
+              `Upload to customer-media/${created.license.id}/${beginFail7.websiteId}/photo-07.jpg?token=JWT_SECRET_SHOULD_REDACT failed for secret-family-shot-7.jpg`
+            ),
+            { category: "UPLOAD_NETWORK_FETCH" }
+          );
+        }
+        return { ok: true, protocol: "signed-put-xhr", bytesUploaded: jpgBytes.byteLength };
+      },
+    });
+  } catch (err) {
+    fail7Err = err;
+  }
+  assert.ok(fail7Err, "Photo #7 failure must reject batch");
+  assert.match(fail7Err.message, /Photo #7/);
+  assert.match(fail7Err.message, /UPLOAD_NETWORK_FETCH/);
+  assert.doesNotMatch(fail7Err.message, /secret-family-shot-7\.jpg/, "Error must never expose customer filename");
+  assert.doesNotMatch(fail7Err.message, /JWT_SECRET_SHOULD_REDACT/, "Error must never expose signed tokens");
+  assert.doesNotMatch(fail7Err.message, new RegExp(created.license.id), "Error must never expose private storage paths");
+
+  const abort1 = await svc.abortChunkedGeneration({ sessionToken, websiteId: beginFail7.websiteId });
+  const abort2 = await svc.abortChunkedGeneration({ sessionToken, websiteId: beginFail7.websiteId });
+  assert.equal(abort1.rolledBack, true);
+  assert.equal(abort2.rolledBack, false, "Duplicate abort must restore credit at most once");
+  assert.equal((await repo.findLicenseById(created.license.id)).generationsUsed, creditsBeforeFail);
+});
